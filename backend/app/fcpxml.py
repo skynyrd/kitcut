@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -80,15 +81,51 @@ def _timecode_frames(tc: str, nominal_fps: int) -> tuple[int, bool]:
     return naive, drop
 
 
+# Subtitle wrapping: a single Basic Title line runs off-screen past ~60 chars at
+# fontSize 60 in the 1080-based title coordinate space. Longer lines are broken at
+# word boundaries into balanced lines, and the title is nudged up one line height
+# per extra line so the block stays on screen.
+WRAP_MAX_LINE = 60  # max chars before a subtitle is wrapped to another line
+SUB_BASE_Y = -466  # title Position Y for a single line
+SUB_LINE_Y = 80  # move up this much per additional line (1 line → -466, 2 → -386)
+
+
+def _wrap_subtitle(text: str) -> tuple[str, int]:
+    """Break an over-long subtitle into balanced word-wrapped lines (joined by a
+    newline). Returns (wrapped_text, line_count). Short text is returned unchanged."""
+    if len(text) <= WRAP_MAX_LINE:
+        return text, 1
+    words = text.split()
+    n = max(1, math.ceil(len(text) / WRAP_MAX_LINE))
+    target = len(text) / n  # aim for evenly-balanced lines
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        cand = w if not cur else f"{cur} {w}"
+        # break early once the current line reaches the balanced target, but always
+        # leave enough words for the remaining lines (never exceed n lines)
+        if cur and len(cand) > target and len(lines) < n - 1:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return "\n".join(lines), len(lines)
+
+
 def _style_def(style_id: int) -> str:
-    # White text + a soft drop shadow for readability. (No stroke: a thick
-    # outline fills thin glyphs and turns them black. backgroundColor is
-    # caption-only in FCP, so Basic Title can't draw a box.)
+    # White text + a soft drop shadow AND a thin dark outer stroke for contrast.
+    # strokeWidth is NEGATIVE so the outline is drawn outside the glyph edge — a
+    # positive width fills thin glyphs and turns them black. backgroundColor is
+    # caption-only in FCP (Basic Title can't draw a box) but is kept for iTT mode.
     return (
         f'<text-style-def id="ts{style_id}">'
-        '<text-style font="Helvetica" fontSize="60" fontColor="1 1 1 1" '
-        'shadowColor="0 0 0 0.9" shadowOffset="6 315" shadowBlurRadius="10" '
-        'backgroundColor="0 0 0 0.5" alignment="center"/></text-style-def>'
+        '<text-style font="Helvetica" fontSize="60" fontFace="Regular" '
+        'fontColor="1 1 1 1" strokeColor="0.0196078 0.00392019 4.00471e-05 1" '
+        'strokeWidth="-1.5" shadowColor="0 0 0 0.9" shadowOffset="6 315" '
+        'shadowBlurRadius="10" backgroundColor="0 0 0 0.5" '
+        'alignment="center"/></text-style-def>'
     )
 
 
@@ -101,25 +138,31 @@ def _subtitle_piece(
     text: str,
     effect_ref: str = "r3",
 ) -> str:
-    """One subtitle child of an asset-clip — a Basic Title or an iTT caption."""
+    """One subtitle child of an asset-clip — a Basic Title or an iTT caption.
+    Over-long text is word-wrapped; titles move up one line per extra line so a
+    multi-line block doesn't overflow the bottom of frame."""
     style_def = _style_def(style_id)
+    wrapped, n_lines = _wrap_subtitle(text)
+    name = escape(text[:40])  # menu label: original (single-line) text
+    body = escape(wrapped)  # may contain newlines → multi-line in FCP
     if use_title:
+        pos_y = SUB_BASE_Y + SUB_LINE_Y * (n_lines - 1)
         return (
-            f'            <title ref="{effect_ref}" lane="1" name="{escape(text[:40])}" '
+            f'            <title ref="{effect_ref}" lane="1" name="{name}" '
             f'offset="{off}" start="3600s" duration="{dur}">\n'
             '              <param name="Position" '
-            'key="9999/999166631/999166633/1/100/101" value="0 -466"/>\n'
+            f'key="9999/999166631/999166633/1/100/101" value="0 {pos_y}"/>\n'
             "              <text><text-style "
-            f'ref="ts{style_id}">{escape(text)}</text-style></text>\n'
+            f'ref="ts{style_id}">{body}</text-style></text>\n'
             f"              {style_def}\n"
             "            </title>"
         )
     return (
-        f'            <caption lane="1" name="{escape(text[:40])}" '
+        f'            <caption lane="1" name="{name}" '
         f'offset="{off}" duration="{dur}" '
         f'role="iTT?captionFormat=ITT.{lang}">\n'
         '              <text placement="bottom"><text-style '
-        f'ref="ts{style_id}">{escape(text)}</text-style></text>\n'
+        f'ref="ts{style_id}">{body}</text-style></text>\n'
         f"              {style_def}\n"
         "            </caption>"
     )

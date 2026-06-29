@@ -116,3 +116,38 @@ def test_short_handles_skip_transition():
     clip = _clip("a", cuts=[_cut(0.1, 5.0, transition=True)])
     xml = _build([clip])
     assert "<transition " not in xml
+
+
+# ── Subtitle wrapping + contrast (reference: reference_subtitle.fcpxmld) ──
+REF_LONG = (
+    "Şurada bir tane Avustralya formalı bir tane "
+    "Avustralya formalı bir arkadaş var ama o da Türk galiba."
+)
+
+
+def test_wrap_long_subtitle_balances_into_two_lines():
+    wrapped, n = fcpxml._wrap_subtitle(REF_LONG)
+    assert n == 2
+    assert wrapped.split("\n") == [
+        "Şurada bir tane Avustralya formalı bir tane",
+        "Avustralya formalı bir arkadaş var ama o da Türk galiba.",
+    ]
+
+
+def test_wrap_short_subtitle_unchanged():
+    short = "Sydney'in merkezinde Avustralyalı Türkler olarak toplandık."  # 59 chars
+    wrapped, n = fcpxml._wrap_subtitle(short)
+    assert n == 1 and wrapped == short
+
+
+def test_title_short_keeps_baseline_position_and_has_stroke():
+    piece = fcpxml._subtitle_piece(True, "en", 1, "0s", "10s", "hello there")
+    assert 'value="0 -466"' in piece  # single line → baseline
+    assert 'strokeWidth="-1.5"' in piece  # contrast outline on every subtitle
+    assert "strokeColor=" in piece
+
+
+def test_title_long_wraps_and_moves_up_one_line():
+    piece = fcpxml._subtitle_piece(True, "en", 1, "0s", "10s", REF_LONG)
+    assert 'value="0 -386"' in piece  # 2 lines → -466 + 80
+    assert "Avustralya formalı bir arkadaş var ama o da Türk galiba.</text-style>" in piece
