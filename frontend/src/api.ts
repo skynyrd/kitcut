@@ -302,6 +302,32 @@ export async function getReelTimeline(id: string): Promise<ReelTimeline> {
   return res.json()
 }
 
+export interface TranscriptClip {
+  id: string
+  name: string
+  offset: number // reel-cumulative start (seconds), same basis as the timeline
+  duration: number
+  fps: number | null
+  transcribed: boolean
+  segments: Segment[]
+  silences: { start: number; end: number; kind: SilenceKind }[]
+  cuts: CutRegion[]
+  kept: [number, number][]
+}
+
+export interface ReelTranscript {
+  reel: Reel
+  clips: TranscriptClip[]
+}
+
+/** Whole-reel transcript: every clip's segments + real detected silences, for the
+ *  reel-wide transcript editor. */
+export async function getReelTranscript(id: string): Promise<ReelTranscript> {
+  const res = await fetch(`/api/reels/${id}/transcript`)
+  if (!res.ok) throw new Error(`get reel transcript failed: ${res.status}`)
+  return res.json()
+}
+
 export async function addReelVideos(id: string, files: File[]): Promise<ReelDetail> {
   const form = new FormData()
   for (const f of files) form.append('files', f)

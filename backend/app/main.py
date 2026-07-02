@@ -290,6 +290,15 @@ def get_reel_timeline(reel_id: str) -> dict:
     return cutlib.reel_timeline(reel, clips)
 
 
+@app.get("/api/reels/{reel_id}/transcript")
+def get_reel_transcript(reel_id: str) -> dict:
+    reel = _require_reel(reel_id)
+    clips = [
+        p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None
+    ]
+    return cutlib.reel_transcript(reel, clips)
+
+
 def _audio_fingerprint(clip_ids: list[str]) -> list[list]:
     """Identity of the inputs for the cached reel audio: order + each clip's
     audio.wav size & mtime. Any add/remove/reorder/re-transcribe changes it."""

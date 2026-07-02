@@ -1055,6 +1055,198 @@ header {
   text-underline-offset: 3px;
 }
 
+/* ── Reel-wide transcript (phase 19) ── */
+.rt {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.7;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.rt .hint {
+  font-size: 0.72rem;
+  opacity: 0.6;
+  margin: 0 0 6px;
+}
+
+.rt-clip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rt-clip + .rt-clip {
+  margin-top: 14px;
+}
+
+.rt-clip-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #1e3a5f66;
+  font-size: 0.82rem;
+}
+
+.rt-clip.active .rt-clip-name {
+  color: #5dff8f;
+}
+
+.rt-clip-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 70%;
+}
+
+/* clip boundary marker (gold, matches the timeline's junction color) */
+.rt-boundary {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ffc233;
+  flex: 0 0 auto;
+}
+
+.rt-row {
+  margin: 0;
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.rt-text {
+  flex: 1 1 auto;
+  user-select: none; /* dragging selects words, not page text */
+  -webkit-user-select: none;
+}
+
+.rt-word {
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.rt-word.selected {
+  background: #3d6fb499;
+  box-shadow: 0 0 0 1px #5b8fd6;
+}
+
+/* selection action bar (appears while words are selected) */
+.rt-selbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  background: #16243d;
+  border: 1px solid #2a3a4a;
+  font-size: 0.8rem;
+}
+
+.rt-selbar button {
+  font-size: 0.78rem;
+  padding: 3px 12px;
+  border-radius: 5px;
+  border: 1px solid #1e3a5f;
+  background: #1e3a5f;
+  color: #fff;
+  cursor: pointer;
+}
+
+.rt-selbar button:hover {
+  background: #2a4d77;
+}
+
+.rt-word:hover {
+  background: #7a9cc644;
+}
+
+.rt-word.removed {
+  text-decoration: line-through;
+  opacity: 0.38;
+}
+
+.rt-word.hidden {
+  text-decoration: line-through dotted;
+  text-decoration-color: #5fb0c9;
+  color: #5fb0c9;
+  font-style: italic;
+  opacity: 0.5;
+}
+
+.rt-word.active {
+  background: #f1c40f66;
+}
+
+/* silence rows: a clear labeled divider so pauses can't be missed. amber = kept
+   silence, red = currently cut. dashed flank lines draw the eye to the gap. */
+.rt-sil {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0;
+  cursor: pointer;
+}
+
+.rt-sil-bar {
+  flex: 1 1 auto;
+  border-top: 1px dashed rgba(241, 196, 15, 0.45);
+}
+
+.rt-sil.cut .rt-sil-bar {
+  border-top-color: rgba(231, 76, 60, 0.5);
+}
+
+.rt-sil-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 12px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: #f1c40f;
+  background: rgba(241, 196, 15, 0.14);
+  border: 1px solid rgba(241, 196, 15, 0.55);
+  white-space: nowrap;
+}
+
+.rt-sil.cut .rt-sil-pill {
+  color: #ef9a8d;
+  background: rgba(231, 76, 60, 0.16);
+  border-color: rgba(231, 76, 60, 0.6);
+}
+
+.rt-sil.selected .rt-sil-pill {
+  box-shadow: 0 0 0 2px #5b8fd6;
+}
+
+.rt-sil-action {
+  flex: 0 0 auto;
+  font-size: 0.72rem;
+  padding: 2px 10px;
+  border-radius: 5px;
+  border: 1px solid #1e3a5f;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.rt-sil-action:hover {
+  background: #1e3a5f;
+  color: #fff;
+  opacity: 1;
+}
+
 .word-edit {
   font: inherit;
   padding: 0 2px;

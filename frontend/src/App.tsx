@@ -19,6 +19,7 @@ import {
   getProject,
   getReel,
   getReelTimeline,
+  getReelTranscript,
   listReels,
   reelFcpxmlUrl,
   removeReelVideo,
@@ -43,19 +44,19 @@ import {
   type Reel,
   type ReelDetail,
   type ReelTimeline as ReelTimelineData,
+  type ReelTranscript as ReelTranscriptData,
 } from './api'
 import { ReelSidebar } from './components/ReelSidebar'
 import { ReelSwitcher } from './components/ReelSwitcher'
 import { ReelTimeline } from './components/ReelTimeline'
+import { ReelTranscript } from './components/ReelTranscript'
 import { ReelWaveTimeline } from './components/ReelWaveTimeline'
 import { SilenceControls } from './components/SilenceControls'
-import { TranscriptView, type Gap } from './components/TranscriptView'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3']
 const REEL_KEY = 'kitcut.reelId'
 const PAGE_SIZE = 5 // clips per timeline page
-const GAP_MIN = 0.2 // s — non-speech gaps shorter than this aren't shown as rows
 
 function App() {
   const [health, setHealth] = useState<Health | null>(null)
@@ -91,11 +92,11 @@ function App() {
   const [newTimeline, setNewTimeline] = useState(
     () => localStorage.getItem('kitcut.newTimeline') === '1',
   )
+  // phase 19: reel-wide transcript (the only transcript editor)
+  const [reelTranscript, setReelTranscript] = useState<ReelTranscriptData | null>(null)
 
   const paramTimer = useRef<number | null>(null)
   const cutTimer = useRef<number | null>(null)
-  const wordTimer = useRef<number | null>(null)
-  const hiddenTimer = useRef<number | null>(null)
   // bumped on any clip-membership change (add/remove/reorder) so the background
   // proxy poll can discard a getReel result that raced with the mutation
   const clipMutation = useRef(0)
@@ -172,6 +173,18 @@ function App() {
       setTimeline(await getReelTimeline(r.id))
     } catch {
       /* timeline overlay is best-effort */
+    }
+  }
+
+  // refetch the reel-wide transcript after edits that don't change the timeline
+  // (text edits, remove-text-only); cut edits refetch via the timeline effect
+  async function refreshTranscript() {
+    const r = reelRef.current
+    if (!r) return
+    try {
+      setReelTranscript(await getReelTranscript(r.id))
+    } catch {
+      /* best-effort */
     }
   }
 
@@ -705,133 +718,115 @@ function App() {
     }
   }
 
-  // Cut/restore a non-speech gap from the transcript. Manual layer only: adds a
-  // manual cut, or (restore) drops manual cuts overlapping the span — VAD auto-cuts
-  // are left alone. Routes through the same path as timeline cut edits.
-  function onToggleGap(start: number, end: number, cut: boolean) {
-    const id = activeIdRef.current
-    if (!id || !project || project.id !== id) return
-    const cuts: CutRegion[] = cut
-      ? project.cuts.filter(
-          (c) => !(c.source === 'manual' && c.start < end && c.end > start),
-        )
-      : [
-          ...project.cuts,
-          {
-            id: `gap-${Math.random().toString(36).slice(2, 10)}`,
-            start,
-            end,
-            source: 'manual',
-            kind: 'nonspeech',
-          },
-        ]
-    onClipCutsChange(id, cuts) // syncs project.cuts + saves
-  }
-
-  function persistRemovedWords(segments: Project['segments']) {
-    const id = activeIdRef.current
-    if (!id) return
-    const removed: [number, number][] = []
-    segments.forEach((seg) =>
-      seg.words.forEach((w, i) => {
-        if (w.removed) removed.push([seg.id, i])
-      }),
-    )
-    if (wordTimer.current) clearTimeout(wordTimer.current)
-    wordTimer.current = window.setTimeout(async () => {
-      try {
-        const payload = await setRemovedWords(id, removed)
-        setKept(payload.kept)
-        setStats(payload.stats)
-        await refreshTimeline()
-      } catch (e) {
-        setError(String(e))
-      }
-    }, 150)
-  }
-
-  function toggleWord(segId: number, idx: number) {
-    setProject((prev) => {
-      if (!prev) return prev
-      const segments = prev.segments.map((seg) =>
-        seg.id !== segId
-          ? seg
-          : {
-              ...seg,
-              words: seg.words.map((w, i) =>
-                i === idx ? { ...w, removed: !w.removed } : w,
-              ),
-            },
-      )
-      persistRemovedWords(segments)
-      return { ...prev, segments }
-    })
-  }
-
-  function toggleSegment(segId: number, removed: boolean) {
-    setProject((prev) => {
-      if (!prev) return prev
-      const segments = prev.segments.map((seg) =>
-        seg.id !== segId
-          ? seg
-          : { ...seg, words: seg.words.map((w) => ({ ...w, removed })) },
-      )
-      persistRemovedWords(segments)
-      return { ...prev, segments }
-    })
-  }
-
-  // Transcript-only removal: persists `hidden`, which the backend keeps out of
-  // subtitles but never cuts from the video — so no timeline refresh is needed.
-  function persistHiddenWords(segments: Project['segments']) {
-    const id = activeIdRef.current
-    if (!id) return
-    const hidden: [number, number][] = []
-    segments.forEach((seg) =>
-      seg.words.forEach((w, i) => {
-        if (w.hidden) hidden.push([seg.id, i])
-      }),
-    )
-    if (hiddenTimer.current) clearTimeout(hiddenTimer.current)
-    hiddenTimer.current = window.setTimeout(() => {
-      setHiddenWords(id, hidden).catch((e) => setError(String(e)))
-    }, 150)
-  }
-
-  function toggleHiddenSegment(segId: number, hidden: boolean) {
-    setProject((prev) => {
-      if (!prev) return prev
-      const segments = prev.segments.map((seg) =>
-        seg.id !== segId
-          ? seg
-          : { ...seg, words: seg.words.map((w) => ({ ...w, hidden })) },
-      )
-      persistHiddenWords(segments)
-      return { ...prev, segments }
-    })
-  }
-
-  function editWord(segId: number, idx: number, text: string) {
-    setProject((prev) => {
-      if (!prev) return prev
-      const segments = prev.segments.map((seg) =>
-        seg.id !== segId
-          ? seg
-          : {
-              ...seg,
-              words: seg.words.map((w, i) => (i === idx ? { ...w, text } : w)),
-            },
-      )
-      return { ...prev, segments }
-    })
-    const id = activeIdRef.current
-    if (id) editWordText(id, segId, idx, text).catch((e) => setError(String(e)))
-  }
-
   function seek(t: number) {
     const v = videoRef.current
     if (v) v.currentTime = t
   }
+
+  // reel-wide transcript: seek within any clip (switch active clip if needed)
+  function onSeekClip(clipId: string, t: number) {
+    if (clipId === activeIdRef.current) seek(t)
+    else goToClip(clipId, t)
+  }
+
+  // reel-wide transcript: apply a clip's full removed-word list AND its full cut
+  // list in one step (a selection can span words + silences). The backend bridges
+  // a run of removed words into one contiguous trim; manual cuts trim the silences.
+  async function onApplyClipEdit(
+    clipId: string,
+    removed: [number, number][],
+    cuts: CutRegion[],
+  ) {
+    try {
+      await setRemovedWords(clipId, removed)
+      const payload = await replaceCuts(clipId, cuts)
+      if (clipId === activeIdRef.current) {
+        setKept(payload.kept)
+        setStats(payload.stats)
+        const rem = new Set(removed.map(([s, i]) => `${s}:${i}`))
+        setProject((prev) =>
+          !prev || prev.id !== clipId
+            ? prev
+            : {
+                ...prev,
+                cuts,
+                segments: prev.segments.map((seg) => ({
+                  ...seg,
+                  words: seg.words.map((w, i) => ({ ...w, removed: rem.has(`${seg.id}:${i}`) })),
+                })),
+              },
+        )
+      }
+      await refreshTimeline()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // reel-wide transcript: set a clip's full hidden-word list ("remove text only" —
+  // keeps the footage, drops the words from the transcript + subtitles).
+  async function onSetClipHiddenWords(clipId: string, hidden: [number, number][]) {
+    try {
+      await setHiddenWords(clipId, hidden)
+      if (clipId === activeIdRef.current) {
+        const hid = new Set(hidden.map(([s, i]) => `${s}:${i}`))
+        setProject((prev) =>
+          !prev || prev.id !== clipId
+            ? prev
+            : {
+                ...prev,
+                segments: prev.segments.map((seg) => ({
+                  ...seg,
+                  words: seg.words.map((w, i) => ({ ...w, hidden: hid.has(`${seg.id}:${i}`) })),
+                })),
+              },
+        )
+      }
+      await refreshTranscript()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // reel-wide transcript: edit one word's text on any clip
+  async function onEditClipWord(clipId: string, segId: number, idx: number, text: string) {
+    try {
+      await editWordText(clipId, segId, idx, text)
+      if (clipId === activeIdRef.current) {
+        setProject((prev) =>
+          !prev || prev.id !== clipId
+            ? prev
+            : {
+                ...prev,
+                segments: prev.segments.map((seg) =>
+                  seg.id !== segId
+                    ? seg
+                    : { ...seg, words: seg.words.map((w, i) => (i === idx ? { ...w, text } : w)) },
+                ),
+              },
+        )
+      }
+      await refreshTranscript()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // (re)load the whole-reel transcript when it's shown and after any edit (the
+  // timeline ref changes on every cut/word change, so this keeps silences fresh)
+  useEffect(() => {
+    if (!reel) return
+    let cancelled = false
+    getReelTranscript(reel.id)
+      .then((t) => {
+        if (!cancelled) setReelTranscript(t)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reel?.id, timeline])
 
   function onTimeUpdate(e: SyntheticEvent<HTMLVideoElement>) {
     const v = e.currentTarget
@@ -855,30 +850,6 @@ function App() {
   const activeBusy = activeId ? busyIds.includes(activeId) : false
   const totals = timeline?.totals
 
-  // Non-speech gaps for the transcript: head (before first line), one after each
-  // line (the last is the tail), each tagged cut/kept from the current `kept`.
-  const gaps = useMemo(() => {
-    const out: { head: Gap | null; after: Record<number, Gap> } = {
-      head: null,
-      after: {},
-    }
-    const segs = project && project.id === activeId ? project.segments : []
-    const duration = project?.duration ?? 0
-    if (!segs.length || !duration) return out
-    const keptOverlap = (s: number, e: number) => {
-      let ov = 0
-      for (const [ks, ke] of kept) ov += Math.max(0, Math.min(e, ke) - Math.max(s, ks))
-      return ov
-    }
-    const mk = (s: number, e: number): Gap | null =>
-      e - s < GAP_MIN ? null : { start: s, end: e, cut: keptOverlap(s, e) < (e - s) * 0.5 }
-    out.head = mk(0, segs[0].start)
-    for (let i = 0; i < segs.length; i++) {
-      const g = mk(segs[i].end, i + 1 < segs.length ? segs[i + 1].start : duration)
-      if (g) out.after[segs[i].id] = g
-    }
-    return out
-  }, [project, activeId, kept])
   const activeSub =
     subs && project && project.id === activeId
       ? (() => {
@@ -1018,21 +989,15 @@ function App() {
 
                 <section className="panel pane transcript-pane">
                   <h2>Transcript</h2>
-                  {project.id === activeId ? (
-                    <TranscriptView
-                      segments={project.segments}
-                      gaps={gaps}
-                      currentTime={currentTime}
-                      onToggleWord={toggleWord}
-                      onToggleSegment={toggleSegment}
-                      onToggleHiddenSegment={toggleHiddenSegment}
-                      onToggleGap={onToggleGap}
-                      onSeek={seek}
-                      onEditWord={editWord}
-                    />
-                  ) : (
-                    <p className="muted">loading transcript…</p>
-                  )}
+                  <ReelTranscript
+                    data={reelTranscript}
+                    activeId={activeId}
+                    currentTime={currentTime}
+                    onSeekClip={onSeekClip}
+                    onApplyEdit={onApplyClipEdit}
+                    onSetHiddenWords={onSetClipHiddenWords}
+                    onEditWord={onEditClipWord}
+                  />
                 </section>
               </div>
 

@@ -178,6 +178,33 @@ def cuts_payload(project: Project) -> dict:
     }
 
 
+def reel_transcript(reel: Reel, clips: list[Project]) -> dict:
+    """Per-clip transcript + real detected silences for the reel-wide transcript
+    editor. `clips` in running order; `offset` is the clip's cumulative original
+    start (same basis as `reel_timeline`). Segments carry per-word removed/hidden;
+    silences are the VAD non-speech spans; `kept` drives each silence row's state."""
+    out_clips: list[dict] = []
+    offset = 0.0
+    for p in clips:
+        dur = p.duration or 0.0
+        out_clips.append(
+            {
+                "id": p.id,
+                "name": p.name,
+                "offset": round(offset, 3),
+                "duration": dur,
+                "fps": p.fps,
+                "transcribed": bool(p.segments),
+                "segments": [s.model_dump() for s in p.segments],
+                "silences": [g.model_dump() for g in p.silences],
+                "cuts": [c.model_dump() for c in p.cuts],
+                "kept": project_kept(p),
+            }
+        )
+        offset += dur
+    return {"reel": reel.model_dump(), "clips": out_clips}
+
+
 def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
     """Unified-timeline payload: clips laid end-to-end by *original* duration.
 
