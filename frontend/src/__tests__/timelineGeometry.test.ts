@@ -4,7 +4,35 @@ import {
   findCutAt,
   junctionTimes,
   nearestJunction,
+  pageToSrc,
+  srcToPage,
 } from '../components/timelineGeometry'
+
+describe('trim-window mapping (srcToPage / pageToSrc)', () => {
+  it('is the identity for untrimmed clips', () => {
+    const clip = { offset: 10, src_in: 0 }
+    expect(srcToPage(clip, 3)).toBe(13)
+    expect(pageToSrc(clip, 13)).toBe(3)
+  })
+
+  it('anchors the window start at the clip offset', () => {
+    const clip = { offset: 10, src_in: 5 } // window [5, …] draws at x=10
+    expect(srcToPage(clip, 5)).toBe(10)
+    expect(srcToPage(clip, 8)).toBe(13)
+    expect(pageToSrc(clip, 10)).toBe(5)
+    expect(pageToSrc(clip, 13)).toBe(8)
+  })
+
+  it('round-trips', () => {
+    const clip = { offset: 42.5, src_in: 7.25 }
+    expect(pageToSrc(clip, srcToPage(clip, 11.1))).toBeCloseTo(11.1)
+  })
+
+  it('treats a missing src_in as 0', () => {
+    expect(srcToPage({ offset: 4 }, 2)).toBe(6)
+    expect(pageToSrc({ offset: 4 }, 6)).toBe(2)
+  })
+})
 
 describe('junctions (asset-drop targets)', () => {
   const clips = [

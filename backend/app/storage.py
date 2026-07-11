@@ -63,15 +63,16 @@ def uploads_path(filename: str) -> Path:
     return UPLOADS_DIR / filename
 
 
-def delete_project(project_id: str) -> None:
+def delete_project(project_id: str, keep_uploads: bool = False) -> None:
     """Remove kitcut's working files for a clip: its media dir and the upload copy
     (if it was uploaded). `rmtree` only unlinks the `source.*` symlink, so the
     user's external original — whether the upload-dir copy's source or a
-    from-paths target on disk — is never followed/deleted."""
+    from-paths target on disk — is never followed/deleted. `keep_uploads` skips
+    the upload copy (a split twin may still symlink it)."""
     d = project_dir(project_id)
     if d.exists():
         shutil.rmtree(d)
-    if UPLOADS_DIR.exists():
+    if not keep_uploads and UPLOADS_DIR.exists():
         for f in UPLOADS_DIR.glob(f"{project_id}.*"):
             f.unlink(missing_ok=True)
 

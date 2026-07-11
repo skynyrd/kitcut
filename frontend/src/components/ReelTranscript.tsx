@@ -51,13 +51,25 @@ function hiddenPairsOf(clip: TranscriptClip): [number, number][] {
   return out
 }
 
+/** A word belongs to a (possibly trimmed) clip when its midpoint sits inside
+ *  the trim window — the same rule the split/merge backend uses. Word times and
+ *  (segId, idx) pairs always refer to the FULL source-time word list, so edits
+ *  round-trip regardless of the window. */
+function wordInWindow(clip: TranscriptClip, w: { start: number; end: number }): boolean {
+  const lo = clip.src_in ?? 0
+  const hi = lo + clip.duration
+  const mid = (w.start + w.end) / 2
+  return mid >= lo && mid < hi
+}
+
 /** Ordered selectable tokens for a clip: words + silence rows, by start time. */
 function buildTokens(clip: TranscriptClip): Token[] {
   const raw: TokenBase[] = []
   for (const seg of clip.segments)
-    seg.words.forEach((w, i) =>
-      raw.push({ kind: 'word', segId: seg.id, idx: i, start: w.start, end: w.end }),
-    )
+    seg.words.forEach((w, i) => {
+      if (wordInWindow(clip, w))
+        raw.push({ kind: 'word', segId: seg.id, idx: i, start: w.start, end: w.end })
+    })
   for (const r of silenceRows(clip))
     raw.push({ kind: 'silence', start: r.start, end: r.end, cut: r.cut })
   raw.sort((a, b) => a.start - b.start)
@@ -300,6 +312,7 @@ export function ReelTranscript({
         </button>
         <span className="rt-text">
           {seg.words.map((w, i) => {
+            if (!wordInWindow(clip, w)) return null // the other half owns this word
             const key = `${clip.id}-${seg.id}-${i}`
             const isActive = key === activeKey
             const pos = posMap.get(pkey(seg.id, i)) ?? -1
@@ -391,8 +404,14 @@ export function ReelTranscript({
         for (const t of tokens)
           t.kind === 'word' ? wordPos.set(pkey(t.segId, t.idx), t.pos) : silPos.set(t.start, t.pos)
         const sils = silenceRows(clip)
+        // a split half renders only the segments that own words in its window
+        const segsInWindow = clip.segments.filter((seg) =>
+          seg.words.length
+            ? seg.words.some((w) => wordInWindow(clip, w))
+            : seg.start < (clip.src_in ?? 0) + clip.duration && seg.end > (clip.src_in ?? 0),
+        )
         const items: { start: number; node: ReactNode }[] = [
-          ...clip.segments.map((seg) => ({ start: seg.start, node: segEl(clip, seg, wordPos) })),
+          ...segsInWindow.map((seg) => ({ start: seg.start, node: segEl(clip, seg, wordPos) })),
           ...sils.map((row) => ({
             start: row.start,
             node: silenceEl(clip, row, silPos.get(row.start) ?? -1),
@@ -408,7 +427,7 @@ export function ReelTranscript({
               <button
                 className="ts seek"
                 title="seek to clip start"
-                onClick={() => onSeekClip(clip.id, 0)}
+                onClick={() => onSeekClip(clip.id, clip.src_in ?? 0)}
               >
                 {fmt(clip.offset)}
               </button>

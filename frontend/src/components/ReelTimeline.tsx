@@ -6,6 +6,8 @@ import {
   findCutAt,
   nearestJunction,
   nearestSnap,
+  pageToSrc,
+  srcToPage,
   transitionMarkers,
   type CutSide,
 } from './timelineGeometry'
@@ -87,6 +89,8 @@ type UndoEntry =
   | { kind: 'cuts'; clipId: string; prev: CutRegion[] } // restore a clip's cut list
   | { kind: 'cuts-multi'; clips: { clipId: string; prev: CutRegion[] }[] } // one cross-clip gesture
   | { kind: 'junction'; leftId: string; prev: boolean } // restore a junction's enabled state
+  | { kind: 'split-undo'; leftId: string; t: number } // applying merges the halves back
+  | { kind: 'split-redo'; leftId: string; t: number } // applying re-splits at source t
 
 const newCutId = () => `manual-${Math.random().toString(36).slice(2, 10)}`
 
@@ -119,6 +123,10 @@ interface Props {
   /** Drop a library asset at a clip junction; `index` is the PAGE-local insert
    *  position (0..clips.length) — the caller rebases it to the whole reel. */
   onInsertAsset?: (assetId: string, index: number) => void
+  /** Split a clip at SOURCE time t (context menu / S at the playhead). */
+  onSplitClip?: (clipId: string, srcT: number) => void
+  /** Merge a clip with the one after it (split undo). */
+  onMergeClips?: (leftClipId: string) => void
   videoRef: RefObject<HTMLVideoElement | null>
 }
 
@@ -170,6 +178,8 @@ export function ReelTimeline({
   onRemoveClip,
   onToggleJunction,
   onInsertAsset,
+  onSplitClip,
+  onMergeClips,
   videoRef,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -186,9 +196,11 @@ export function ReelTimeline({
   const [menu, setMenu] = useState<{
     x: number
     y: number
+    t: number // page-local seconds at the click
     clipId: string | null
     cut: { clipId: string; cutId: string } | null
     seam: Seam | null
+    mergeLeftId: string | null // set when this clip + the next look like split halves
   } | null>(null)
 
   const total = useMemo(
@@ -220,6 +232,10 @@ export function ReelTimeline({
   onToggleJunctionRef.current = onToggleJunction
   const onInsertAssetRef = useRef(onInsertAsset)
   onInsertAssetRef.current = onInsertAsset
+  const onSplitClipRef = useRef(onSplitClip)
+  onSplitClipRef.current = onSplitClip
+  const onMergeClipsRef = useRef(onMergeClips)
+  onMergeClipsRef.current = onMergeClips
   const dropIdxRef = useRef<number | null>(null) // page-local junction index while dragging an asset
   const peaksRef = useRef<Peaks | null>(null)
   const cursorRef = useRef<number | null>(null) // page-local seconds, or null = off page
@@ -375,8 +391,8 @@ export function ReelTimeline({
     list.forEach((c) => {
       // transcript (word) cuts — thin distinct sub-strip along the bottom
       for (const wcut of c.word_cuts) {
-        const s = c.offset + wcut.start
-        const e = c.offset + wcut.end
+        const s = srcToPage(c, wcut.start)
+        const e = srcToPage(c, wcut.end)
         if (e < t0 || s > t1) continue
         const x0 = s * pps - scrollLeft
         ctx.fillStyle = WORD_COLOR
@@ -387,8 +403,8 @@ export function ReelTimeline({
       const bandTop = CLIP_H
       const bandH = cutY + CUT_H - CLIP_H
       for (const cut of cutsFor(c)) {
-        const s = c.offset + cut.start
-        const e = c.offset + cut.end
+        const s = srcToPage(c, cut.start)
+        const e = srcToPage(c, cut.end)
         if (e < t0 || s > t1) continue
         const x0 = s * pps - scrollLeft
         const dw = Math.max(MIN_CUT_W, e * pps - scrollLeft - x0)
@@ -506,9 +522,9 @@ export function ReelTimeline({
     for (const c of clipsRef.current) {
       targets.push(c.offset, c.offset + (c.duration || 0))
       for (const cut of cutsFor(c)) {
-        if (!skip(cut.id)) targets.push(c.offset + cut.start, c.offset + cut.end)
+        if (!skip(cut.id)) targets.push(srcToPage(c, cut.start), srcToPage(c, cut.end))
       }
-      for (const w of c.word_cuts) targets.push(c.offset + w.start, c.offset + w.end)
+      for (const w of c.word_cuts) targets.push(srcToPage(c, w.start), srcToPage(c, w.end))
     }
     const ph = cursorRef.current
     if (includePlayhead && ph != null) targets.push(ph)
@@ -538,10 +554,17 @@ export function ReelTimeline({
           prev: cutsForClipId(clipId).map((c) => ({ ...c })),
         })),
       }
+    // split entries invert into each other: undoing a split merges; redoing re-splits
+    if (e.kind === 'split-undo') return { kind: 'split-redo', leftId: e.leftId, t: e.t }
+    if (e.kind === 'split-redo') return { kind: 'split-undo', leftId: e.leftId, t: e.t }
     return { kind: 'junction', leftId: e.leftId, prev: !disabledJunctionsRef.current.includes(e.leftId) }
   }
   function applyEntry(e: UndoEntry) {
-    if (e.kind === 'cuts') {
+    if (e.kind === 'split-undo') {
+      onMergeClipsRef.current?.(e.leftId)
+    } else if (e.kind === 'split-redo') {
+      onSplitClipRef.current?.(e.leftId, e.t)
+    } else if (e.kind === 'cuts') {
       editsRef.current.set(e.clipId, e.prev.map((c) => ({ ...c })))
       const sel = selectedRef.current
       if (sel && sel.clipId === e.clipId && !e.prev.some((c) => c.id === sel.cutId))
@@ -613,7 +636,7 @@ export function ReelTimeline({
     const list = clipsRef.current
     const clip = clipAtTime(list, t)
     if (clip && inEditArea(y)) {
-      const hit = findCutAt(cutsFor(clip), t - clip.offset, EDGE_PX / pps, HIT_PX / pps)
+      const hit = findCutAt(cutsFor(clip), pageToSrc(clip, t), EDGE_PX / pps, HIT_PX / pps)
       if (hit) {
         const cut = cutsFor(clip)[hit.index]
         return { kind: 'cut', clipId: clip.id, cutId: cut.id, on: !!cut.transition }
@@ -626,6 +649,38 @@ export function ReelTimeline({
       }
     }
     return null
+  }
+
+  // ─── Split / merge (phase 21) ────────────────────────────────────────────
+  const SPLIT_GUARD = 0.26 // s — mirror the backend edge guard (with margin)
+
+  /** Split `clip` at source time `srcT`; one undo step whose inverse is merge. */
+  function requestSplit(clip: TimelineClip, srcT: number) {
+    if (!onSplitClipRef.current) return
+    const win0 = clip.src_in ?? 0
+    const win1 = win0 + (clip.duration || 0)
+    if (srcT < win0 + SPLIT_GUARD || srcT > win1 - SPLIT_GUARD) return // degenerate sliver
+    recordUndo({ kind: 'split-undo', leftId: clip.id, t: srcT })
+    onSplitClipRef.current(clip.id, srcT)
+  }
+
+  /** Merge `leftClip` with the half after it; undo re-splits at the old seam. */
+  function requestMerge(leftClip: TimelineClip) {
+    if (!onMergeClipsRef.current) return
+    const t = (leftClip.src_in ?? 0) + (leftClip.duration || 0)
+    recordUndo({ kind: 'split-redo', leftId: leftClip.id, t })
+    onMergeClipsRef.current(leftClip.id)
+  }
+
+  /** The clip id to offer "merge with next" for: this clip and its neighbor look
+   *  like split halves (neighbor's window starts where this one's ends). */
+  function mergeCandidate(clip: TimelineClip | null): string | null {
+    if (!clip || !onMergeClipsRef.current) return null
+    const list = clipsRef.current
+    const next = list[list.findIndex((c) => c.id === clip.id) + 1]
+    if (!next || (next.src_in ?? 0) <= 0) return null
+    const seam = (clip.src_in ?? 0) + (clip.duration || 0)
+    return Math.abs(seam - (next.src_in ?? 0)) < 1e-3 ? clip.id : null
   }
 
   function toggleSeam(s: Seam) {
@@ -725,7 +780,7 @@ export function ReelTimeline({
     let raf = 0
     const sync = () => {
       const c = clipsRef.current.find((cl) => cl.id === activeIdRef.current)
-      cursorRef.current = c ? c.offset + v.currentTime : null
+      cursorRef.current = c ? srcToPage(c, v.currentTime) : null
       positionPlayhead()
       if (playingRef.current) followPlayhead()
     }
@@ -813,6 +868,16 @@ export function ReelTimeline({
         deleteSelected()
         return
       }
+      // S splits the clip under the playhead at the playhead
+      if (e.key === 's' || e.key === 'S') {
+        const cur = cursorRef.current
+        if (cur == null || !onSplitClipRef.current) return
+        const clip = clipAtTime(clipsRef.current, cur)
+        if (!clip) return
+        e.preventDefault()
+        requestSplit(clip, pageToSrc(clip, cur))
+        return
+      }
       // ← / → step the playhead one frame (precise; no snap) so you can land exactly
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         const list = clipsRef.current
@@ -880,7 +945,7 @@ export function ReelTimeline({
       capture(e.pointerId)
       return
     }
-    const hit = findCutAt(cutsFor(clip), t - clip.offset, EDGE_PX / pps, HIT_PX / pps)
+    const hit = findCutAt(cutsFor(clip), pageToSrc(clip, t), EDGE_PX / pps, HIT_PX / pps)
     if (hit) {
       const cut = cutsFor(clip)[hit.index]
       selectCut({ clipId: clip.id, cutId: cut.id })
@@ -921,7 +986,7 @@ export function ReelTimeline({
     if (inEditArea(y)) {
       const clip = clipAtTime(clipsRef.current, t)
       if (clip) {
-        const hit = findCutAt(cutsFor(clip), t - clip.offset, EDGE_PX / pps, HIT_PX / pps)
+        const hit = findCutAt(cutsFor(clip), pageToSrc(clip, t), EDGE_PX / pps, HIT_PX / pps)
         cursor = hit ? (hit.side === 'body' ? 'move' : 'ew-resize') : 'crosshair'
       }
     }
@@ -968,8 +1033,10 @@ export function ReelTimeline({
       for (const c of involved) {
         const cs = c.offset
         const ce = c.offset + (c.duration || 0)
-        const start = Math.max(A, cs) - cs // 0 exactly when the span covers the left edge
-        const end = Math.min(B, ce) - cs //   dur exactly when it covers the right edge
+        // source-local; the window start exactly when the span covers the left
+        // edge, the window end exactly when it covers the right edge
+        const start = pageToSrc(c, Math.max(A, cs))
+        const end = pageToSrc(c, Math.min(B, ce))
         if (!createUndoRef.current.has(c.id)) {
           createUndoRef.current.set(c.id, cutsForClipId(c.id).map((x) => ({ ...x })))
           beginEdit(c.id)
@@ -997,13 +1064,16 @@ export function ReelTimeline({
     if (!clip) return
     const lo = clip.offset
     const hi = clip.offset + (clip.duration || 0)
+    // source-time bounds of what's editable: the clip's trim window
+    const win0 = clip.src_in ?? 0
+    const win1 = win0 + (clip.duration || 0)
     const list = editsRef.current.get(d.clipId)
     if (!list) return
     const c = list.find((x) => x.id === d.cutId)
     if (!c) return
     if (d.mode === 'move') {
       const width = d.origEnd - d.origStart
-      let ns = lo + d.origStart + (t - d.grab)
+      let ns = srcToPage(clip, d.origStart) + (t - d.grab)
       let ne = ns + width
       const sa = snapTime(ns, d.cutId)
       if (sa !== ns) {
@@ -1022,12 +1092,12 @@ export function ReelTimeline({
         ne = hi
         ns = hi - width
       }
-      c.start = clamp(ns - lo, 0, hi - lo)
-      c.end = clamp(ne - lo, 0, hi - lo)
+      c.start = clamp(pageToSrc(clip, ns), win0, win1)
+      c.end = clamp(pageToSrc(clip, ne), win0, win1)
     } else {
-      const edge = snapTime(t, d.cutId)
-      if (d.side === 'start') c.start = clamp(edge - lo, 0, d.origEnd - MIN_CUT)
-      else c.end = clamp(edge - lo, d.origStart + MIN_CUT, hi - lo)
+      const edge = pageToSrc(clip, snapTime(t, d.cutId))
+      if (d.side === 'start') c.start = clamp(edge, win0, d.origEnd - MIN_CUT)
+      else c.end = clamp(edge, d.origStart + MIN_CUT, win1)
     }
     d.moved = true
     draw()
@@ -1106,11 +1176,19 @@ export function ReelTimeline({
     const clip = clipAtTime(clipsRef.current, t)
     let cut: { clipId: string; cutId: string } | null = null
     if (clip && inEditArea(y)) {
-      const hit = findCutAt(cutsFor(clip), t - clip.offset, EDGE_PX / pps, HIT_PX / pps)
+      const hit = findCutAt(cutsFor(clip), pageToSrc(clip, t), EDGE_PX / pps, HIT_PX / pps)
       if (hit) cut = { clipId: clip.id, cutId: cutsFor(clip)[hit.index].id }
     }
     if (cut) selectCut(cut)
-    setMenu({ x: e.clientX, y: e.clientY, clipId: clip?.id ?? null, cut, seam: seamAt(t, y) })
+    setMenu({
+      x: e.clientX,
+      y: e.clientY,
+      t,
+      clipId: clip?.id ?? null,
+      cut,
+      seam: seamAt(t, y),
+      mergeLeftId: mergeCandidate(clip),
+    })
   }
 
   // ─── Library-asset drop: indicator at the nearest clip junction ──────────
@@ -1180,8 +1258,9 @@ export function ReelTimeline({
           {audioOn ? '🔊 Audio' : '🔇 No audio'}
         </button>
         <span className="b-hint">
-          click to scrub (snaps) · ←/→ step a frame · drag to cut · drag a cut to move/resize ·
-          right-click → transition / delete · ⌘Z undo · ⇧⌘Z redo
+          click to scrub (snaps) · ←/→ step a frame · S split at playhead · drag to cut ·
+          drag a cut to move/resize · right-click → transition / split / delete ·
+          ⌘Z undo · ⇧⌘Z redo
         </span>
       </div>
       <div
@@ -1237,6 +1316,28 @@ export function ReelTimeline({
               }}
             >
               Delete cut
+            </button>
+          )}
+          {menu.clipId && onSplitClip && (
+            <button
+              onClick={() => {
+                const clip = clipsRef.current.find((c) => c.id === menu.clipId)
+                if (clip) requestSplit(clip, pageToSrc(clip, menu.t))
+                setMenu(null)
+              }}
+            >
+              Split clip here
+            </button>
+          )}
+          {menu.mergeLeftId && (
+            <button
+              onClick={() => {
+                const clip = clipsRef.current.find((c) => c.id === menu.mergeLeftId)
+                if (clip) requestMerge(clip)
+                setMenu(null)
+              }}
+            >
+              Merge with next clip
             </button>
           )}
           {menu.clipId && (

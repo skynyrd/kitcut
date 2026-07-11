@@ -111,6 +111,18 @@ def test_master_switch_off_suppresses_internal():
     assert "<transition " not in xml
 
 
+def test_trim_window_sets_in_out_points():
+    # src_in=2, src_out=8 of a 10s clip, no cuts → one interval 2..8:
+    # start = 2s = 50f → "5000/2500s", duration = 6s = 150f → "15000/2500s"
+    clip = _clip("a")
+    clip.src_in = 2.0
+    clip.src_out = 8.0
+    xml = _build([clip], transitions=False)
+    # the single asset-clip reads 2s into the source for 6s
+    assert '<asset-clip ref="a0" name="a 1" offset="0/2500s" start="5000/2500s" duration="15000/2500s"' in xml
+    assert xml.count("<asset-clip ") == 1
+
+
 def test_short_handles_skip_transition():
     # cut 0.1..0.2 leaves a tiny head interval (0..0.1 = ~2.5f < 12f) → no transition
     clip = _clip("a", cuts=[_cut(0.1, 5.0, transition=True)])

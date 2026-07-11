@@ -200,7 +200,7 @@ def build_fcpxml(
 
     kept = cutlib.project_kept(project)
     if not kept:
-        kept = [(0.0, duration)]
+        kept = [project.window()]
 
     src_url = "file://" + quote(str(source_path.resolve()))
     name = escape(project.name)
@@ -405,7 +405,7 @@ def build_reel_fcpxml(
             "    </asset>\n"
         )
 
-        kept = cutlib.project_kept(clip) or [(0.0, duration)]
+        kept = cutlib.project_kept(clip) or [clip.window()]
         # starts of cuts the user opted into a transition for; a kept interval whose
         # left edge sits on one of these carries an internal-join transition.
         tstarts = [c.start for c in clip.cuts if c.transition]

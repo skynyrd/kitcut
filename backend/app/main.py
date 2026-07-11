@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -310,13 +311,14 @@ def get_reel_transcript(reel_id: str) -> dict:
     return cutlib.reel_transcript(reel, clips)
 
 
-def _audio_fingerprint(clip_ids: list[str]) -> list[list]:
+def _audio_fingerprint(clips: list[Project]) -> list[list]:
     """Identity of the inputs for the cached reel audio: order + each clip's
-    audio.wav size & mtime. Any add/remove/reorder/re-transcribe changes it."""
+    audio.wav size & mtime + its trim window. Any add/remove/reorder/
+    re-transcribe/split changes it."""
     fp: list[list] = []
-    for cid in clip_ids:
-        st = storage.audio_path(cid).stat()
-        fp.append([cid, st.st_size, int(st.st_mtime)])
+    for p in clips:
+        st = storage.audio_path(p.id).stat()
+        fp.append([p.id, st.st_size, int(st.st_mtime), p.src_in, p.src_out])
     return fp
 
 
@@ -326,25 +328,27 @@ def get_reel_audio(reel_id: str, clips: str | None = None) -> FileResponse:
 
     With `?clips=id1,id2,…` only those clips (a timeline page) are concatenated —
     each subset is cached under its own key. Rebuilt only when the input
-    fingerprint changes; the unified-timeline waveform loads this single file."""
+    fingerprint changes; the unified-timeline waveform loads this single file.
+    Trimmed clips (phase 21) contribute only their window's slice."""
     reel = _require_reel(reel_id)
     # filter to the requested subset (if any), preserving reel running order
     requested = set(clips.split(",")) if clips else None
-    clip_ids = [
-        cid
+    reel_clips = [
+        p
         for cid in reel.clip_ids
-        if storage.load_project(cid) is not None
+        if (p := storage.load_project(cid)) is not None
         and (requested is None or cid in requested)
     ]
-    if not clip_ids:
+    if not reel_clips:
         raise HTTPException(status_code=404, detail="reel has no audio")
 
-    parts = [_ensure_audio(cid) for cid in clip_ids]
-    fp = _audio_fingerprint(clip_ids)
+    parts = [_ensure_audio(p.id) for p in reel_clips]
+    windows = [(p.src_in, p.src_out) for p in reel_clips]
+    fp = _audio_fingerprint(reel_clips)
     key = (
         ""
         if requested is None
-        else hashlib.sha1(",".join(clip_ids).encode()).hexdigest()[:10]
+        else hashlib.sha1(",".join(p.id for p in reel_clips).encode()).hexdigest()[:10]
     )
     out = storage.reel_audio_path(reel_id, key)
     meta = storage.reel_audio_meta_path(reel_id, key)
@@ -356,7 +360,7 @@ def get_reel_audio(reel_id: str, clips: str | None = None) -> FileResponse:
         except Exception:
             cached_fp = None
     if cached_fp != fp or not out.exists():
-        ffmpeg_utils.concat_audio(parts, out)
+        ffmpeg_utils.concat_audio(parts, out, windows=windows)
         meta.write_text(json.dumps(fp))
 
     return FileResponse(out)
@@ -405,8 +409,27 @@ def remove_reel_video(reel_id: str, clip_id: str, delete_media: bool = False) ->
     reel.clip_ids = [c for c in reel.clip_ids if c != clip_id]
     storage.save_reel(reel)
     if delete_media:
-        storage.delete_project(clip_id)
+        storage.delete_project(clip_id, keep_uploads=_source_shared(clip_id))
     return _reel_detail(reel)
+
+
+def _source_shared(clip_id: str) -> bool:
+    """True when another clip (a split twin or an asset sibling) resolves to the
+    same source file — deleting this clip must then keep the upload copy."""
+    src = storage.find_source(clip_id)
+    if src is None:
+        return False
+    try:
+        target = src.resolve()
+    except OSError:
+        return False
+    for p in storage.list_projects():
+        if p.id == clip_id:
+            continue
+        other = storage.find_source(p.id)
+        if other is not None and other.resolve() == target:
+            return True
+    return False
 
 
 class ReelRename(BaseModel):
@@ -468,6 +491,104 @@ def set_junction_transition(reel_id: str, body: JunctionTransition) -> dict:
     )
     reel.disabled_junctions = [c for c in reel.clip_ids if c in disabled]
     storage.save_reel(reel)
+    return _reel_detail(reel)
+
+
+# ---- Split / merge: source-window halves of one clip (phase 21) ----
+
+SPLIT_EDGE_GUARD = 0.25  # s — reject splits this close to the window edge
+
+
+class SplitRequest(BaseModel):
+    t: float  # SOURCE seconds; must lie strictly inside the clip's window
+
+
+@app.post("/api/projects/{project_id}/split")
+def split_clip(project_id: str, body: SplitRequest) -> dict:
+    """Split a clip at source time `t` into two windowed halves. The twin shares
+    the source/proxy/audio via symlinks (a split costs no re-encode); all word/
+    cut data is duplicated as-is — it stays in source time, each half's window
+    clamps what's visible. The twin lands right after the original in the reel."""
+    project = _require_project(project_id)
+    if not project.reel_id:
+        raise HTTPException(status_code=400, detail="clip is not part of a reel")
+    reel = _require_reel(project.reel_id)
+    if project.id not in reel.clip_ids:
+        raise HTTPException(status_code=404, detail="clip not in its reel")
+    lo, hi = project.window()
+    if body.t < lo + SPLIT_EDGE_GUARD or body.t > hi - SPLIT_EDGE_GUARD:
+        raise HTTPException(
+            status_code=400,
+            detail=f"split point must be ≥{SPLIT_EDGE_GUARD}s inside the clip",
+        )
+
+    twin = project.model_copy(deep=True)
+    twin.id = uuid.uuid4().hex[:12]
+    storage.ensure_project_dir(twin.id)
+    # share media via symlinks to the RESOLVED targets (no link chains): same
+    # source, same extracted audio, same proxy — windows are applied at read time
+    src = storage.find_source(project.id)
+    if src is not None:
+        storage.source_path(twin.id, src.suffix).symlink_to(src.resolve())
+    audio = storage.audio_path(project.id)
+    if audio.exists():
+        storage.audio_path(twin.id).symlink_to(audio.resolve())
+    proxy = storage.proxy_path(project.id)
+    if proxy.exists():
+        storage.proxy_path(twin.id).symlink_to(proxy.resolve())
+
+    base = re.sub(r" [①②]$", "", project.name)
+    project.src_out = body.t
+    project.name = f"{base} ①"
+    twin.src_in = body.t
+    twin.name = f"{base} ②"
+    storage.save_project(project)
+    storage.save_project(twin)
+
+    reel.clip_ids.insert(reel.clip_ids.index(project.id) + 1, twin.id)
+    storage.save_reel(reel)
+    return _reel_detail(reel)
+
+
+class MergeRequest(BaseModel):
+    left_id: str  # merge this clip with the one right after it
+
+
+@app.post("/api/reels/{reel_id}/merge")
+def merge_clips(reel_id: str, body: MergeRequest) -> dict:
+    """Re-join two adjacent halves of the same source whose windows touch
+    (`A.src_out == B.src_in`) — the undo of a split. Edits made on either half
+    since the split survive: each half owns its side of the join."""
+    reel = _require_reel(reel_id)
+    if body.left_id not in reel.clip_ids:
+        raise HTTPException(status_code=404, detail="clip not in reel")
+    i = reel.clip_ids.index(body.left_id)
+    if i + 1 >= len(reel.clip_ids):
+        raise HTTPException(status_code=400, detail="no clip after this one")
+    left = _require_project(body.left_id)
+    right = _require_project(reel.clip_ids[i + 1])
+    ls, rs = storage.find_source(left.id), storage.find_source(right.id)
+    if ls is None or rs is None or ls.resolve() != rs.resolve():
+        raise HTTPException(
+            status_code=400, detail="clips are not halves of the same source"
+        )
+    l_lo, l_hi = left.window()
+    r_lo, _r_hi = right.window()
+    if abs(l_hi - r_lo) > 1e-3:
+        raise HTTPException(
+            status_code=400, detail="clips are not adjacent halves (windows don't touch)"
+        )
+
+    t = l_hi
+    left.cuts = cutlib.merge_split_cuts(left.cuts, right.cuts, t)
+    left.segments = cutlib.merge_split_segments(left.segments, right.segments, t)
+    left.src_out = right.src_out
+    left.name = re.sub(r" [①②]$", "", left.name)
+    storage.save_project(left)
+
+    reel.clip_ids.remove(right.id)
+    storage.save_reel(reel)
+    storage.delete_project(right.id)  # rmtree only unlinks the twin's symlinks
     return _reel_detail(reel)
 
 
@@ -671,6 +792,10 @@ def get_audio(project_id: str) -> FileResponse:
 
 def _ensure_audio(project_id: str) -> Path:
     audio = storage.audio_path(project_id)
+    # a split half shares its sibling's audio via symlink; if the sibling's dir
+    # was deleted the link dangles — drop it and re-extract from the source
+    if audio.is_symlink() and not audio.exists():
+        audio.unlink()
     if not audio.exists():
         src = storage.find_source(project_id)
         if src is None:

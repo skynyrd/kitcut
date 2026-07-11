@@ -22,6 +22,7 @@ import {
   getReelTranscript,
   insertReelAsset,
   listReels,
+  mergeClips,
   reelFcpxmlUrl,
   removeReelVideo,
   renameReel,
@@ -31,6 +32,7 @@ import {
   setHiddenWords,
   setJunctionTransition,
   setRemovedWords,
+  splitClip,
   startTranscribe,
   updateCutParams,
   updateReelCutParams,
@@ -166,9 +168,12 @@ function App() {
     return out
   })()
 
-  function activeOffset(): number {
-    // page-local offset of the active clip (0 when it's not on the current page)
-    return pageClipsRef.current.find((c) => c.id === activeIdRef.current)?.offset ?? 0
+  // video (source) time + this bias = page time; accounts for the active clip's
+  // trim window (its offset marks src_in, not source 0). 0 when the active clip
+  // isn't on the current page.
+  function activeBias(): number {
+    const c = pageClipsRef.current.find((x) => x.id === activeIdRef.current)
+    return c ? c.offset - (c.src_in ?? 0) : 0
   }
 
   async function refreshTimeline() {
@@ -395,7 +400,7 @@ function App() {
   // keep the playhead correct when offsets change (reorder), clip switches, or
   // the page changes (offsets rebase to the new page)
   useEffect(() => {
-    setGlobalTime(activeOffset() + (videoRef.current?.currentTime ?? 0))
+    setGlobalTime(activeBias() + (videoRef.current?.currentTime ?? 0))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeline, activeId, currentPage])
 
@@ -462,7 +467,8 @@ function App() {
         if (time >= c.offset) target = c
       }
       if (!target) return
-      const local = Math.max(0, time - target.offset)
+      // page time → clip-local SOURCE time (a trimmed clip starts at src_in)
+      const local = Math.max(0, time - target.offset) + (target.src_in ?? 0)
       if (target.id === activeIdRef.current) {
         const v = videoRef.current
         if (v) v.currentTime = local
@@ -484,7 +490,7 @@ function App() {
     const next = idx >= 0 ? tl.clips[idx + 1] : undefined
     if (!next) return false
     pendingPlayRef.current = true
-    goToClip(next.id, next.kept.length ? next.kept[0][0] : 0)
+    goToClip(next.id, next.kept.length ? next.kept[0][0] : (next.src_in ?? 0))
     return true
   }
 
@@ -503,7 +509,7 @@ function App() {
       pendingPlayRef.current = false
       void v.play()
     }
-    setGlobalTime(activeOffset() + v.currentTime)
+    setGlobalTime(activeBias() + v.currentTime)
   }
 
   async function onAddVideos(files: File[]) {
@@ -543,15 +549,79 @@ function App() {
     }
   }
 
-  // library card "＋": insert after the active clip (else append at the end)
-  function onInsertAssetAfterActive(asset: LibraryAsset) {
-    const idx = clips.findIndex((c) => c.id === activeIdRef.current)
-    void insertAsset(asset.id, idx >= 0 ? idx + 1 : undefined)
-  }
-
   // timeline drop: page-local junction index → reel-wide clip_ids position
   function onInsertAssetAt(assetId: string, pageIndex: number) {
     void insertAsset(assetId, page * PAGE_SIZE + pageIndex)
+  }
+
+  // Split a clip at SOURCE time t; the new half lands right after it.
+  async function onSplitClip(clipId: string, t: number) {
+    if (!reelRef.current) return
+    clipMutation.current += 1
+    try {
+      const detail = await splitClip(clipId, t)
+      setReel(detail.reel)
+      setClips(detail.clips)
+      await refreshTimeline()
+      // the active clip's kept/name changed if it was the one split
+      if (activeIdRef.current === clipId) await loadEditingState(clipId)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // Merge a split's halves back (undo of a split).
+  async function onMergeClips(leftId: string) {
+    if (!reelRef.current) return
+    clipMutation.current += 1
+    try {
+      const detail = await mergeClips(reelRef.current.id, leftId)
+      setReel(detail.reel)
+      setClips(detail.clips)
+      await refreshTimeline()
+      if (activeIdRef.current && !detail.clips.some((c) => c.id === activeIdRef.current)) {
+        goToClip(leftId, 0) // the absorbed right half was active
+      } else if (activeIdRef.current === leftId) {
+        await loadEditingState(leftId)
+      }
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // Library card "＋" / insert at the playhead (phase 21.4): mid-clip → split
+  // there first, then drop the asset into the fresh junction; near a junction
+  // (or no playable position) → plain junction insert.
+  async function onInsertAssetAtPlayhead(asset: LibraryAsset) {
+    const v = videoRef.current
+    const active = pageClipsRef.current.find((c) => c.id === activeIdRef.current)
+    const activeReelIdx = clips.findIndex((c) => c.id === activeIdRef.current)
+    if (!v || !active || activeReelIdx < 0) {
+      // nothing playing: append after the active clip, else at the reel end
+      void insertAsset(asset.id, activeReelIdx >= 0 ? activeReelIdx + 1 : undefined)
+      return
+    }
+    const EDGE = 0.3 // s — treat the playhead as "on the junction" this close in
+    const srcT = v.currentTime
+    const lo = active.src_in ?? 0
+    const hi = lo + (active.duration || 0)
+    if (srcT <= lo + EDGE) {
+      void insertAsset(asset.id, activeReelIdx) // before the active clip
+    } else if (srcT >= hi - EDGE) {
+      void insertAsset(asset.id, activeReelIdx + 1) // after it
+    } else {
+      try {
+        const detail = await splitClip(active.id, srcT)
+        clipMutation.current += 1
+        setReel(detail.reel)
+        setClips(detail.clips)
+        const idx = detail.reel.clip_ids.indexOf(active.id) + 1
+        await insertAsset(asset.id, idx) // refreshes reel + timeline itself
+        if (activeIdRef.current === active.id) await loadEditingState(active.id)
+      } catch (e) {
+        setError(String(e))
+      }
+    }
   }
 
   async function onRemoveClip(id: string) {
@@ -880,10 +950,15 @@ function App() {
     const v = e.currentTarget
     const t = v.currentTime
     setCurrentTime(t)
-    setGlobalTime(activeOffset() + t)
+    setGlobalTime(activeBias() + t)
     if (!previewRef.current) return
-    const active = timelineRef.current?.clips.find((c) => c.id === activeIdRef.current)
-    const dur = active?.duration ?? v.duration ?? Infinity
+    // full SOURCE duration (removesRef is complemented against it, so an
+    // end-of-clip remove for a trimmed clip runs to the source end, not the
+    // window end); `project` is the active clip whenever removesRef is nonempty
+    const dur =
+      (project && project.id === activeIdRef.current ? project.duration : null) ??
+      v.duration ??
+      Infinity
     for (const [s, end] of removesRef.current) {
       if (t >= s && t < end - 0.02) {
         // a cut that runs to the clip's end: hop straight to the next clip instead of
@@ -956,7 +1031,7 @@ function App() {
           onTranscribeAll={onTranscribeAll}
           onStopTranscribe={onStopTranscribe}
         >
-          <LibraryPanel onInsert={onInsertAssetAfterActive} />
+          <LibraryPanel onInsert={onInsertAssetAtPlayhead} />
         </ReelSidebar>
 
         <div className="editor">
@@ -1153,6 +1228,8 @@ function App() {
                         onRemoveClip={onRemoveClip}
                         onToggleJunction={onToggleJunction}
                         onInsertAsset={onInsertAssetAt}
+                        onSplitClip={onSplitClip}
+                        onMergeClips={onMergeClips}
                         videoRef={videoRef}
                       />
                     )

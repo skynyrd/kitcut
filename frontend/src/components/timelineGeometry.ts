@@ -23,6 +23,23 @@ export function transitionMarkers(
   return out
 }
 
+/** Source-time → page-time for a (possibly trimmed) clip: the window start
+ *  `src_in` draws at the clip's `offset`. Identity for untrimmed clips. */
+export function srcToPage(
+  clip: { offset: number; src_in?: number },
+  t: number,
+): number {
+  return clip.offset + (t - (clip.src_in ?? 0))
+}
+
+/** Page-time → clip-local SOURCE time (inverse of `srcToPage`). */
+export function pageToSrc(
+  clip: { offset: number; src_in?: number },
+  g: number,
+): number {
+  return g - clip.offset + (clip.src_in ?? 0)
+}
+
 /** Clip-junction boundaries of a page, in page-rebased seconds: the start of
  *  every clip plus the end of the last. Index `i` doubles as the insert
  *  position "before clip i" (`i === clips.length` → append). */

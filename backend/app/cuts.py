@@ -10,6 +10,7 @@ from .models import (
     CutSource,
     Project,
     Reel,
+    Segment,
     SilenceGap,
     SilenceKind,
 )
@@ -100,19 +101,21 @@ def recompute_auto(
 
 
 def _kept_from_removes(
-    removes: list[tuple[float, float]], duration: float | None
+    removes: list[tuple[float, float]], window: tuple[float, float]
 ) -> list[tuple[float, float]]:
-    if not duration:
+    """Complement of the remove-spans within the clip's source window."""
+    lo, hi = window
+    if hi <= lo:
         return []
-    merged = _merge([(max(0.0, s), min(duration, e)) for s, e in removes])
+    merged = _merge([(max(lo, s), min(hi, e)) for s, e in removes])
     kept: list[tuple[float, float]] = []
-    cursor = 0.0
+    cursor = lo
     for s, e in merged:
         if s > cursor:
             kept.append((cursor, s))
         cursor = max(cursor, e)
-    if cursor < duration:
-        kept.append((cursor, duration))
+    if cursor < hi:
+        kept.append((cursor, hi))
     return kept
 
 
@@ -148,13 +151,13 @@ def project_removes(project: Project) -> list[tuple[float, float]]:
 
 
 def project_kept(project: Project) -> list[tuple[float, float]]:
-    return _kept_from_removes(project_removes(project), project.duration)
+    return _kept_from_removes(project_removes(project), project.window())
 
 
 def project_stats(project: Project) -> dict:
     kept = project_kept(project)
     kept_total = sum(e - s for s, e in kept)
-    dur = project.duration or 0.0
+    dur = project.effective_duration()
     removed_words = sum(1 for seg in project.segments for w in seg.words if w.removed)
     return {
         "n_cuts": len(project.cuts),
@@ -178,6 +181,57 @@ def cuts_payload(project: Project) -> dict:
     }
 
 
+def merge_split_cuts(
+    left: list[CutRegion], right: list[CutRegion], t: float
+) -> list[CutRegion]:
+    """Cut list for re-joined split halves. Each half owns its side of `t` (both
+    kept the full source-time list at split; edits since may have diverged), so
+    take left's cuts clamped to [.., t] and right's clamped to [t, ..]. A cut
+    that was ONE region before the split (same id on both sides, meeting exactly
+    at t) is stitched back into a single region."""
+    out: list[CutRegion] = []
+    for c in left:
+        s, e = c.start, min(c.end, t)
+        if e - s > 1e-9:
+            out.append(c.model_copy(update={"end": e}))
+    for c in right:
+        s, e = max(c.start, t), c.end
+        if e - s <= 1e-9:
+            continue
+        twin = next((x for x in out if x.id == c.id and abs(x.end - s) < 1e-6), None)
+        if twin is not None:
+            twin.end = e
+            continue
+        # same id surviving on both sides but NOT adjacent → keep both pieces
+        cid = c.id if all(x.id != c.id for x in out) else f"{c.id}-r"
+        out.append(c.model_copy(update={"start": s, "id": cid}))
+    return out
+
+
+def merge_split_segments(
+    left: list[Segment], right: list[Segment], t: float
+) -> list[Segment]:
+    """Per-word flags/text for re-joined halves: a word belongs to the half whose
+    window held its midpoint (the same rule the UI uses to display it), so edits
+    made on either half survive the merge. Falls back to left's copy when the
+    halves diverged structurally (shouldn't happen — word lists are never
+    rewritten)."""
+    if len(left) != len(right):
+        return left
+    out: list[Segment] = []
+    for ls, rs in zip(left, right):
+        if ls.id != rs.id or len(ls.words) != len(rs.words):
+            out.append(ls)
+            continue
+        words = [
+            lw if (lw.start + lw.end) / 2 < t else rw
+            for lw, rw in zip(ls.words, rs.words)
+        ]
+        text = "".join(w.text for w in words).strip() if words else ls.text
+        out.append(Segment(id=ls.id, start=ls.start, end=ls.end, text=text, words=words))
+    return out
+
+
 def reel_transcript(reel: Reel, clips: list[Project]) -> dict:
     """Per-clip transcript + real detected silences for the reel-wide transcript
     editor. `clips` in running order; `offset` is the clip's cumulative original
@@ -186,13 +240,15 @@ def reel_transcript(reel: Reel, clips: list[Project]) -> dict:
     out_clips: list[dict] = []
     offset = 0.0
     for p in clips:
-        dur = p.duration or 0.0
+        lo, _hi = p.window()
+        dur = p.effective_duration()
         out_clips.append(
             {
                 "id": p.id,
                 "name": p.name,
                 "offset": round(offset, 3),
                 "duration": dur,
+                "src_in": round(lo, 3),
                 "fps": p.fps,
                 "transcribed": bool(p.segments),
                 "asset_id": p.asset_id,
@@ -221,7 +277,8 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
     total_cuts = 0
     total_words = 0
     for p in clips:
-        dur = p.duration or 0.0
+        lo, _hi = p.window()
+        dur = p.effective_duration()
         kept = project_kept(p)
         stats = project_stats(p)
         out_clips.append(
@@ -229,6 +286,7 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
                 "id": p.id,
                 "name": p.name,
                 "duration": dur,
+                "src_in": round(lo, 3),
                 "offset": round(offset, 3),
                 "width": p.width,
                 "height": p.height,

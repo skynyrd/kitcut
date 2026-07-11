@@ -115,8 +115,10 @@ export interface ReelDetail {
 }
 
 export interface TimelineClip extends ClipSummary {
-  duration: number
+  duration: number // EFFECTIVE duration (the trim window's length)
   offset: number
+  // trim-window start (source seconds): source-time t sits at offset + (t - src_in)
+  src_in: number
   cuts: CutRegion[]
   word_cuts: { start: number; end: number }[]
   kept: [number, number][]
@@ -308,9 +310,11 @@ export interface TranscriptClip {
   id: string
   name: string
   offset: number // reel-cumulative start (seconds), same basis as the timeline
-  duration: number
+  duration: number // effective (trim-window) duration
+  src_in: number // trim-window start in source seconds
   fps: number | null
   transcribed: boolean
+  asset_id?: string | null
   segments: Segment[]
   silences: { start: number; end: number; kind: SilenceKind }[]
   cuts: CutRegion[]
@@ -478,6 +482,28 @@ export async function insertReelAsset(
     body: JSON.stringify({ asset_id: assetId, index: index ?? null }),
   })
   if (!res.ok) throw new Error(`insert asset failed: ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+/** Split a clip at SOURCE time `t` into two windowed halves (phase 21). */
+export async function splitClip(id: string, t: number): Promise<ReelDetail> {
+  const res = await fetch(`/api/projects/${id}/split`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ t }),
+  })
+  if (!res.ok) throw new Error(`split failed: ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+/** Re-join `leftId` with the clip after it (undo of a split). */
+export async function mergeClips(reelId: string, leftId: string): Promise<ReelDetail> {
+  const res = await fetch(`/api/reels/${reelId}/merge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ left_id: leftId }),
+  })
+  if (!res.ok) throw new Error(`merge failed: ${res.status} ${await res.text()}`)
   return res.json()
 }
 

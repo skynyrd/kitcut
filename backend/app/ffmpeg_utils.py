@@ -183,15 +183,49 @@ def silent_audio(dst: Path, duration: float, sample_rate: int = 16000) -> Path:
     return dst
 
 
-def concat_audio(parts: list[Path], dst: Path, sample_rate: int = 16000) -> Path:
+def concat_audio(
+    parts: list[Path],
+    dst: Path,
+    sample_rate: int = 16000,
+    windows: list[tuple[float, float | None]] | None = None,
+) -> Path:
     """Concatenate equal-format WAVs (mono PCM) into one PCM WAV, in order.
 
     Inputs are the per-clip `audio.wav` files (all extracted with the same
     settings), so the concat demuxer joins them cleanly; we re-encode to PCM to
-    keep the output uniform regardless of source quirks."""
+    keep the output uniform regardless of source quirks.
+
+    `windows` (one `(src_in, src_out)` per part, `None` end = full) slices each
+    part to its trim window; when any window is non-trivial the sample-accurate
+    `atrim` filter graph is used instead of the concat demuxer."""
     if not parts:
         raise FFmpegError("no audio parts to concatenate")
     dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if windows is not None and any(lo > 0 or hi is not None for lo, hi in windows):
+        cmd = ["ffmpeg", "-y"]
+        for p in parts:
+            cmd += ["-i", str(p)]
+        filters: list[str] = []
+        for i, (lo, hi) in enumerate(windows):
+            trim = f"atrim=start={max(0.0, lo):.6f}"
+            if hi is not None:
+                trim += f":end={hi:.6f}"
+            filters.append(f"[{i}:a]{trim},asetpts=PTS-STARTPTS[a{i}]")
+        joined = "".join(f"[a{i}]" for i in range(len(parts)))
+        filters.append(f"{joined}concat=n={len(parts)}:v=0:a=1[out]")
+        cmd += [
+            "-filter_complex", ";".join(filters),
+            "-map", "[out]",
+            "-ac", "1",
+            "-ar", str(sample_rate),
+            "-c:a", "pcm_s16le",
+            str(dst),
+        ]
+        out = subprocess.run(cmd, capture_output=True, text=True)
+        if out.returncode != 0:
+            raise FFmpegError(out.stderr.strip() or "ffmpeg windowed concat failed")
+        return dst
     listing = "".join(f"file '{p.resolve().as_posix()}'\n" for p in parts)
     tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
     try:

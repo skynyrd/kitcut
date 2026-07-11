@@ -123,12 +123,29 @@ class Project(BaseModel):
     align_error: str | None = None
     status: ProjectStatus = ProjectStatus.created
     error: str | None = None
+    # Source-window trim (phase 21): only [src_in, src_out] of the source is
+    # visible/kept. All per-clip data (words, cuts, silences, speech_regions)
+    # stays in SOURCE time — the window just clamps it. A split duplicates the
+    # Project (same source via symlinks) and sets the halves' windows.
+    src_in: float = 0.0
+    src_out: float | None = None  # None = source end
     segments: list[Segment] = Field(default_factory=list)
     silences: list[SilenceGap] = Field(default_factory=list)
     speech_regions: list[tuple[float, float]] = Field(default_factory=list)
     speech_threshold: float | None = None  # vad_threshold used for speech_regions
     cuts: list[CutRegion] = Field(default_factory=list)
     cut_params: CutParams = Field(default_factory=CutParams)
+
+    def window(self) -> tuple[float, float]:
+        """The effective [in, out] source window, clamped to the duration."""
+        dur = self.duration or 0.0
+        lo = max(0.0, min(self.src_in, dur))
+        hi = dur if self.src_out is None else max(lo, min(self.src_out, dur))
+        return lo, hi
+
+    def effective_duration(self) -> float:
+        lo, hi = self.window()
+        return hi - lo
 
 
 class Reel(BaseModel):

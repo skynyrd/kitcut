@@ -219,6 +219,159 @@ class TestLibrary:
             storage.delete_asset(asset["id"])
 
 
+class TestTrimWindow:
+    """Phase 21: src_in/src_out clamp kept/stats/timeline; split + merge."""
+
+    def test_window_clamps_kept_and_stats(self, client):
+        from app import cuts as cutlib
+        from app.models import CutRegion
+
+        p = Project(
+            id="tw_a", name="A", source_filename="a.mov", duration=30.0,
+            src_in=5.0, src_out=20.0,
+            cuts=[CutRegion(id="c1", start=8.0, end=10.0)],
+        )
+        assert cutlib.project_kept(p) == [(5.0, 8.0), (10.0, 20.0)]
+        stats = cutlib.project_stats(p)
+        assert stats["original_s"] == 15.0
+        assert stats["final_s"] == 13.0
+        assert stats["removed_s"] == 2.0
+
+    def test_timeline_uses_effective_durations(self, client):
+        a = Project(id="tw_b", name="A", source_filename="a.mov", duration=10.0)
+        b = Project(
+            id="tw_c", name="B", source_filename="b.mov", duration=40.0,
+            src_in=5.0, src_out=20.0,
+        )
+        storage.save_project(a)
+        storage.save_project(b)
+        rid = client.post("/api/reels", json={"name": "tw"}).json()["reel"]["id"]
+        reel = storage.load_reel(rid)
+        reel.clip_ids = ["tw_b", "tw_c"]
+        storage.save_reel(reel)
+        try:
+            tl = client.get(f"/api/reels/{rid}/timeline").json()
+            assert [c["offset"] for c in tl["clips"]] == [0.0, 10.0]
+            assert [c["duration"] for c in tl["clips"]] == [10.0, 15.0]
+            assert [c["src_in"] for c in tl["clips"]] == [0.0, 5.0]
+            assert tl["totals"]["original_s"] == 25.0
+            tr = client.get(f"/api/reels/{rid}/transcript").json()
+            assert tr["clips"][1]["src_in"] == 5.0
+            assert tr["clips"][1]["duration"] == 15.0
+        finally:
+            storage.delete_reel(rid)
+            storage.delete_project("tw_b")
+            storage.delete_project("tw_c")
+
+
+class TestSplitMerge:
+    """POST /split duplicates the project into windowed halves; /merge re-joins."""
+
+    def _make_clip(self, tmp_path, rid, cid="sp_a"):
+        d = storage.project_dir(cid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "source.mp4").write_bytes(b"fake-video")
+        (d / "audio.wav").write_bytes(b"fake-audio")
+        p = Project(
+            id=cid, name="talk", source_filename="source.mp4", reel_id=rid,
+            duration=40.0,
+            segments=[Segment(id=0, start=0.0, end=20.0, text="hi there friend", words=[
+                Word(text="hi", start=1.0, end=2.0),
+                Word(text="there", start=9.0, end=11.0),  # midpoint 10 → right half at t=10
+                Word(text="friend", start=15.0, end=16.0),
+            ])],
+        )
+        from app.models import CutRegion
+        p.cuts = [
+            CutRegion(id="left-cut", start=3.0, end=4.0, source="manual"),
+            CutRegion(id="span-cut", start=8.0, end=12.0, source="manual"),
+            CutRegion(id="right-cut", start=30.0, end=31.0, source="manual"),
+        ]
+        storage.save_project(p)
+        return p
+
+    def test_split_then_merge_roundtrip(self, client, tmp_path):
+        rid = client.post("/api/reels", json={"name": "sp"}).json()["reel"]["id"]
+        self._make_clip(tmp_path, rid)
+        reel = storage.load_reel(rid)
+        reel.clip_ids = ["sp_a"]
+        storage.save_reel(reel)
+        twin_id = None
+        try:
+            from app import cuts as cutlib
+            orig = storage.load_project("sp_a")
+            orig_kept = cutlib.project_kept(orig)
+            orig_cuts = [(c.id, c.start, c.end) for c in orig.cuts]
+
+            # guard: too close to the edge
+            r = client.post("/api/projects/sp_a/split", json={"t": 0.1})
+            assert r.status_code == 400
+
+            r = client.post("/api/projects/sp_a/split", json={"t": 10.0})
+            assert r.status_code == 200
+            ids = [c["id"] for c in r.json()["clips"]]
+            assert ids[0] == "sp_a" and len(ids) == 2
+            twin_id = ids[1]
+            a = storage.load_project("sp_a")
+            b = storage.load_project(twin_id)
+            assert a.src_out == 10.0 and b.src_in == 10.0 and b.src_out is None
+            assert a.name == "talk ①" and b.name == "talk ②"
+            # twin shares the same source file via symlink
+            assert storage.find_source(twin_id).resolve() == storage.find_source("sp_a").resolve()
+            assert storage.audio_path(twin_id).exists()
+            # kept splits cleanly: A ⊆ [0,10], B ⊆ [10,40], total preserved
+            ka, kb = cutlib.project_kept(a), cutlib.project_kept(b)
+            assert all(e <= 10.0 for _, e in ka) and all(s >= 10.0 for s, _ in kb)
+            total = sum(e - s for s, e in ka) + sum(e - s for s, e in kb)
+            assert abs(total - sum(e - s for s, e in orig_kept)) < 1e-6
+
+            # merge restores the original single clip
+            r = client.post(f"/api/reels/{rid}/merge", json={"left_id": "sp_a"})
+            assert r.status_code == 200
+            assert [c["id"] for c in r.json()["clips"]] == ["sp_a"]
+            merged = storage.load_project("sp_a")
+            assert merged.src_out is None and merged.src_in == 0.0
+            assert merged.name == "talk"
+            assert [(c.id, c.start, c.end) for c in merged.cuts] == orig_cuts
+            assert cutlib.project_kept(merged) == orig_kept
+            assert storage.load_project(twin_id) is None
+            twin_id = None
+        finally:
+            if twin_id:
+                storage.delete_project(twin_id)
+            storage.delete_reel(rid)
+            storage.delete_project("sp_a")
+
+    def test_merge_keeps_divergent_edits_per_side(self, client, tmp_path):
+        rid = client.post("/api/reels", json={"name": "sp2"}).json()["reel"]["id"]
+        self._make_clip(tmp_path, rid, cid="sp_b")
+        reel = storage.load_reel(rid)
+        reel.clip_ids = ["sp_b"]
+        storage.save_reel(reel)
+        try:
+            r = client.post("/api/projects/sp_b/split", json={"t": 10.0})
+            twin_id = [c["id"] for c in r.json()["clips"]][1]
+            # edit the RIGHT half: drop its cuts, remove its word ("there", mid 10)
+            b = storage.load_project(twin_id)
+            b.cuts = []
+            b.segments[0].words[1].removed = True
+            storage.save_project(b)
+
+            client.post(f"/api/reels/{rid}/merge", json={"left_id": "sp_b"})
+            merged = storage.load_project("sp_b")
+            ids = {c.id for c in merged.cuts}
+            # left side intact; span cut clamped to the left half; right-side cuts gone
+            assert "left-cut" in ids and "right-cut" not in ids
+            span = next(c for c in merged.cuts if c.id == "span-cut")
+            assert (span.start, span.end) == (8.0, 10.0)
+            # the right half's word edit survives (midpoint rule)
+            assert merged.segments[0].words[1].removed is True
+            assert merged.segments[0].words[0].removed is False
+        finally:
+            storage.delete_reel(rid)
+            storage.delete_project("sp_b")
+
+
 class TestReelTranscript:
     """Reel-wide transcript endpoint: segments + real silences per clip."""
 
