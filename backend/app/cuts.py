@@ -195,6 +195,7 @@ def reel_transcript(reel: Reel, clips: list[Project]) -> dict:
                 "duration": dur,
                 "fps": p.fps,
                 "transcribed": bool(p.segments),
+                "asset_id": p.asset_id,
                 "segments": [s.model_dump() for s in p.segments],
                 "silences": [g.model_dump() for g in p.silences],
                 "cuts": [c.model_dump() for c in p.cuts],
@@ -235,6 +236,7 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
                 "status": p.status.value,
                 "language": p.language,
                 "transcribed": bool(p.segments),
+                "asset_id": p.asset_id,
                 "cuts": [c.model_dump() for c in p.cuts],
                 "word_cuts": [
                     {"start": s, "end": e} for s, e in removed_word_spans(p)

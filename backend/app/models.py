@@ -82,11 +82,36 @@ class ProjectStatus(str, Enum):
     error = "error"
 
 
+class AssetKind(str, Enum):
+    video = "video"
+    audio = "audio"
+
+
+class LibraryAsset(BaseModel):
+    """A named, reusable snippet (gag clip, stinger, SFX) uploaded once into the
+    global library (`media/library/<id>/`) and dropped into any reel. The library
+    keeps its own COPY of the file, so it survives the original moving."""
+
+    id: str
+    name: str
+    kind: AssetKind
+    duration: float | None = None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    audio_rate: int | None = None
+    source_filename: str
+    created_at: float = 0.0
+
+
 class Project(BaseModel):
     id: str
     name: str
     source_filename: str
     reel_id: str | None = None
+    # set when this clip is an inserted library asset (source symlinks the
+    # library copy); the UI badges these and skips them in "transcribe all"
+    asset_id: str | None = None
     duration: float | None = None
     width: int | None = None
     height: int | None = None

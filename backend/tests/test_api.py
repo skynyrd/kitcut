@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
+from app import main as main_mod
 from app import storage
 from app.models import Project, Segment, SilenceGap, Word
 
@@ -9,6 +10,33 @@ from app.models import Project, Segment, SilenceGap, Word
 def client():
     """Create a test client for the FastAPI app."""
     return TestClient(app)
+
+
+@pytest.fixture
+def fake_ffmpeg(monkeypatch):
+    """Stub every ffmpeg/ffprobe touchpoint used by upload/insert flows, so API
+    tests exercise the endpoints without real media."""
+    meta = {
+        "duration": 2.0,
+        "width": 1920,
+        "height": 1080,
+        "fps": 25.0,
+        "has_audio": True,
+        "audio_rate": 48000,
+    }
+    monkeypatch.setattr(main_mod.ffmpeg_utils, "probe", lambda src: dict(meta))
+    monkeypatch.setattr(
+        main_mod.ffmpeg_utils,
+        "extract_thumb",
+        lambda src, dst, at, height=270: dst.write_bytes(b"jpg") or dst,
+    )
+    monkeypatch.setattr(
+        main_mod.ffmpeg_utils,
+        "extract_audio",
+        lambda src, dst, sample_rate=16000: dst.write_bytes(b"wav") or dst,
+    )
+    monkeypatch.setattr(main_mod, "_enqueue_proxy", lambda project_id: None)
+    return meta
 
 
 class TestHealth:
@@ -97,6 +125,98 @@ class TestTransitions:
             assert r.status_code == 404
         finally:
             storage.delete_reel(rid)
+
+
+class TestLibrary:
+    """Global asset library: upload/rename/delete + insert into a reel."""
+
+    def _upload(self, client, name="gag.mp4"):
+        r = client.post(
+            "/api/library", files=[("files", (name, b"fake-bytes", "video/mp4"))]
+        )
+        assert r.status_code == 200
+        return r.json()[0]
+
+    def test_upload_lists_and_renames(self, client, fake_ffmpeg):
+        asset = self._upload(client, "1 minute later.mp4")
+        try:
+            assert asset["kind"] == "video"
+            assert asset["duration"] == 2.0
+            assert asset["name"] == "1 minute later"
+            listed = client.get("/api/library").json()
+            assert any(a["id"] == asset["id"] for a in listed)
+            # thumbnail was generated (stubbed) and served
+            assert client.get(f"/api/library/{asset['id']}/thumb").status_code == 200
+            assert client.get(f"/api/library/{asset['id']}/media").status_code == 200
+            r = client.put(
+                f"/api/library/{asset['id']}/name", json={"name": "later gag"}
+            )
+            assert r.json()["name"] == "later gag"
+        finally:
+            storage.delete_asset(asset["id"])
+
+    def test_audio_kind_detected(self, client, fake_ffmpeg, monkeypatch):
+        monkeypatch.setattr(
+            main_mod.ffmpeg_utils,
+            "probe",
+            lambda src: {
+                "duration": 0.5, "width": None, "height": None, "fps": None,
+                "has_audio": True, "audio_rate": 44100,
+            },
+        )
+        asset = self._upload(client, "scratch.wav")
+        try:
+            assert asset["kind"] == "audio"
+            # no video stream → no thumb
+            assert client.get(f"/api/library/{asset['id']}/thumb").status_code == 404
+        finally:
+            storage.delete_asset(asset["id"])
+
+    def test_insert_into_reel_and_delete_guard(self, client, fake_ffmpeg):
+        asset = self._upload(client)
+        a = Project(id="lib_a", name="A", source_filename="a.mov", duration=10.0)
+        b = Project(id="lib_b", name="B", source_filename="b.mov", duration=8.0)
+        storage.save_project(a)
+        storage.save_project(b)
+        rid = client.post("/api/reels", json={"name": "libreel"}).json()["reel"]["id"]
+        reel = storage.load_reel(rid)
+        reel.clip_ids = ["lib_a", "lib_b"]
+        storage.save_reel(reel)
+        clip_id = None
+        try:
+            r = client.post(
+                f"/api/reels/{rid}/assets",
+                json={"asset_id": asset["id"], "index": 1},
+            )
+            assert r.status_code == 200
+            detail = r.json()
+            ids = [c["id"] for c in detail["clips"]]
+            clip_id = ids[1]
+            assert ids[0] == "lib_a" and ids[2] == "lib_b"
+            assert detail["clips"][1]["asset_id"] == asset["id"]
+            assert detail["clips"][1]["status"] == "transcribed"
+            # timeline offsets accumulate across the inserted asset
+            tl = client.get(f"/api/reels/{rid}/timeline").json()
+            assert [c["offset"] for c in tl["clips"]] == [0.0, 10.0, 12.0]
+            assert tl["clips"][1]["asset_id"] == asset["id"]
+            # eager audio: the clip's WAV exists without any reel-audio request
+            assert storage.audio_path(clip_id).exists()
+            # deletion refused while referenced, listing the reel by name
+            r = client.delete(f"/api/library/{asset['id']}")
+            assert r.status_code == 409
+            assert "libreel" in r.json()["detail"]
+            # removing the clip frees the asset; the library copy is untouched
+            client.delete(f"/api/reels/{rid}/videos/{clip_id}?delete_media=true")
+            clip_id = None
+            assert storage.find_asset_source(asset["id"]) is not None
+            assert client.delete(f"/api/library/{asset['id']}").status_code == 200
+        finally:
+            if clip_id:
+                storage.delete_project(clip_id)
+            storage.delete_reel(rid)
+            storage.delete_project("lib_a")
+            storage.delete_project("lib_b")
+            storage.delete_asset(asset["id"])
 
 
 class TestReelTranscript:

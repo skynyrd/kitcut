@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { reelAudioUrl, type CutRegion, type TimelineClip } from '../api'
+import { ASSET_DRAG_TYPE } from './LibraryPanel'
 import {
   clipAtTime,
   findCutAt,
+  nearestJunction,
   nearestSnap,
   transitionMarkers,
   type CutSide,
@@ -114,6 +116,9 @@ interface Props {
   onClipCutsChange: (clipId: string, cuts: CutRegion[]) => void
   onRemoveClip: (clipId: string) => void
   onToggleJunction: (leftClipId: string, enabled: boolean) => void
+  /** Drop a library asset at a clip junction; `index` is the PAGE-local insert
+   *  position (0..clips.length) — the caller rebases it to the whole reel. */
+  onInsertAsset?: (assetId: string, index: number) => void
   videoRef: RefObject<HTMLVideoElement | null>
 }
 
@@ -164,11 +169,13 @@ export function ReelTimeline({
   onClipCutsChange,
   onRemoveClip,
   onToggleJunction,
+  onInsertAsset,
   videoRef,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const playheadRef = useRef<HTMLDivElement>(null)
+  const droplineRef = useRef<HTMLDivElement>(null)
 
   const [pxPerSec, setPxPerSec] = useState(0)
   const [viewportW, setViewportW] = useState(0)
@@ -211,6 +218,9 @@ export function ReelTimeline({
   onRemoveClipRef.current = onRemoveClip
   const onToggleJunctionRef = useRef(onToggleJunction)
   onToggleJunctionRef.current = onToggleJunction
+  const onInsertAssetRef = useRef(onInsertAsset)
+  onInsertAssetRef.current = onInsertAsset
+  const dropIdxRef = useRef<number | null>(null) // page-local junction index while dragging an asset
   const peaksRef = useRef<Peaks | null>(null)
   const cursorRef = useRef<number | null>(null) // page-local seconds, or null = off page
   const playingRef = useRef(false)
@@ -300,15 +310,21 @@ export function ReelTimeline({
         ctx.lineWidth = 2
         ctx.strokeRect(x0 + 1, 1, x1 - x0 - 2, CLIP_H - 2)
       }
-      // clip name (clipped to the block)
+      // clip name (clipped to the block); library-asset clips get a gold star
       const bw = x1 - x0 - 8
       if (bw > 14) {
         ctx.save()
         ctx.beginPath()
         ctx.rect(x0 + 4, 0, bw, CLIP_H)
         ctx.clip()
+        let tx = x0 + 6
+        if (c.asset_id) {
+          ctx.fillStyle = TRANS_GOLD
+          ctx.fillText('★', tx, CLIP_H / 2 + 0.5)
+          tx += 12
+        }
         ctx.fillStyle = LABEL_COLOR
-        ctx.fillText(c.name, x0 + 6, CLIP_H / 2 + 0.5)
+        ctx.fillText(c.name, tx, CLIP_H / 2 + 0.5)
         ctx.restore()
       }
     })
@@ -1097,6 +1113,45 @@ export function ReelTimeline({
     setMenu({ x: e.clientX, y: e.clientY, clipId: clip?.id ?? null, cut, seam: seamAt(t, y) })
   }
 
+  // ─── Library-asset drop: indicator at the nearest clip junction ──────────
+  function hideDropline() {
+    dropIdxRef.current = null
+    if (droplineRef.current) droplineRef.current.style.display = 'none'
+  }
+
+  function onAssetDragOver(e: React.DragEvent) {
+    if (!onInsertAssetRef.current) return
+    if (!e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return
+    e.preventDefault() // accept the drop
+    e.dataTransfer.dropEffect = 'copy'
+    const el = scrollRef.current
+    const cv = canvasRef.current
+    const pps = ppsRef.current
+    if (!el || !cv || pps <= 0) return
+    const x = e.clientX - cv.getBoundingClientRect().left
+    const t = (x + el.scrollLeft) / pps
+    const idx = nearestJunction(clipsRef.current, t)
+    dropIdxRef.current = idx
+    const line = droplineRef.current
+    if (line) {
+      const boundary =
+        idx < clipsRef.current.length
+          ? clipsRef.current[idx].offset
+          : total
+      line.style.display = 'block'
+      line.style.left = `${boundary * pps - el.scrollLeft}px`
+    }
+  }
+
+  function onAssetDrop(e: React.DragEvent) {
+    const assetId = e.dataTransfer.getData(ASSET_DRAG_TYPE)
+    const idx = dropIdxRef.current
+    hideDropline()
+    if (!assetId || idx == null) return
+    e.preventDefault()
+    onInsertAssetRef.current?.(assetId, idx)
+  }
+
   // ─── Toolbar actions ─────────────────────────────────────────────────────
   function zoomTo(px: number) {
     setPxPerSec(Math.max(fit, px || fit))
@@ -1129,7 +1184,13 @@ export function ReelTimeline({
           right-click → transition / delete · ⌘Z undo · ⇧⌘Z redo
         </span>
       </div>
-      <div className="rtl-viewport" style={{ height: lanesH }}>
+      <div
+        className="rtl-viewport"
+        style={{ height: lanesH }}
+        onDragOver={onAssetDragOver}
+        onDragLeave={hideDropline}
+        onDrop={onAssetDrop}
+      >
         <div ref={scrollRef} className="rtl-scroll" style={{ height: lanesH }}>
           <canvas
             ref={canvasRef}
@@ -1148,6 +1209,11 @@ export function ReelTimeline({
           ref={playheadRef}
           className="rtl-playhead"
           style={{ top: -PH_OVERFLOW, height: lanesH + PH_OVERFLOW * 2 }}
+        />
+        <div
+          ref={droplineRef}
+          className="rtl-dropline"
+          style={{ display: 'none', top: -PH_OVERFLOW, height: lanesH + PH_OVERFLOW * 2 }}
         />
       </div>
       {menu && (

@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -24,7 +25,16 @@ from pydantic import BaseModel
 from . import cuts as cutlib
 from . import fcpxml, ffmpeg_utils, storage, vad
 from .jobs import jobs
-from .models import CutParams, CutRegion, CutSource, Project, ProjectStatus, Reel
+from .models import (
+    AssetKind,
+    CutParams,
+    CutRegion,
+    CutSource,
+    LibraryAsset,
+    Project,
+    ProjectStatus,
+    Reel,
+)
 from .transcribe import DEFAULT_MODEL, transcribe
 
 app = FastAPI(title="kitcut", version="0.1.0")
@@ -219,6 +229,7 @@ def _clip_summary(p: Project) -> dict:
         "language": p.language,
         "transcribed": bool(p.segments),
         "proxy_ready": storage.proxy_path(p.id).exists(),
+        "asset_id": p.asset_id,
     }
 
 
@@ -457,6 +468,165 @@ def set_junction_transition(reel_id: str, body: JunctionTransition) -> dict:
     )
     reel.disabled_junctions = [c for c in reel.clip_ids if c in disabled]
     storage.save_reel(reel)
+    return _reel_detail(reel)
+
+
+# ---- Library: named reusable snippets (upload once, drop into any reel) ----
+
+
+def _require_asset(asset_id: str) -> LibraryAsset:
+    asset = storage.load_asset(asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="asset not found")
+    return asset
+
+
+def _create_library_asset(file: UploadFile) -> LibraryAsset:
+    """Copy an upload into the library (a library must survive the original
+    moving — unlike reel uploads, which symlink), probe it, thumb it."""
+    asset_id = "asset_" + uuid.uuid4().hex[:10]
+    storage.ensure_asset_dir(asset_id)
+    suffix = Path(file.filename or "").suffix or ".mp4"
+    dst = storage.asset_source_path(asset_id, suffix)
+    with dst.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+
+    try:
+        meta = ffmpeg_utils.probe(dst)
+    except ffmpeg_utils.FFmpegError as exc:
+        storage.delete_asset(asset_id)
+        raise HTTPException(status_code=400, detail=f"could not read media: {exc}")
+
+    kind = AssetKind.video if meta["width"] is not None else AssetKind.audio
+    asset = LibraryAsset(
+        id=asset_id,
+        name=Path(file.filename or asset_id).stem or asset_id,
+        kind=kind,
+        duration=meta["duration"],
+        width=meta["width"],
+        height=meta["height"],
+        fps=meta["fps"],
+        audio_rate=meta.get("audio_rate"),
+        source_filename=dst.name,
+        created_at=time.time(),
+    )
+    storage.save_asset(asset)
+
+    if kind == AssetKind.video:
+        try:
+            ffmpeg_utils.extract_thumb(
+                dst, storage.asset_thumb_path(asset_id), (meta["duration"] or 0.0) * 0.25
+            )
+        except Exception:  # noqa: BLE001 - thumbnail is cosmetic, never fatal
+            pass
+    return asset
+
+
+def _asset_reel_refs(asset_id: str) -> list[str]:
+    """Names of the reels whose clips reference this asset (dedup'd, ordered)."""
+    names: list[str] = []
+    for p in storage.list_projects():
+        if p.asset_id != asset_id:
+            continue
+        reel = storage.load_reel(p.reel_id) if p.reel_id else None
+        label = reel.name if reel else (p.reel_id or "unknown reel")
+        if label not in names:
+            names.append(label)
+    return names
+
+
+@app.get("/api/library")
+def list_library() -> list[LibraryAsset]:
+    return storage.list_library()
+
+
+@app.post("/api/library")
+async def upload_library_assets(files: list[UploadFile] = File(...)) -> list[LibraryAsset]:
+    return [_create_library_asset(f) for f in files]
+
+
+class AssetRename(BaseModel):
+    name: str
+
+
+@app.put("/api/library/{asset_id}/name")
+def rename_library_asset(asset_id: str, body: AssetRename) -> LibraryAsset:
+    asset = _require_asset(asset_id)
+    asset.name = body.name.strip() or asset.name
+    storage.save_asset(asset)
+    return asset
+
+
+@app.delete("/api/library/{asset_id}")
+def delete_library_asset(asset_id: str) -> dict:
+    """Refused while any reel still uses the asset (its clips symlink the
+    library copy) — the error lists those reels so the user can unpick them."""
+    _require_asset(asset_id)
+    refs = _asset_reel_refs(asset_id)
+    if refs:
+        raise HTTPException(
+            status_code=409, detail=f"asset is in use by: {', '.join(refs)}"
+        )
+    storage.delete_asset(asset_id)
+    return {"ok": True}
+
+
+@app.get("/api/library/{asset_id}/thumb")
+def get_asset_thumb(asset_id: str) -> FileResponse:
+    _require_asset(asset_id)
+    thumb = storage.asset_thumb_path(asset_id)
+    if not thumb.exists():
+        raise HTTPException(status_code=404, detail="no thumbnail")
+    return FileResponse(thumb)
+
+
+@app.get("/api/library/{asset_id}/media")
+def get_asset_media(asset_id: str) -> FileResponse:
+    _require_asset(asset_id)
+    src = storage.find_asset_source(asset_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="asset media missing")
+    return FileResponse(src)
+
+
+class InsertAsset(BaseModel):
+    asset_id: str
+    index: int | None = None  # position in clip_ids; None → append
+
+
+@app.post("/api/reels/{reel_id}/assets")
+async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
+    """Insert a video asset into the reel as a normal clip (source symlinks the
+    library copy). No transcription: status `transcribed` with zero segments, so
+    the timeline/export flow treats it as ready immediately."""
+    reel = _require_reel(reel_id)
+    asset = _require_asset(body.asset_id)
+    if asset.kind != AssetKind.video:
+        raise HTTPException(
+            status_code=400, detail="only video assets insert as clips (audio → overlays)"
+        )
+    src = storage.find_asset_source(asset.id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="asset media missing")
+
+    clip = _create_clip_from_path(str(src), reel_id=reel_id)
+    clip.name = asset.name
+    clip.asset_id = asset.id
+    clip.status = ProjectStatus.transcribed
+    storage.save_project(clip)
+
+    # Eager audio extraction (it's a tiny file): the reel-audio concat stats every
+    # clip's audio.wav up front, so it must exist the moment the clip is in the
+    # reel. Sources without an audio stream get an equal-length silent WAV.
+    try:
+        _ensure_audio(clip.id)
+    except (ffmpeg_utils.FFmpegError, HTTPException):
+        ffmpeg_utils.silent_audio(storage.audio_path(clip.id), clip.duration or 1.0)
+
+    idx = len(reel.clip_ids) if body.index is None else max(0, min(body.index, len(reel.clip_ids)))
+    reel.clip_ids.insert(idx, clip.id)
+    storage.save_reel(reel)
+    _enqueue_proxy(clip.id)
     return _reel_detail(reel)
 
 

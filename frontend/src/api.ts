@@ -72,6 +72,7 @@ export interface Project {
   name: string
   source_filename: string
   reel_id: string | null
+  asset_id?: string | null
   duration: number | null
   width: number | null
   height: number | null
@@ -97,6 +98,7 @@ export interface ClipSummary {
   language: string | null
   transcribed: boolean
   proxy_ready: boolean
+  asset_id?: string | null // set when the clip is an inserted library asset
 }
 
 export interface Reel {
@@ -403,6 +405,88 @@ export async function setJunctionTransition(
 
 export function reelFcpxmlUrl(id: string): string {
   return `/api/reels/${id}/export/fcpxml`
+}
+
+// ---- Library: named reusable snippets (upload once, drop into any reel) ----
+
+export type AssetKind = 'video' | 'audio'
+
+export interface LibraryAsset {
+  id: string
+  name: string
+  kind: AssetKind
+  duration: number | null
+  width: number | null
+  height: number | null
+  fps: number | null
+  audio_rate: number | null
+  source_filename: string
+  created_at: number
+}
+
+export async function listLibrary(): Promise<LibraryAsset[]> {
+  const res = await fetch('/api/library')
+  if (!res.ok) throw new Error(`list library failed: ${res.status}`)
+  return res.json()
+}
+
+export async function uploadLibraryAssets(files: File[]): Promise<LibraryAsset[]> {
+  const form = new FormData()
+  for (const f of files) form.append('files', f)
+  const res = await fetch('/api/library', { method: 'POST', body: form })
+  if (!res.ok) throw new Error(`upload asset failed: ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+export async function renameLibraryAsset(
+  id: string,
+  name: string,
+): Promise<LibraryAsset> {
+  const res = await fetch(`/api/library/${id}/name`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  })
+  if (!res.ok) throw new Error(`rename asset failed: ${res.status}`)
+  return res.json()
+}
+
+/** Deleting is refused (409) while any reel still uses the asset — the thrown
+ *  message carries the backend's "in use by …" detail for the UI to surface. */
+export async function deleteLibraryAsset(id: string): Promise<void> {
+  const res = await fetch(`/api/library/${id}`, { method: 'DELETE' })
+  if (!res.ok) {
+    let detail = `${res.status}`
+    try {
+      detail = (await res.json()).detail ?? detail
+    } catch {
+      /* keep the status */
+    }
+    throw new Error(detail)
+  }
+}
+
+/** Insert a video asset into the reel as a clip at `index` (omit → append). */
+export async function insertReelAsset(
+  reelId: string,
+  assetId: string,
+  index?: number,
+): Promise<ReelDetail> {
+  const res = await fetch(`/api/reels/${reelId}/assets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ asset_id: assetId, index: index ?? null }),
+  })
+  if (!res.ok) throw new Error(`insert asset failed: ${res.status} ${await res.text()}`)
+  return res.json()
+}
+
+export function libraryThumbUrl(id: string): string {
+  return `/api/library/${id}/thumb`
+}
+
+export function libraryMediaUrl(id: string): string {
+  return `/api/library/${id}/media`
 }
 
 /** Concatenated audio of the reel (one continuous WAV). `v` is a cache-busting

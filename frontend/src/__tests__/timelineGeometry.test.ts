@@ -1,5 +1,31 @@
 import { describe, expect, it } from 'vitest'
-import { clipAtTime, findCutAt } from '../components/timelineGeometry'
+import {
+  clipAtTime,
+  findCutAt,
+  junctionTimes,
+  nearestJunction,
+} from '../components/timelineGeometry'
+
+describe('junctions (asset-drop targets)', () => {
+  const clips = [
+    { offset: 0, duration: 10 },
+    { offset: 10, duration: 5 },
+    { offset: 15, duration: 5 },
+  ]
+
+  it('junctionTimes covers every boundary incl. the reel end', () => {
+    expect(junctionTimes(clips)).toEqual([0, 10, 15, 20])
+    expect(junctionTimes([])).toEqual([])
+  })
+
+  it('nearestJunction returns the insert index of the closest boundary', () => {
+    expect(nearestJunction(clips, 0.4)).toBe(0) // near the head → insert before clip 0
+    expect(nearestJunction(clips, 9)).toBe(1) // mid-reel boundary
+    expect(nearestJunction(clips, 12.4)).toBe(1)
+    expect(nearestJunction(clips, 13)).toBe(2)
+    expect(nearestJunction(clips, 19)).toBe(3) // tail → append
+  })
+})
 
 describe('clipAtTime', () => {
   const clips = [

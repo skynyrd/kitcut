@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ClipSummary } from '../api'
 
 interface Props {
@@ -13,6 +13,7 @@ interface Props {
   onAddVideos: (files: File[]) => void
   onTranscribeAll: () => void
   onStopTranscribe: () => void
+  children?: ReactNode // extra sidebar sections (the library panel)
 }
 
 interface MenuState {
@@ -33,6 +34,7 @@ export function ReelSidebar({
   onAddVideos,
   onTranscribeAll,
   onStopTranscribe,
+  children,
 }: Props) {
   const [dragId, setDragId] = useState<string | null>(null)
   const [menu, setMenu] = useState<MenuState | null>(null)
@@ -62,6 +64,7 @@ export function ReelSidebar({
 
   function statusText(c: ClipSummary): string {
     if (busyIds.includes(c.id)) return 'transcribing…'
+    if (c.asset_id) return 'library'
     if (c.transcribed) return c.language ?? 'transcribed'
     return c.status
   }
@@ -104,6 +107,11 @@ export function ReelSidebar({
             <span className="clip-index">{i + 1}</span>
             <span className="clip-main">
               <span className="clip-name" title={c.name}>
+                {c.asset_id && (
+                  <span className="clip-asset-badge" title="library asset">
+                    ★{' '}
+                  </span>
+                )}
                 {c.name}
               </span>
               <span className="clip-sub">
@@ -187,6 +195,8 @@ export function ReelSidebar({
           </div>
         )}
       </div>
+
+      {children}
     </aside>
   )
 }

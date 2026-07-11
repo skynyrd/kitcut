@@ -20,6 +20,7 @@ import {
   getReel,
   getReelTimeline,
   getReelTranscript,
+  insertReelAsset,
   listReels,
   reelFcpxmlUrl,
   removeReelVideo,
@@ -40,12 +41,14 @@ import {
   type CutRegion,
   type CutStats,
   type Health,
+  type LibraryAsset,
   type Project,
   type Reel,
   type ReelDetail,
   type ReelTimeline as ReelTimelineData,
   type ReelTranscript as ReelTranscriptData,
 } from './api'
+import { LibraryPanel } from './components/LibraryPanel'
 import { ReelSidebar } from './components/ReelSidebar'
 import { ReelSwitcher } from './components/ReelSwitcher'
 import { ReelTimeline } from './components/ReelTimeline'
@@ -523,6 +526,34 @@ function App() {
   }
 
 
+  // Insert a library asset into the reel at `index` (reel-wide clip_ids position).
+  async function insertAsset(assetId: string, index?: number) {
+    if (!reelRef.current) return
+    clipMutation.current += 1
+    setError(null)
+    try {
+      const detail = await insertReelAsset(reelRef.current.id, assetId, index)
+      setReel(detail.reel)
+      setClips(detail.clips)
+      await refreshTimeline()
+      setAudioRev((n) => n + 1)
+      if (!activeIdRef.current && detail.clips.length) goToClip(detail.clips[0].id, 0)
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  // library card "＋": insert after the active clip (else append at the end)
+  function onInsertAssetAfterActive(asset: LibraryAsset) {
+    const idx = clips.findIndex((c) => c.id === activeIdRef.current)
+    void insertAsset(asset.id, idx >= 0 ? idx + 1 : undefined)
+  }
+
+  // timeline drop: page-local junction index → reel-wide clip_ids position
+  function onInsertAssetAt(assetId: string, pageIndex: number) {
+    void insertAsset(assetId, page * PAGE_SIZE + pageIndex)
+  }
+
   async function onRemoveClip(id: string) {
     if (!reelRef.current) return
     clipMutation.current += 1
@@ -635,8 +666,9 @@ function App() {
 
   async function onTranscribeAll() {
     transcribeAllAbortRef.current = false
+    // library-asset clips are "transcribed with zero segments" by design — skip them
     const targets = clips
-      .filter((c) => !c.transcribed && !busyIds.includes(c.id))
+      .filter((c) => !c.transcribed && !c.asset_id && !busyIds.includes(c.id))
       .map((c) => c.id)
     for (const id of targets) {
       if (transcribeAllAbortRef.current) break
@@ -923,7 +955,9 @@ function App() {
           onAddVideos={onAddVideos}
           onTranscribeAll={onTranscribeAll}
           onStopTranscribe={onStopTranscribe}
-        />
+        >
+          <LibraryPanel onInsert={onInsertAssetAfterActive} />
+        </ReelSidebar>
 
         <div className="editor">
           {!project && (
@@ -935,39 +969,45 @@ function App() {
           {project && (
             <>
               <section className="panel controls">
-                <label>
-                  Model{' '}
-                  <select value={model} onChange={onModel} disabled={activeBusy}>
-                    {MODELS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                        {m === 'medium' || m === 'large-v3' ? ' (better TR)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Language{' '}
-                  <select
-                    value={language}
-                    onChange={(e) => setLanguage(e.target.value)}
-                    disabled={activeBusy}
-                  >
-                    <option value="auto">auto</option>
-                    <option value="tr">Turkish</option>
-                    <option value="en">English</option>
-                  </select>
-                </label>
-                <button onClick={onTranscribeActive} disabled={activeBusy}>
-                  {activeBusy ? 'working…' : transcribed ? 'Re-transcribe' : 'Transcribe'}
-                </button>
-                {activeBusy && (
-                  <div className="progress">
-                    <div className="bar" style={{ width: `${Math.round(progress * 100)}%` }} />
-                    <span className="progress-label">{progressMsg} · {model}</span>
-                  </div>
+                {/* library-asset clips have nothing to transcribe — hide those controls */}
+                {!project.asset_id && (
+                  <>
+                    <label>
+                      Model{' '}
+                      <select value={model} onChange={onModel} disabled={activeBusy}>
+                        {MODELS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                            {m === 'medium' || m === 'large-v3' ? ' (better TR)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Language{' '}
+                      <select
+                        value={language}
+                        onChange={(e) => setLanguage(e.target.value)}
+                        disabled={activeBusy}
+                      >
+                        <option value="auto">auto</option>
+                        <option value="tr">Turkish</option>
+                        <option value="en">English</option>
+                      </select>
+                    </label>
+                    <button onClick={onTranscribeActive} disabled={activeBusy}>
+                      {activeBusy ? 'working…' : transcribed ? 'Re-transcribe' : 'Transcribe'}
+                    </button>
+                    {activeBusy && (
+                      <div className="progress">
+                        <div className="bar" style={{ width: `${Math.round(progress * 100)}%` }} />
+                        <span className="progress-label">{progressMsg} · {model}</span>
+                      </div>
+                    )}
+                  </>
                 )}
                 <div className="meta">
+                  {project.asset_id && <span title="library asset">★ </span>}
                   <strong>{project.name}</strong> · {project.duration?.toFixed(1)}s ·{' '}
                   {project.width}×{project.height} · {project.status}
                   {project.language && ` · ${project.language}`}
@@ -1112,6 +1152,7 @@ function App() {
                         onClipCutsChange={onClipCutsChange}
                         onRemoveClip={onRemoveClip}
                         onToggleJunction={onToggleJunction}
+                        onInsertAsset={onInsertAssetAt}
                         videoRef={videoRef}
                       />
                     )

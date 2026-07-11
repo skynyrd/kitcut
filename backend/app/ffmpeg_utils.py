@@ -146,6 +146,43 @@ def build_proxy(src: Path, dst: Path, height: int = 720, bitrate: str = "4M") ->
     return dst
 
 
+def extract_thumb(src: Path, dst: Path, at: float, height: int = 270) -> Path:
+    """Grab one downscaled frame (library-card thumbnail) at `at` seconds."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss", f"{max(0.0, at):.3f}",
+        "-i", str(src),
+        "-frames:v", "1",
+        "-vf", f"scale=-2:{height}",
+        str(dst),
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise FFmpegError(out.stderr.strip() or "ffmpeg thumbnail failed")
+    return dst
+
+
+def silent_audio(dst: Path, duration: float, sample_rate: int = 16000) -> Path:
+    """Generate a silent mono PCM WAV (stand-in `audio.wav` for clips whose
+    source has no audio stream, so reel-audio concat never 404s)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f", "lavfi",
+        "-t", f"{max(0.01, duration):.3f}",
+        "-i", f"anullsrc=r={sample_rate}:cl=mono",
+        "-c:a", "pcm_s16le",
+        str(dst),
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise FFmpegError(out.stderr.strip() or "ffmpeg silent audio failed")
+    return dst
+
+
 def concat_audio(parts: list[Path], dst: Path, sample_rate: int = 16000) -> Path:
     """Concatenate equal-format WAVs (mono PCM) into one PCM WAV, in order.
 

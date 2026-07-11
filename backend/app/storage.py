@@ -3,7 +3,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-from .models import Project, Reel
+from .models import LibraryAsset, Project, Reel
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 MEDIA_DIR = BASE_DIR / "media"
@@ -12,6 +12,9 @@ MODEL_DIR = BASE_DIR / "models"
 UPLOADS_DIR = BASE_DIR / "uploads"
 # Reels live under the (gitignored) media tree; clips keep their own dirs.
 REELS_DIR = MEDIA_DIR / "reels"
+# Global asset library: named reusable snippets, one dir per asset
+# (asset.json + source.<ext> + thumb.jpg), independent of any reel.
+LIBRARY_DIR = MEDIA_DIR / "library"
 
 
 def project_dir(project_id: str) -> Path:
@@ -93,7 +96,7 @@ def list_projects() -> list[Project]:
         return []
     projects: list[Project] = []
     for child in MEDIA_DIR.iterdir():
-        if child.is_dir() and child.name != REELS_DIR.name:
+        if child.is_dir() and child.name not in (REELS_DIR.name, LIBRARY_DIR.name):
             p = load_project(child.name)
             if p is not None:
                 projects.append(p)
@@ -143,6 +146,76 @@ def list_reels() -> list[Reel]:
         if reel is not None:
             reels.append(reel)
     return reels
+
+
+# ---- Library assets ----
+
+
+def asset_dir(asset_id: str) -> Path:
+    return LIBRARY_DIR / asset_id
+
+
+def ensure_asset_dir(asset_id: str) -> Path:
+    d = asset_dir(asset_id)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def asset_json_path(asset_id: str) -> Path:
+    return asset_dir(asset_id) / "asset.json"
+
+
+def asset_source_path(asset_id: str, suffix: str) -> Path:
+    return asset_dir(asset_id) / f"source{suffix}"
+
+
+def find_asset_source(asset_id: str) -> Path | None:
+    d = asset_dir(asset_id)
+    if not d.exists():
+        return None
+    for p in d.glob("source.*"):
+        return p
+    return None
+
+
+def asset_thumb_path(asset_id: str) -> Path:
+    return asset_dir(asset_id) / "thumb.jpg"
+
+
+def save_asset(asset: LibraryAsset) -> None:
+    ensure_asset_dir(asset.id)
+    asset_json_path(asset.id).write_text(asset.model_dump_json(indent=2))
+
+
+def load_asset(asset_id: str) -> LibraryAsset | None:
+    path = asset_json_path(asset_id)
+    if not path.exists():
+        return None
+    try:
+        return LibraryAsset.model_validate_json(path.read_text())
+    except Exception:
+        return None  # stale/incompatible schema — treat as missing
+
+
+def list_library() -> list[LibraryAsset]:
+    if not LIBRARY_DIR.exists():
+        return []
+    assets: list[LibraryAsset] = []
+    for child in LIBRARY_DIR.iterdir():
+        if child.is_dir():
+            a = load_asset(child.name)
+            if a is not None:
+                assets.append(a)
+    assets.sort(key=lambda a: a.created_at)
+    return assets
+
+
+def delete_asset(asset_id: str) -> None:
+    """Remove a library asset's dir (the library owns its copy — nothing else
+    points here except clip symlinks, which callers must check first)."""
+    d = asset_dir(asset_id)
+    if d.exists():
+        shutil.rmtree(d)
 
 
 def delete_reel(reel_id: str) -> None:

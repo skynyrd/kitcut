@@ -1358,3 +1358,205 @@ header {
   opacity: 0.5;
   cursor: default;
 }
+
+/* ── Library panel (global reusable snippets, below the clip list) ── */
+.library-panel {
+  border-top: 1px solid #8884;
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.library-head {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.library-head h2 {
+  margin: 0;
+  font-size: 1.02rem;
+  flex: 1 1 auto;
+}
+
+.library-chevron {
+  display: inline-block;
+  transition: transform 0.12s;
+  opacity: 0.6;
+  font-size: 0.8rem;
+}
+
+.library-chevron.open {
+  transform: rotate(90deg);
+}
+
+.library-error {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+.library-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  border-radius: 8px;
+}
+
+.library-list.drag-over {
+  outline: 2px dashed #1e3a5f;
+  outline-offset: -2px;
+}
+
+.library-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border: 1px solid #8883;
+  border-radius: 8px;
+  cursor: grab;
+  flex-wrap: wrap;
+}
+
+.library-item:hover {
+  border-color: #8886;
+}
+
+.library-thumb {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #16243d;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.library-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.library-audio-icon {
+  font-size: 0.95rem;
+}
+
+.library-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.library-name {
+  font-size: 0.82rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-rename {
+  font-size: 0.82rem;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.library-sub {
+  font-size: 0.68rem;
+  opacity: 0.6;
+}
+
+.library-insert {
+  flex: 0 0 auto;
+  border: 1px solid #1e3a5f;
+  background: #1e3a5f;
+  color: #fff;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 3px 6px;
+}
+
+.library-delete {
+  flex: 0 0 auto;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.4;
+  cursor: pointer;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 2px 4px;
+}
+
+.library-delete:hover {
+  opacity: 1;
+  color: #c0392b;
+}
+
+.library-preview {
+  flex: 1 0 100%;
+}
+
+.library-preview video,
+.library-preview audio {
+  width: 100%;
+  border-radius: 6px;
+}
+
+.library-empty {
+  font-size: 0.75rem;
+  padding: 6px 4px;
+}
+
+.library-upload {
+  font-size: 0.82rem;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #8885;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.library-upload:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* sidebar star for library-asset clips */
+.clip-asset-badge {
+  color: #ffc233;
+}
+
+/* gold insert indicator while dragging a library asset over the timeline */
+.rtl-dropline {
+  position: absolute;
+  width: 2px;
+  margin-left: -1px;
+  background: #ffc233;
+  box-shadow: 0 0 6px rgba(255, 194, 51, 0.85);
+  pointer-events: none;
+  z-index: 31;
+}

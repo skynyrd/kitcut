@@ -23,6 +23,33 @@ export function transitionMarkers(
   return out
 }
 
+/** Clip-junction boundaries of a page, in page-rebased seconds: the start of
+ *  every clip plus the end of the last. Index `i` doubles as the insert
+ *  position "before clip i" (`i === clips.length` → append). */
+export function junctionTimes(
+  clips: { offset: number; duration?: number | null }[],
+): number[] {
+  const out = clips.map((c) => c.offset)
+  if (clips.length) {
+    const last = clips[clips.length - 1]
+    out.push(last.offset + (last.duration || 0))
+  }
+  return out
+}
+
+/** Index of the junction nearest to `t` (see `junctionTimes`); 0 when empty. */
+export function nearestJunction(
+  clips: { offset: number; duration?: number | null }[],
+  t: number,
+): number {
+  const bounds = junctionTimes(clips)
+  let best = 0
+  for (let i = 1; i < bounds.length; i++) {
+    if (Math.abs(t - bounds[i]) < Math.abs(t - bounds[best])) best = i
+  }
+  return best
+}
+
 /** Snap `value` to the nearest of `targets` within `threshold`; else return `value`. */
 export function nearestSnap(value: number, targets: number[], threshold: number): number {
   let best = value
