@@ -96,7 +96,9 @@ function App() {
   const [reelTranscript, setReelTranscript] = useState<ReelTranscriptData | null>(null)
 
   const paramTimer = useRef<number | null>(null)
-  const cutTimer = useRef<number | null>(null)
+  // per-clip debounce timers: a single cross-clip cut commits several clips in one
+  // tick, so one shared timer would let each call cancel the previous clip's save
+  const cutTimers = useRef<Map<string, number>>(new Map())
   // bumped on any clip-membership change (add/remove/reorder) so the background
   // proxy poll can discard a getReel result that raced with the mutation
   const clipMutation = useRef(0)
@@ -468,15 +470,23 @@ function App() {
     }, 50) // 50ms debounce
   }
 
-  function onVideoEnded() {
+  // Move preview playback to the next clip, landing on its first kept frame so a
+  // leading cut is skipped before anything renders. Returns false when there's no
+  // next clip (end of reel). Used by both the natural 'ended' event and the
+  // end-of-clip cut case in onTimeUpdate.
+  function advanceToNextClip(): boolean {
     const tl = timelineRef.current
-    if (!tl) return
+    if (!tl) return false
     const idx = tl.clips.findIndex((c) => c.id === activeIdRef.current)
     const next = idx >= 0 ? tl.clips[idx + 1] : undefined
-    if (next) {
-      pendingPlayRef.current = true
-      goToClip(next.id, 0)
-    }
+    if (!next) return false
+    pendingPlayRef.current = true
+    goToClip(next.id, next.kept.length ? next.kept[0][0] : 0)
+    return true
+  }
+
+  function onVideoEnded() {
+    advanceToNextClip()
   }
 
   function onVideoLoaded() {
@@ -690,19 +700,25 @@ function App() {
     // keep the active project's cuts in sync so transcript-gap edits read a current
     // list (the debounced save below is the source of truth for kept/timeline)
     setProject((prev) => (prev && prev.id === clipId ? { ...prev, cuts: next } : prev))
-    if (cutTimer.current) clearTimeout(cutTimer.current)
-    cutTimer.current = window.setTimeout(async () => {
-      try {
-        const payload = await replaceCuts(clipId, next)
-        if (clipId === activeIdRef.current) {
-          setKept(payload.kept)
-          setStats(payload.stats)
+    const timers = cutTimers.current
+    const existing = timers.get(clipId)
+    if (existing) clearTimeout(existing)
+    timers.set(
+      clipId,
+      window.setTimeout(async () => {
+        timers.delete(clipId)
+        try {
+          const payload = await replaceCuts(clipId, next)
+          if (clipId === activeIdRef.current) {
+            setKept(payload.kept)
+            setStats(payload.stats)
+          }
+          await refreshTimeline()
+        } catch (e) {
+          setError(String(e))
         }
-        await refreshTimeline()
-      } catch (e) {
-        setError(String(e))
-      }
-    }, 200)
+      }, 200),
+    )
   }
 
   // Toggle the auto clip-to-clip transition that follows `leftClipId`, then refresh
@@ -834,8 +850,14 @@ function App() {
     setCurrentTime(t)
     setGlobalTime(activeOffset() + t)
     if (!previewRef.current) return
+    const active = timelineRef.current?.clips.find((c) => c.id === activeIdRef.current)
+    const dur = active?.duration ?? v.duration ?? Infinity
     for (const [s, end] of removesRef.current) {
       if (t >= s && t < end - 0.02) {
+        // a cut that runs to the clip's end: hop straight to the next clip instead of
+        // seeking to (and flashing) this clip's own last frame — that stray frame at
+        // the junction is exactly the "single frame between two clips" artifact
+        if (end >= dur - 0.05 && advanceToNextClip()) return
         v.currentTime = end + 0.001
         break
       }

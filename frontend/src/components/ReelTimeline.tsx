@@ -53,7 +53,13 @@ const AUDIO_KEY = 'kitcut.reelAudio'
 // pointer drag state machine for the cut lane
 type Drag =
   | { mode: 'scrub'; downT: number; moved: boolean }
-  | { mode: 'create'; clipId: string; anchor: number; cutId: string; started: boolean }
+  | {
+      mode: 'create'
+      anchor: number // reel-global seconds (unsnapped) of the drag origin
+      anchorClipId: string // clip the drag started in (drives which piece gets selected)
+      started: boolean
+      cutIds: Map<string, string> // clipId → the cut id this drag placed in that clip
+    }
   | {
       mode: 'move' | 'resize'
       clipId: string
@@ -77,6 +83,7 @@ type Seam =
 // whole video from the reel — a deliberate, heavier action).
 type UndoEntry =
   | { kind: 'cuts'; clipId: string; prev: CutRegion[] } // restore a clip's cut list
+  | { kind: 'cuts-multi'; clips: { clipId: string; prev: CutRegion[] }[] } // one cross-clip gesture
   | { kind: 'junction'; leftId: string; prev: boolean } // restore a junction's enabled state
 
 const newCutId = () => `manual-${Math.random().toString(36).slice(2, 10)}`
@@ -216,6 +223,9 @@ export function ReelTimeline({
   const redoRef = useRef<UndoEntry[]>([])
   // snapshot taken at drag start, pushed to the undo stack only if the drag commits
   const pendingUndoRef = useRef<{ clipId: string; prev: CutRegion[] } | null>(null)
+  // per-clip pre-drag snapshots for an in-progress cross-clip create gesture, taken
+  // lazily as the span grows onto each clip (keyed by clipId)
+  const createUndoRef = useRef<Map<string, CutRegion[]>>(new Map())
 
   const fit = viewportW > 0 && total > 0 ? viewportW / total : 0
   const contentWidth = Math.max(viewportW, total * pxPerSec)
@@ -467,14 +477,20 @@ export function ReelTimeline({
   /** Magnet `t` (page-local seconds) to the nearest clip boundary / other cut
    *  edge / transcript edge / playhead within SNAP_PX. Pixel-based so the pull
    *  feels identical at any zoom. */
-  function snapTime(t: number, excludeId: string | null, includePlayhead = true): number {
+  function snapTime(
+    t: number,
+    exclude: string | Set<string> | null,
+    includePlayhead = true,
+  ): number {
     const pps = ppsRef.current
     if (pps <= 0) return t
+    const skip = (id: string) =>
+      exclude != null && (typeof exclude === 'string' ? id === exclude : exclude.has(id))
     const targets: number[] = []
     for (const c of clipsRef.current) {
       targets.push(c.offset, c.offset + (c.duration || 0))
       for (const cut of cutsFor(c)) {
-        if (cut.id !== excludeId) targets.push(c.offset + cut.start, c.offset + cut.end)
+        if (!skip(cut.id)) targets.push(c.offset + cut.start, c.offset + cut.end)
       }
       for (const w of c.word_cuts) targets.push(c.offset + w.start, c.offset + w.end)
     }
@@ -498,6 +514,14 @@ export function ReelTimeline({
   function captureState(e: UndoEntry): UndoEntry {
     if (e.kind === 'cuts')
       return { kind: 'cuts', clipId: e.clipId, prev: cutsForClipId(e.clipId).map((c) => ({ ...c })) }
+    if (e.kind === 'cuts-multi')
+      return {
+        kind: 'cuts-multi',
+        clips: e.clips.map(({ clipId }) => ({
+          clipId,
+          prev: cutsForClipId(clipId).map((c) => ({ ...c })),
+        })),
+      }
     return { kind: 'junction', leftId: e.leftId, prev: !disabledJunctionsRef.current.includes(e.leftId) }
   }
   function applyEntry(e: UndoEntry) {
@@ -507,6 +531,15 @@ export function ReelTimeline({
       if (sel && sel.clipId === e.clipId && !e.prev.some((c) => c.id === sel.cutId))
         selectedRef.current = null
       commitClip(e.clipId)
+      draw()
+    } else if (e.kind === 'cuts-multi') {
+      const sel = selectedRef.current
+      for (const { clipId, prev } of e.clips) {
+        editsRef.current.set(clipId, prev.map((c) => ({ ...c })))
+        if (sel && sel.clipId === clipId && !prev.some((c) => c.id === sel.cutId))
+          selectedRef.current = null
+        commitClip(clipId)
+      }
       draw()
     } else {
       onToggleJunctionRef.current(e.leftId, e.prev)
@@ -849,14 +882,13 @@ export function ReelTimeline({
       }
     } else {
       selectCut(null)
-      beginEdit(clip.id) // seed the working list so the first move can push the cut
-      pendingUndoRef.current = { clipId: clip.id, prev: cutsForClipId(clip.id).map((c) => ({ ...c })) }
+      createUndoRef.current = new Map() // per-clip snapshots taken lazily as the span grows
       dragRef.current = {
         mode: 'create',
-        clipId: clip.id,
-        anchor: t, // raw; snapped per-edge while dragging
-        cutId: newCutId(),
+        anchor: t, // reel-global; the two outer edges snap while dragging
+        anchorClipId: clip.id,
         started: false,
+        cutIds: new Map(),
       }
     }
     capture(e.pointerId)
@@ -893,40 +925,64 @@ export function ReelTimeline({
       onScrubRef.current(t) // smooth while dragging
       return
     }
-    const clip = clipsRef.current.find((c) => c.id === d.clipId)
-    if (!clip) return
-    const lo = clip.offset
-    const hi = clip.offset + (clip.duration || 0)
-    const list = editsRef.current.get(d.clipId)
-    if (!list) return
-
     if (d.mode === 'create') {
-      // threshold on the RAW drag (anchor is unsnapped) so it can't be trapped by
-      // a snap target sitting on the anchor; snap each edge of the new cut.
+      // threshold on the RAW drag (anchor is unsnapped) so a snap target sitting on
+      // the anchor can't trap it; once past it the gesture is a drag.
       if (!d.started && Math.abs(t - d.anchor) * pps < 3) return // a click, not a drag
-      const a = clamp(snapTime(Math.min(d.anchor, t), d.cutId), lo, hi)
-      const b = clamp(snapTime(Math.max(d.anchor, t), d.cutId), lo, hi)
-      if (!d.started) {
-        d.started = true
-        list.push({
-          id: d.cutId,
-          start: a - lo,
-          end: b - lo,
-          source: 'manual',
-          kind: 'speech',
-          transition: false,
-        })
-      } else {
-        const c = list.find((x) => x.id === d.cutId)
-        if (c) {
-          c.start = a - lo
-          c.end = b - lo
+      d.started = true
+      // Snap only the two OUTER ends of the span. Every internal clip junction is
+      // pinned exactly by max/min against the boundary, so the per-clip pieces abut
+      // with no leftover frame — the whole point of a cross-clip cut.
+      const exclude = new Set(d.cutIds.values())
+      const A = clamp(snapTime(Math.min(d.anchor, t), exclude), 0, total)
+      const B = clamp(snapTime(Math.max(d.anchor, t), exclude), 0, total)
+      const involved = clipsRef.current.filter((c) => {
+        const cs = c.offset
+        const ce = c.offset + (c.duration || 0)
+        return B > cs && A < ce
+      })
+      const nowIn = new Set(involved.map((c) => c.id))
+      // drop pieces on clips the span no longer covers (the drag shrank back)
+      for (const [cid, cutId] of [...d.cutIds]) {
+        if (nowIn.has(cid)) continue
+        const l = editsRef.current.get(cid)
+        if (l) editsRef.current.set(cid, l.filter((x) => x.id !== cutId))
+        d.cutIds.delete(cid)
+      }
+      for (const c of involved) {
+        const cs = c.offset
+        const ce = c.offset + (c.duration || 0)
+        const start = Math.max(A, cs) - cs // 0 exactly when the span covers the left edge
+        const end = Math.min(B, ce) - cs //   dur exactly when it covers the right edge
+        if (!createUndoRef.current.has(c.id)) {
+          createUndoRef.current.set(c.id, cutsForClipId(c.id).map((x) => ({ ...x })))
+          beginEdit(c.id)
+        }
+        const l = editsRef.current.get(c.id)!
+        const cutId = d.cutIds.get(c.id)
+        if (!cutId) {
+          const id = newCutId()
+          d.cutIds.set(c.id, id)
+          l.push({ id, start, end, source: 'manual', kind: 'speech', transition: false })
+        } else {
+          const cut = l.find((x) => x.id === cutId)
+          if (cut) {
+            cut.start = start
+            cut.end = end
+          }
         }
       }
       draw()
       return
     }
 
+    // move / resize — d is now narrowed to a single clip
+    const clip = clipsRef.current.find((c) => c.id === d.clipId)
+    if (!clip) return
+    const lo = clip.offset
+    const hi = clip.offset + (clip.duration || 0)
+    const list = editsRef.current.get(d.clipId)
+    if (!list) return
     const c = list.find((x) => x.id === d.cutId)
     if (!c) return
     if (d.mode === 'move') {
@@ -977,24 +1033,31 @@ export function ReelTimeline({
 
     if (d.mode === 'create') {
       if (!d.started) {
-        pendingUndoRef.current = null
-        dropEditIfClean(d.clipId) // the seed clone was unused → drop it
+        createUndoRef.current.clear() // nothing was seeded
         scrubTo(d.anchor) // a plain click → scrub (snapped to a nearby edge)
         return
       }
-      const list = editsRef.current.get(d.clipId)
-      const cut = list?.find((x) => x.id === d.cutId)
-      if (!list || !cut || cut.end - cut.start < MIN_CUT) {
-        // too short → discard
-        pendingUndoRef.current = null
-        if (list) editsRef.current.set(d.clipId, list.filter((x) => x.id !== d.cutId))
-        dropEditIfClean(d.clipId)
-        draw()
-        return
+      // discard any per-clip piece below MIN_CUT; the survivors commit as ONE undo step
+      const committed: { clipId: string; prev: CutRegion[] }[] = []
+      for (const [cid, cutId] of d.cutIds) {
+        const l = editsRef.current.get(cid)
+        const cut = l?.find((x) => x.id === cutId)
+        if (!l || !cut || cut.end - cut.start < MIN_CUT) {
+          if (l) editsRef.current.set(cid, l.filter((x) => x.id !== cutId))
+          continue
+        }
+        committed.push({ clipId: cid, prev: createUndoRef.current.get(cid) ?? [] })
       }
-      pushPendingUndo()
-      selectCut({ clipId: d.clipId, cutId: d.cutId })
-      commitClip(d.clipId)
+      if (committed.length) {
+        recordUndo({ kind: 'cuts-multi', clips: committed })
+        const anchor = committed.find((c) => c.clipId === d.anchorClipId) ?? committed[0]
+        selectCut({ clipId: anchor.clipId, cutId: d.cutIds.get(anchor.clipId)! })
+        for (const { clipId } of committed) commitClip(clipId)
+      }
+      // clips whose piece was discarded end up unchanged → drop their clean drafts
+      for (const cid of createUndoRef.current.keys()) dropEditIfClean(cid)
+      createUndoRef.current.clear()
+      draw()
       return
     }
 
