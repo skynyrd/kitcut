@@ -539,6 +539,27 @@ export function reelAudioUrl(
   return `/api/reels/${id}/audio${qs ? `?${qs}` : ''}`
 }
 
+/** Server-side waveform peaks (int8 min/max pairs @50/s) for the reel or a
+ *  `clipIds` page subset — replaces downloading + decoding the WAV. `v` is the
+ *  same cache-busting token as `reelAudioUrl`. */
+export function reelPeaksUrl(
+  id: string,
+  v?: number | string,
+  clipIds?: string[],
+): string {
+  const params = new URLSearchParams()
+  if (v != null) params.set('v', String(v))
+  if (clipIds && clipIds.length) params.set('clips', clipIds.join(','))
+  const qs = params.toString()
+  return `/api/reels/${id}/peaks${qs ? `?${qs}` : ''}`
+}
+
+export interface ReelPeaks {
+  rate: number
+  min: number[]
+  max: number[]
+}
+
 export function videoUrl(id: string): string {
   return `/api/projects/${id}/video`
 }

@@ -118,6 +118,12 @@ class Project(BaseModel):
     fps: float | None = None
     audio_rate: int | None = None
     proxy_ready: bool = False  # populated on read from proxy.mp4 existence (preview-only)
+    # per-source ffprobe results cached for export (phase 22.2): start timecode +
+    # true video frame count never change for a given file; `probe_fp` is the
+    # [size, mtime] fingerprint they were probed under (None = never probed)
+    start_tc: str | None = None
+    nb_frames: int | None = None
+    probe_fp: list[int] | None = None
     language: str | None = None
     aligned: bool = False
     align_error: str | None = None
@@ -133,6 +139,11 @@ class Project(BaseModel):
     silences: list[SilenceGap] = Field(default_factory=list)
     speech_regions: list[tuple[float, float]] = Field(default_factory=list)
     speech_threshold: float | None = None  # vad_threshold used for speech_regions
+    # memoized VAD runs keyed by threshold (str for JSON), capped at ~8 entries —
+    # slider back-and-forth over seen thresholds never re-runs Silero
+    speech_regions_cache: dict[str, list[tuple[float, float]]] = Field(
+        default_factory=dict
+    )
     cuts: list[CutRegion] = Field(default_factory=list)
     cut_params: CutParams = Field(default_factory=CutParams)
 

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { reelAudioUrl, type CutRegion, type TimelineClip } from '../api'
+import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { reelPeaksUrl, type CutRegion, type ReelPeaks, type TimelineClip } from '../api'
 import { ASSET_DRAG_TYPE } from './LibraryPanel'
 import {
   clipAtTime,
@@ -137,35 +137,27 @@ interface Peaks {
   fine: number
 }
 
-/** Decode the reel WAV → a fine min/max peaks array. Drawn aggregated per-pixel,
- *  so the same array serves every zoom (no per-zoom recompute). */
-function computePeaks(buf: AudioBuffer): Peaks {
-  const data = buf.getChannelData(0)
-  const dur = buf.duration || 1
-  const fine = Math.min(48000, Math.max(1000, Math.ceil(dur * 200))) // ~5ms buckets
+/** Server-computed int8 peak pairs (@~50/s) → the draw()-ready arrays. Drawn
+ *  aggregated per-pixel, so the same array serves every zoom. Replaces the old
+ *  fetch-WAV + decodeAudioData path (phase 22.3): ~2 KB/s instead of ~32 KB/s
+ *  and no main-thread audio decode. */
+function toPeaks(data: ReelPeaks): Peaks {
+  const fine = data.min.length
   const min = new Float32Array(fine)
   const max = new Float32Array(fine)
-  const per = data.length / fine
   for (let i = 0; i < fine; i++) {
-    const s = Math.floor(i * per)
-    const e = Math.min(data.length, Math.floor((i + 1) * per))
-    let lo = 0
-    let hi = 0
-    for (let j = s; j < e; j++) {
-      const v = data[j]
-      if (v < lo) lo = v
-      if (v > hi) hi = v
-    }
-    min[i] = lo
-    max[i] = hi
+    min[i] = data.min[i] / 127
+    max[i] = data.max[i] / 127
   }
-  return { min, max, dur, fine }
+  return { min, max, dur: fine / (data.rate || 50) || 1, fine }
 }
 
 /** Lane-based reel timeline (canvas). Replaces the WaveSurfer overlay strip:
  *  the waveform is just one (toggleable) lane, so editing/colors/transitions no
- *  longer fight a single stacked plane. 18.1 = clip + wave lanes, playhead, scrub. */
-export function ReelTimeline({
+ *  longer fight a single stacked plane. 18.1 = clip + wave lanes, playhead, scrub.
+ *  memo (22.4): while playing, the playhead runs on the component's own rAF loop
+ *  and globalTime is frozen, so App's per-tick renders skip this tree entirely. */
+export const ReelTimeline = memo(function ReelTimeline({
   reelId,
   clips,
   clipIds,
@@ -698,7 +690,9 @@ export function ReelTimeline({
     }
   }
 
-  // ─── Decode audio → peaks (skipped entirely when the toggle is off) ──────
+  // ─── Fetch server-side peaks (skipped entirely when the toggle is off).
+  // Cut edits don't refetch: audioRev/audioKey only change on clip add/remove/
+  // reorder/split — the audio itself didn't change on a cut save. ──────────
   useEffect(() => {
     if (!audioOn) {
       peaksRef.current = null
@@ -709,20 +703,16 @@ export function ReelTimeline({
     const ctrl = new AbortController()
     ;(async () => {
       try {
-        const res = await fetch(reelAudioUrl(reelId, audioRev, clipIds), {
+        const res = await fetch(reelPeaksUrl(reelId, audioRev, clipIds), {
           signal: ctrl.signal,
         })
-        const arr = await res.arrayBuffer()
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const AC = window.AudioContext || (window as any).webkitAudioContext
-        const actx = new AC()
-        const buf = await actx.decodeAudioData(arr)
-        void actx.close()
+        if (!res.ok) return
+        const data = (await res.json()) as ReelPeaks
         if (aborted) return
-        peaksRef.current = computePeaks(buf)
+        peaksRef.current = toPeaks(data)
         setPeaksRev((n) => n + 1)
       } catch {
-        /* fetch aborted or decode failed — leave the wave lane blank */
+        /* fetch aborted or failed — leave the wave lane blank */
       }
     })()
     return () => {
@@ -1363,4 +1353,4 @@ export function ReelTimeline({
       </p>
     </div>
   )
-}
+})

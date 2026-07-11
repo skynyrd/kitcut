@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import (
@@ -24,7 +25,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from . import cuts as cutlib
-from . import fcpxml, ffmpeg_utils, storage, vad
+from . import fcpxml, ffmpeg_utils, peaks, storage, vad
 from .jobs import jobs
 from .models import (
     AssetKind,
@@ -366,6 +367,25 @@ def get_reel_audio(reel_id: str, clips: str | None = None) -> FileResponse:
     return FileResponse(out)
 
 
+@app.get("/api/reels/{reel_id}/peaks")
+def get_reel_peaks(reel_id: str, clips: str | None = None) -> dict:
+    """Waveform peaks for the reel (or a `?clips=` page subset), concatenated in
+    running order with trim windows applied — int8 min/max pairs at 50/s. The
+    timeline draws these directly instead of downloading + decoding the WAV
+    (phase 22.3). ~2 KB/s of timeline vs ~32 KB/s for the 16 kHz WAV."""
+    reel = _require_reel(reel_id)
+    requested = set(clips.split(",")) if clips else None
+    reel_clips = [
+        p
+        for cid in reel.clip_ids
+        if (p := storage.load_project(cid)) is not None
+        and (requested is None or cid in requested)
+    ]
+    if not reel_clips:
+        raise HTTPException(status_code=404, detail="reel has no audio")
+    return peaks.reel_peaks([(p, _ensure_audio(p.id)) for p in reel_clips])
+
+
 @app.post("/api/reels/{reel_id}/videos")
 async def add_reel_videos(reel_id: str, files: list[UploadFile] = File(...)) -> dict:
     reel = _require_reel(reel_id)
@@ -457,16 +477,20 @@ def delete_reel(reel_id: str) -> dict:
 def update_reel_cut_params(reel_id: str, params: CutParams, apply: str = "all") -> dict:
     """Set the reel default. With apply=all, push it to every clip and recompute.
 
-    Recompute runs VAD per clip synchronously (matches the per-clip endpoint).
+    Per-clip VAD (the cost) runs CONCURRENTLY in a small thread pool — Silero via
+    onnxruntime releases the GIL — and repeated thresholds hit the per-clip memo,
+    so slider drags stay responsive on multi-clip reels (phase 22.1).
     """
     reel = _require_reel(reel_id)
     reel.default_cut_params = params
     storage.save_reel(reel)
     if apply == "all":
-        for cid in reel.clip_ids:
-            clip = storage.load_project(cid)
-            if clip is not None:
-                _apply_cut_params(clip, params)
+        clips = [
+            p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None
+        ]
+        if clips:
+            with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
+                list(pool.map(lambda c: _apply_cut_params(c, params), clips))
     return _reel_detail(reel)
 
 
@@ -809,16 +833,37 @@ def get_cuts(project_id: str) -> dict:
     return cutlib.cuts_payload(_require_project(project_id))
 
 
+VAD_CACHE_MAX = 8  # thresholds memoized per clip (slider back-and-forth is free)
+
+
+def _speech_regions_cached(
+    project: Project, audio: Path, threshold: float
+) -> list[tuple[float, float]]:
+    """Silero VAD memoized per threshold on the Project (phase 22.1) — re-runs
+    only for thresholds never seen before; oldest entries evicted past the cap."""
+    key = f"{threshold:.4f}"
+    cache = project.speech_regions_cache
+    regions = cache.get(key)
+    if regions is None:
+        regions = vad.detect_speech(audio, threshold)
+        cache[key] = regions
+        while len(cache) > VAD_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+    return regions
+
+
 def _apply_cut_params(project: Project, params: CutParams) -> None:
     """Set cut params on a clip and recompute its auto-cuts, keeping manual cuts.
 
-    VAD speech is the keep-signal; only re-run when the threshold changes.
+    VAD speech is the keep-signal; runs only for unseen thresholds (memoized).
     """
     project.cut_params = params
     audio = _ensure_audio(project.id)
 
     if not project.speech_regions or project.speech_threshold != params.vad_threshold:
-        project.speech_regions = vad.detect_speech(audio, params.vad_threshold)
+        project.speech_regions = _speech_regions_cached(
+            project, audio, params.vad_threshold
+        )
         project.speech_threshold = params.vad_threshold
 
     gaps = cutlib.recompute_auto(project, project.speech_regions)
@@ -984,8 +1029,8 @@ def _transcribe_work(project_id: str, model_size: str, language: str | None):
             project.aligned = result.get("aligned", False)
             project.align_error = result.get("align_error")
             progress(0.98, "detecting speech (VAD)")
-            project.speech_regions = vad.detect_speech(
-                storage.audio_path(project_id), project.cut_params.vad_threshold
+            project.speech_regions = _speech_regions_cached(
+                project, storage.audio_path(project_id), project.cut_params.vad_threshold
             )
             project.speech_threshold = project.cut_params.vad_threshold
             project.status = ProjectStatus.transcribed

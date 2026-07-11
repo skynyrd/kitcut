@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CutRegion, ReelTranscript as ReelTranscriptData, TranscriptClip } from '../api'
 import { silenceRows, type SilenceRow } from './transcriptSilences'
 
@@ -80,7 +80,7 @@ function buildTokens(clip: TranscriptClip): Token[] {
  *  per subtitle, prominent silence dividers between rows / at head-tail / clip
  *  boundaries. Drag across words AND silences to select → Cut (⌫) the whole span;
  *  ⌘Z/⇧⌘Z undo. Double-click a word to edit; right-click for more. */
-export function ReelTranscript({
+export const ReelTranscript = memo(function ReelTranscript({
   data,
   activeId,
   currentTime,
@@ -123,6 +123,15 @@ export function ReelTranscript({
   }, [])
 
   const clipById = (id: string) => data?.clips.find((c) => c.id === id) ?? null
+
+  // token building re-derives silence rows + a sort per clip — memoized on the
+  // transcript payload so per-tick re-renders (currentTime) don't rebuild it
+  const tokensByClip = useMemo(() => {
+    const m = new Map<string, Token[]>()
+    for (const c of data?.clips ?? []) m.set(c.id, buildTokens(c))
+    return m
+  }, [data])
+  const tokensFor = (clip: TranscriptClip) => tokensByClip.get(clip.id) ?? buildTokens(clip)
   const snapshotOf = (clip: TranscriptClip): Snapshot => ({
     clipId: clip.id,
     removed: removedPairsOf(clip),
@@ -160,7 +169,7 @@ export function ReelTranscript({
     if (!sel) return
     const clip = clipById(sel.clipId)
     if (!clip) return
-    const toks = buildTokens(clip).filter((t) => t.pos >= sel.lo && t.pos <= sel.hi)
+    const toks = tokensFor(clip).filter((t) => t.pos >= sel.lo && t.pos <= sel.hi)
     if (!toks.length) return
     const removedSet = new Set(removedPairsOf(clip).map(([s, i]) => pkey(s, i)))
     const words = toks.filter((t): t is Extract<Token, { kind: 'word' }> => t.kind === 'word')
@@ -194,7 +203,7 @@ export function ReelTranscript({
     if (!sel) return
     const clip = clipById(sel.clipId)
     if (!clip) return
-    const toks = buildTokens(clip).filter(
+    const toks = tokensFor(clip).filter(
       (t): t is Extract<Token, { kind: 'word' }> =>
         t.kind === 'word' && t.pos >= sel.lo && t.pos <= sel.hi,
     )
@@ -375,7 +384,7 @@ export function ReelTranscript({
     if (!sel) return false
     const clip = clipById(sel.clipId)
     if (!clip) return false
-    const toks = buildTokens(clip).filter((t) => t.pos >= sel.lo && t.pos <= sel.hi)
+    const toks = tokensFor(clip).filter((t) => t.pos >= sel.lo && t.pos <= sel.hi)
     return toks.every((t) =>
       t.kind === 'silence'
         ? t.cut
@@ -398,7 +407,7 @@ export function ReelTranscript({
         </div>
       )}
       {data.clips.map((clip, ci) => {
-        const tokens = buildTokens(clip)
+        const tokens = tokensFor(clip)
         const wordPos = new Map<string, number>()
         const silPos = new Map<number, number>()
         for (const t of tokens)
@@ -480,4 +489,4 @@ export function ReelTranscript({
       )}
     </div>
   )
-}
+})

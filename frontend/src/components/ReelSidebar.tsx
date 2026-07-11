@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ClipSummary } from '../api'
 
 interface Props {
@@ -23,7 +23,9 @@ interface MenuState {
   clipId: string
 }
 
-export function ReelSidebar({
+// memo: App re-renders ~4×/s during playback (subtitle/highlight state); the
+// sidebar's props only change on real clip/list events (phase 22.4)
+export const ReelSidebar = memo(function ReelSidebar({
   clips,
   activeId,
   busyIds,
@@ -201,4 +203,4 @@ export function ReelSidebar({
       {children}
     </aside>
   )
-}
+})

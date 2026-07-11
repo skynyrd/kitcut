@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import type { CutParams, CutStats } from '../api'
 
 export type ApplyScope = 'all' | 'clip'
@@ -45,7 +46,8 @@ function Slider({ label, value, min, max, step, unit, disabled, onChange }: Slid
   )
 }
 
-export function SilenceControls({
+// memo: props only change on real cut-param/stat updates, not playback ticks
+export const SilenceControls = memo(function SilenceControls({
   params,
   stats,
   busy,
@@ -164,4 +166,4 @@ export function SilenceControls({
       )}
     </div>
   )
-}
+})

@@ -372,6 +372,132 @@ class TestSplitMerge:
             storage.delete_project("sp_b")
 
 
+class TestVadCache:
+    """Phase 22.1: repeated thresholds never re-run Silero (memoized per clip)."""
+
+    def test_threshold_flips_hit_cache(self, client, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            main_mod.vad,
+            "detect_speech",
+            lambda audio, th: calls.append(th) or [(0.0, 1.0)],
+        )
+        p = Project(id="vc_a", name="A", source_filename="a.mov", duration=10.0)
+        storage.save_project(p)
+        storage.audio_path("vc_a").write_bytes(b"wav")
+        base = {
+            "mode": "adaptive", "speech_min_silence_ms": 400, "pad_ms": 80,
+            "broll_min_ms": 2500, "broll_keep_ms": 1500, "keep_nonspeech": True,
+        }
+        try:
+            for th, expected_calls in ((0.5, 1), (0.5, 1), (0.6, 2), (0.5, 2), (0.6, 2)):
+                r = client.put(
+                    "/api/projects/vc_a/cut-params", json={**base, "vad_threshold": th}
+                )
+                assert r.status_code == 200
+                assert len(calls) == expected_calls, f"threshold {th}"
+            # the cache round-trips through project.json
+            saved = storage.load_project("vc_a")
+            assert set(saved.speech_regions_cache) == {"0.5000", "0.6000"}
+        finally:
+            storage.delete_project("vc_a")
+
+
+class TestProbeCache:
+    """Phase 22.2: exports read start_tc/nb_frames from the Project, ffprobe
+    only on fingerprint miss."""
+
+    def test_second_export_probes_zero_times(self, client, tmp_path, monkeypatch):
+        from app import fcpxml as fcpmod
+
+        src = tmp_path / "src.mov"
+        src.write_bytes(b"fake-media")
+        counts = {"tc": 0, "frames": 0}
+        monkeypatch.setattr(
+            fcpmod.ffmpeg_utils,
+            "start_timecode",
+            lambda p: counts.__setitem__("tc", counts["tc"] + 1) or None,
+        )
+        monkeypatch.setattr(
+            fcpmod.ffmpeg_utils,
+            "video_frame_count",
+            lambda p: counts.__setitem__("frames", counts["frames"] + 1) or 100_000,
+        )
+        p = Project(
+            id="pc_a", name="A", source_filename="src.mov", duration=10.0,
+            width=1920, height=1080, fps=25.0, audio_rate=48000,
+        )
+        storage.save_project(p)
+        from app.models import Reel
+        reel = Reel(id="pc_reel", name="pc", clip_ids=["pc_a"])
+        try:
+            xml1 = fcpmod.build_reel_fcpxml(reel, [(p, src)], transitions=False)
+            first = dict(counts)
+            assert first["tc"] >= 1 and first["frames"] >= 1
+            # persisted onto the stored project
+            saved = storage.load_project("pc_a")
+            assert saved.nb_frames == 100_000 and saved.probe_fp is not None
+            # a fresh load (new export) probes nothing and emits identical XML
+            xml2 = fcpmod.build_reel_fcpxml(reel, [(saved, src)], transitions=False)
+            assert dict(counts) == first
+            assert xml2 == xml1
+        finally:
+            storage.delete_project("pc_a")
+
+
+class TestPeaks:
+    """Phase 22.3: server-side waveform peaks replace the client WAV decode."""
+
+    @staticmethod
+    def _write_wav(path, seconds=2.0, sr=16000, amp=16384):
+        import math
+        import wave as wavmod
+
+        with wavmod.open(str(path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            n = int(seconds * sr)
+            frames = bytearray()
+            for i in range(n):
+                v = int(amp * math.sin(2 * math.pi * 440 * i / sr))
+                frames += v.to_bytes(2, "little", signed=True)
+            w.writeframes(bytes(frames))
+
+    def test_peaks_endpoint_slices_windows(self, client):
+        a = Project(id="pk_a", name="A", source_filename="a.mov", duration=2.0)
+        b = Project(
+            id="pk_b", name="B", source_filename="b.mov", duration=2.0,
+            src_in=0.5, src_out=1.5,
+        )
+        for p in (a, b):
+            storage.save_project(p)
+            self._write_wav(storage.audio_path(p.id))
+        rid = client.post("/api/reels", json={"name": "pk"}).json()["reel"]["id"]
+        reel = storage.load_reel(rid)
+        reel.clip_ids = ["pk_a", "pk_b"]
+        storage.save_reel(reel)
+        try:
+            r = client.get(f"/api/reels/{rid}/peaks")
+            assert r.status_code == 200
+            data = r.json()
+            assert data["rate"] == 50
+            # A contributes 2.0s * 50 = 100 pairs; B's window 0.5..1.5 → 50
+            assert len(data["min"]) == len(data["max"]) == 150
+            # a full-scale-ish sine reaches near ±64 (amp 16384/32768 * 127)
+            assert max(data["max"]) >= 60 and min(data["min"]) <= -60
+            # per-clip peaks are cached beside the WAV
+            from app import peaks as peaksmod
+
+            assert peaksmod.peaks_path("pk_a").exists()
+            # payload is tiny compared to the WAV it replaces
+            assert len(r.content) < storage.audio_path("pk_a").stat().st_size
+        finally:
+            storage.delete_reel(rid)
+            storage.delete_project("pk_a")
+            storage.delete_project("pk_b")
+
+
 class TestReelTranscript:
     """Reel-wide transcript endpoint: segments + real silences per clip."""
 

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -56,7 +57,6 @@ import { ReelSidebar } from './components/ReelSidebar'
 import { ReelSwitcher } from './components/ReelSwitcher'
 import { ReelTimeline } from './components/ReelTimeline'
 import { ReelTranscript } from './components/ReelTranscript'
-import { ReelWaveTimeline } from './components/ReelWaveTimeline'
 import { SilenceControls } from './components/SilenceControls'
 import './App.css'
 
@@ -94,10 +94,6 @@ function App() {
   const [preview, setPreview] = useState(true)
   const [subs, setSubs] = useState(true)
   const [currentTime, setCurrentTime] = useState(0)
-  // phase 18: try the new lane-based timeline (persisted); old reel stays default
-  const [newTimeline, setNewTimeline] = useState(
-    () => localStorage.getItem('kitcut.newTimeline') === '1',
-  )
   // phase 19: reel-wide transcript (the only transcript editor)
   const [reelTranscript, setReelTranscript] = useState<ReelTranscriptData | null>(null)
 
@@ -118,7 +114,9 @@ function App() {
   const transcribeAllAbortRef = useRef(false)
   const currentJobIdRef = useRef<string | null>(null)
 
-  // refs to read latest values inside async job/video callbacks
+  // refs to read latest values inside async job/video callbacks — and inside
+  // the useCallback'd handlers below (stable identities keep the React.memo on
+  // the big children holding; phase 22.4)
   const reelRef = useRef(reel)
   reelRef.current = reel
   const activeIdRef = useRef(activeId)
@@ -129,6 +127,14 @@ function App() {
   languageRef.current = language
   const timelineRef = useRef(timeline)
   timelineRef.current = timeline
+  const clipsRef = useRef(clips)
+  clipsRef.current = clips
+  const busyIdsRef = useRef(busyIds)
+  busyIdsRef.current = busyIds
+  const scopeRef = useRef(scope)
+  scopeRef.current = scope
+  const projectRef = useRef(project)
+  projectRef.current = project
   const pendingSeekRef = useRef<number | null>(null)
   const pendingPlayRef = useRef(false)
 
@@ -152,6 +158,8 @@ function App() {
   pageClipsRef.current = pageClips
   const tlClipsRef = useRef(tlClips)
   tlClipsRef.current = tlClips
+  const pageRef = useRef(page)
+  pageRef.current = page
 
   // remove spans (complement of kept) drive preview-skip within the active clip.
   // Empty while the loaded editing state isn't for the active clip yet (during
@@ -445,7 +453,7 @@ function App() {
   }
 
   // scrub the unified timeline -> seek the right clip at the right local time (debounced)
-  function onScrub(g: number) {
+  const onScrub = useCallback(function onScrub(g: number) {
     if (!pageClipsRef.current.length) return
     // Immediate UI update for visual feedback (g is page-local time)
     setGlobalTime(g)
@@ -478,7 +486,8 @@ function App() {
         goToClip(target.id, local, true)
       }
     }, 50) // 50ms debounce
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Move preview playback to the next clip, landing on its first kept frame so a
   // leading cut is skipped before anything renders. Returns false when there's no
@@ -513,7 +522,7 @@ function App() {
     setGlobalTime(activeBias() + v.currentTime)
   }
 
-  async function onAddVideos(files: File[]) {
+  const onAddVideos = useCallback(async function onAddVideos(files: File[]) {
     if (!reelRef.current) return
     clipMutation.current += 1
     setError(null)
@@ -530,7 +539,8 @@ function App() {
     } finally {
       setProgressMsg('')
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
 
   // Insert a library asset into the reel at `index` (reel-wide clip_ids position).
@@ -551,12 +561,16 @@ function App() {
   }
 
   // timeline drop: page-local junction index → reel-wide clip_ids position
-  function onInsertAssetAt(assetId: string, pageIndex: number) {
-    void insertAsset(assetId, page * PAGE_SIZE + pageIndex)
-  }
+  const onInsertAssetAt = useCallback(function onInsertAssetAt(
+    assetId: string,
+    pageIndex: number,
+  ) {
+    void insertAsset(assetId, pageRef.current * PAGE_SIZE + pageIndex)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Split a clip at SOURCE time t; the new half lands right after it.
-  async function onSplitClip(clipId: string, t: number) {
+  const onSplitClip = useCallback(async function onSplitClip(clipId: string, t: number) {
     if (!reelRef.current) return
     clipMutation.current += 1
     try {
@@ -569,10 +583,11 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Merge a split's halves back (undo of a split).
-  async function onMergeClips(leftId: string) {
+  const onMergeClips = useCallback(async function onMergeClips(leftId: string) {
     if (!reelRef.current) return
     clipMutation.current += 1
     try {
@@ -588,15 +603,18 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Library card "＋" / insert at the playhead (phase 21.4): mid-clip → split
   // there first, then drop the asset into the fresh junction; near a junction
   // (or no playable position) → plain junction insert.
-  async function onInsertAssetAtPlayhead(asset: LibraryAsset) {
+  const onInsertAssetAtPlayhead = useCallback(async function onInsertAssetAtPlayhead(
+    asset: LibraryAsset,
+  ) {
     const v = videoRef.current
     const active = pageClipsRef.current.find((c) => c.id === activeIdRef.current)
-    const activeReelIdx = clips.findIndex((c) => c.id === activeIdRef.current)
+    const activeReelIdx = clipsRef.current.findIndex((c) => c.id === activeIdRef.current)
     if (!v || !active || activeReelIdx < 0) {
       // nothing playing: append after the active clip, else at the reel end
       void insertAsset(asset.id, activeReelIdx >= 0 ? activeReelIdx + 1 : undefined)
@@ -623,12 +641,13 @@ function App() {
         setError(String(e))
       }
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  async function onRemoveClip(id: string) {
+  const onRemoveClip = useCallback(async function onRemoveClip(id: string) {
     if (!reelRef.current) return
     clipMutation.current += 1
-    const oldIdx = clips.findIndex((c) => c.id === id)
+    const oldIdx = clipsRef.current.findIndex((c) => c.id === id)
     try {
       const detail = await removeReelVideo(reelRef.current.id, id)
       setReel(detail.reel)
@@ -651,9 +670,10 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  async function onReorder(ids: string[]) {
+  const onReorder = useCallback(async function onReorder(ids: string[]) {
     if (!reelRef.current) return
     clipMutation.current += 1
     setClips(
@@ -668,7 +688,8 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   function transcribeClip(id: string): Promise<void> {
     return new Promise((resolve) => {
@@ -735,11 +756,11 @@ function App() {
     if (activeId) await transcribeClip(activeId)
   }
 
-  async function onTranscribeAll() {
+  const onTranscribeAll = useCallback(async function onTranscribeAll() {
     transcribeAllAbortRef.current = false
     // library-asset clips are "transcribed with zero segments" by design — skip them
-    const targets = clips
-      .filter((c) => !c.transcribed && !c.asset_id && !busyIds.includes(c.id))
+    const targets = clipsRef.current
+      .filter((c) => !c.transcribed && !c.asset_id && !busyIdsRef.current.includes(c.id))
       .map((c) => c.id)
     for (let i = 0; i < targets.length; i++) {
       if (transcribeAllAbortRef.current) break
@@ -748,9 +769,10 @@ function App() {
       if (targets[i + 1]) void prepareAudio(targets[i + 1]).catch(() => {})
       await transcribeClip(targets[i])
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
-  async function onStopTranscribe() {
+  const onStopTranscribe = useCallback(async function onStopTranscribe() {
     transcribeAllAbortRef.current = true
     if (currentJobIdRef.current) {
       try {
@@ -760,7 +782,8 @@ function App() {
         setError(String(e))
       }
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // refresh the active clip's editing state from its stored cuts
   async function reloadActiveCuts(id: string) {
@@ -770,7 +793,8 @@ function App() {
     setStats(payload.stats)
   }
 
-  function applyParams(next: CutParams) {
+  const applyParams = useCallback(function applyParams(next: CutParams) {
+    const scope = scopeRef.current
     // optimistic: 'all' edits the reel default, 'clip' edits the active clip
     if (scope === 'all') setReel((r) => (r ? { ...r, default_cut_params: next } : r))
     else setCutParams(next)
@@ -799,10 +823,14 @@ function App() {
         setCutBusy(false)
       }
     }, 250)
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // persist a cut edit to its owning clip (active or not); refresh the timeline
-  function onClipCutsChange(clipId: string, next: CutRegion[]) {
+  const onClipCutsChange = useCallback(function onClipCutsChange(
+    clipId: string,
+    next: CutRegion[],
+  ) {
     // keep the active project's cuts in sync so transcript-gap edits read a current
     // list (the debounced save below is the source of truth for kept/timeline)
     setProject((prev) => (prev && prev.id === clipId ? { ...prev, cuts: next } : prev))
@@ -825,11 +853,15 @@ function App() {
         }
       }, 200),
     )
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // Toggle the auto clip-to-clip transition that follows `leftClipId`, then refresh
   // so the "T" markers reflect the new state.
-  async function onToggleJunction(leftClipId: string, enabled: boolean) {
+  const onToggleJunction = useCallback(async function onToggleJunction(
+    leftClipId: string,
+    enabled: boolean,
+  ) {
     const r = reelRef.current
     if (!r) return
     try {
@@ -838,7 +870,8 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   function seek(t: number) {
     const v = videoRef.current
@@ -846,15 +879,16 @@ function App() {
   }
 
   // reel-wide transcript: seek within any clip (switch active clip if needed)
-  function onSeekClip(clipId: string, t: number) {
+  const onSeekClip = useCallback(function onSeekClip(clipId: string, t: number) {
     if (clipId === activeIdRef.current) seek(t)
     else goToClip(clipId, t)
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // reel-wide transcript: apply a clip's full removed-word list AND its full cut
   // list in one step (a selection can span words + silences). The backend bridges
   // a run of removed words into one contiguous trim; manual cuts trim the silences.
-  async function onApplyClipEdit(
+  const onApplyClipEdit = useCallback(async function onApplyClipEdit(
     clipId: string,
     removed: [number, number][],
     cuts: CutRegion[],
@@ -883,11 +917,15 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // reel-wide transcript: set a clip's full hidden-word list ("remove text only" —
   // keeps the footage, drops the words from the transcript + subtitles).
-  async function onSetClipHiddenWords(clipId: string, hidden: [number, number][]) {
+  const onSetClipHiddenWords = useCallback(async function onSetClipHiddenWords(
+    clipId: string,
+    hidden: [number, number][],
+  ) {
     try {
       await setHiddenWords(clipId, hidden)
       if (clipId === activeIdRef.current) {
@@ -908,10 +946,16 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // reel-wide transcript: edit one word's text on any clip
-  async function onEditClipWord(clipId: string, segId: number, idx: number, text: string) {
+  const onEditClipWord = useCallback(async function onEditClipWord(
+    clipId: string,
+    segId: number,
+    idx: number,
+    text: string,
+  ) {
     try {
       await editWordText(clipId, segId, idx, text)
       if (clipId === activeIdRef.current) {
@@ -932,7 +976,8 @@ function App() {
     } catch (e) {
       setError(String(e))
     }
-  }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // (re)load the whole-reel transcript when it's shown and after any edit (the
   // timeline ref changes on every cut/word change, so this keeps silences fresh)
@@ -954,7 +999,10 @@ function App() {
     const v = e.currentTarget
     const t = v.currentTime
     setCurrentTime(t)
-    setGlobalTime(activeBias() + t)
+    // While PLAYING the timeline playhead is driven by its own rAF loop off the
+    // video element — per-tick globalTime updates would only churn the memoized
+    // timeline's props (phase 22.4). Paused seeks still keep the prop fresh.
+    if (v.paused) setGlobalTime(activeBias() + t)
     if (!previewRef.current) return
     // full SOURCE duration (removesRef is complemented against it, so an
     // end-of-clip remove for a trimmed clip runs to the source end, not the
@@ -982,6 +1030,12 @@ function App() {
   const transcribed = project?.status === 'transcribed'
   const activeBusy = activeId ? busyIds.includes(activeId) : false
   const totals = timeline?.totals
+
+  // stable element so ReelSidebar's `children` prop doesn't defeat its memo
+  const libraryPanel = useMemo(
+    () => <LibraryPanel onInsert={onInsertAssetAtPlayhead} />,
+    [onInsertAssetAtPlayhead],
+  )
 
   const activeSub =
     subs && project && project.id === activeId
@@ -1036,7 +1090,7 @@ function App() {
           onTranscribeAll={onTranscribeAll}
           onStopTranscribe={onStopTranscribe}
         >
-          <LibraryPanel onInsert={onInsertAssetAtPlayhead} />
+          {libraryPanel}
         </ReelSidebar>
 
         <div className="editor">
@@ -1152,20 +1206,6 @@ function App() {
                       <label className="check inline">
                         <input
                           type="checkbox"
-                          checked={newTimeline}
-                          onChange={(e) => {
-                            setNewTimeline(e.target.checked)
-                            localStorage.setItem(
-                              'kitcut.newTimeline',
-                              e.target.checked ? '1' : '0',
-                            )
-                          }}
-                        />
-                        New timeline (beta)
-                      </label>
-                      <label className="check inline">
-                        <input
-                          type="checkbox"
                           checked={preview}
                           onChange={(e) => setPreview(e.target.checked)}
                         />
@@ -1218,28 +1258,23 @@ function App() {
                       </button>
                     </div>
                   )}
-                  {(() => {
-                    const Timeline = newTimeline ? ReelTimeline : ReelWaveTimeline
-                    return (
-                      <Timeline
-                        reelId={timeline.reel.id}
-                        clips={pageClips}
-                        clipIds={pageClipIds}
-                        activeId={activeId}
-                        globalTime={globalTime}
-                        audioRev={audioRev}
-                        disabledJunctions={timeline.reel.disabled_junctions ?? []}
-                        onScrub={onScrub}
-                        onClipCutsChange={onClipCutsChange}
-                        onRemoveClip={onRemoveClip}
-                        onToggleJunction={onToggleJunction}
-                        onInsertAsset={onInsertAssetAt}
-                        onSplitClip={onSplitClip}
-                        onMergeClips={onMergeClips}
-                        videoRef={videoRef}
-                      />
-                    )
-                  })()}
+                  <ReelTimeline
+                    reelId={timeline.reel.id}
+                    clips={pageClips}
+                    clipIds={pageClipIds}
+                    activeId={activeId}
+                    globalTime={globalTime}
+                    audioRev={audioRev}
+                    disabledJunctions={timeline.reel.disabled_junctions ?? []}
+                    onScrub={onScrub}
+                    onClipCutsChange={onClipCutsChange}
+                    onRemoveClip={onRemoveClip}
+                    onToggleJunction={onToggleJunction}
+                    onInsertAsset={onInsertAssetAt}
+                    onSplitClip={onSplitClip}
+                    onMergeClips={onMergeClips}
+                    videoRef={videoRef}
+                  />
                   {transcribed && cutParams && (
                     <SilenceControls
                       params={scope === 'all' && reel ? reel.default_cut_params : cutParams}

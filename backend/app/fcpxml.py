@@ -27,6 +27,26 @@ def _sfx_source() -> Path | None:
     return p if p.exists() else None
 
 
+def _probe_meta(clip: Project, src: Path) -> tuple[str | None, int | None]:
+    """Cached (start_timecode, video_frame_count) for the clip's source — these
+    never change for a given file, but were ffprobed twice per clip on EVERY
+    export (phase 22.2). Probes only when the [size, mtime] fingerprint is new,
+    and persists onto the Project when it already lives on disk (unit-test
+    Projects stay in-memory)."""
+    try:
+        st = src.stat()
+        fp = [int(st.st_size), int(st.st_mtime)]
+    except OSError:
+        fp = None
+    if fp is None or clip.probe_fp != fp:
+        clip.start_tc = ffmpeg_utils.start_timecode(src)
+        clip.nb_frames = ffmpeg_utils.video_frame_count(src)
+        clip.probe_fp = fp
+        if fp is not None and storage.project_json_path(clip.id).exists():
+            storage.save_project(clip)
+    return clip.start_tc, clip.nb_frames
+
+
 def _segment_text(seg: Segment) -> str:
     if seg.words:
         return "".join(
@@ -180,7 +200,7 @@ def build_fcpxml(
 
     # Anchor to the source's start timecode — Final Cut places the media there,
     # so clip in/out points must be timecode-relative, not 0-based.
-    tc = ffmpeg_utils.start_timecode(source_path)
+    tc, nb_frames = _probe_meta(project, source_path)
     if tc:
         t0, drop = _timecode_frames(tc, max(1, round(fps)))
     else:
@@ -194,9 +214,7 @@ def build_fcpxml(
     # Use the video stream's true frame count — the container duration can be
     # longer (audio padding), which over-declares frames and makes FCP reject
     # edits that reach past the last real frame ("no respective media").
-    asset_dur_frames = ffmpeg_utils.video_frame_count(source_path) or int(
-        duration * fd[1] / fd[0]
-    )
+    asset_dur_frames = nb_frames or int(duration * fd[1] / fd[0])
 
     kept = cutlib.project_kept(project)
     if not kept:
@@ -341,7 +359,7 @@ def build_reel_fcpxml(
     first_clip, first_src = clips[0]
     seq_fps = first_clip.fps or 25.0
     seq_fd = _frame_duration(seq_fps)
-    _tc0 = ffmpeg_utils.start_timecode(first_src)
+    _tc0, _ = _probe_meta(first_clip, first_src)
     if _tc0 and ";" in _tc0:  # drop-frame → true 29.97/59.94 grid (matches format f0)
         seq_fd = (1001, 60000) if round(seq_fps) >= 50 else (1001, 30000)
     seq_audio_rate = first_clip.audio_rate or 48000
@@ -375,7 +393,7 @@ def build_reel_fcpxml(
         audio_rate = clip.audio_rate or 48000
         lang = clip.language or "en"
 
-        tc = ffmpeg_utils.start_timecode(src)
+        tc, nb_frames = _probe_meta(clip, src)
         if tc:
             t0, drop = _timecode_frames(tc, max(1, round(fps)))
         else:
@@ -384,7 +402,7 @@ def build_reel_fcpxml(
             fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
         tcfmt = "DF" if drop else "NDF"
         t0_sec = t0 * fd[0] / fd[1]
-        asset_dur_frames = ffmpeg_utils.video_frame_count(src) or int(
+        asset_dur_frames = nb_frames or int(
             duration * fd[1] / fd[0]
         )  # true video frames; see build_fcpxml
         if idx == 0:
