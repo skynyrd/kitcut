@@ -355,6 +355,15 @@ export async function removeReelVideo(
   return res.json()
 }
 
+/** Prefetch a clip's extracted audio so "transcribe all" overlaps clip N+1's
+ *  extraction with clip N's ASR. Fire-and-forget on the backend. */
+export async function prepareAudio(projectId: string): Promise<void> {
+  const res = await fetch(`/api/projects/${projectId}/prepare-audio`, {
+    method: 'POST',
+  })
+  if (!res.ok) throw new Error(`prepare audio failed: ${res.status}`)
+}
+
 export async function cancelJob(jobId: string): Promise<void> {
   const res = await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' })
   if (!res.ok) throw new Error(`cancel job failed: ${res.status}`)

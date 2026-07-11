@@ -7,6 +7,7 @@ interface Props {
   busyIds: string[]
   progressMsg: string
   pageSize: number
+  model: string // ASR model "transcribe all" will use (hint text only)
   onSelect: (id: string) => void
   onReorder: (clipIds: string[]) => void
   onRemove: (id: string) => void
@@ -28,6 +29,7 @@ export function ReelSidebar({
   busyIds,
   progressMsg,
   pageSize,
+  model,
   onSelect,
   onReorder,
   onRemove,
@@ -176,7 +178,7 @@ export function ReelSidebar({
         )}
         {!allTranscribed && clips.length > 0 && !isTranscribingAny && (
           <span className="muted" style={{ fontSize: '0.85em' }}>
-            (uses default model: large-v3)
+            (uses model: {model})
           </span>
         )}
         {isTranscribingAny && (

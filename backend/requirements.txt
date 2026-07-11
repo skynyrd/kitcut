@@ -5,6 +5,7 @@ pydantic
 websockets
 faster-whisper
 whisperx
+mlx-whisper  # Apple-GPU ASR (phase 10); app falls back to faster-whisper without it
 certifi
 pytest
 httpx

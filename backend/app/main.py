@@ -957,7 +957,11 @@ def _transcribe_work(project_id: str, model_size: str, language: str | None):
             src = storage.find_source(project_id)
             if src is None:
                 raise FileNotFoundError("source video missing")
-            ffmpeg_utils.extract_audio(src, storage.audio_path(project_id))
+            # reuse a fresh extraction (the prepare-audio prefetch ran while the
+            # previous clip was transcribing); audio depends only on the source
+            audio = storage.audio_path(project_id)
+            if not _audio_fresh(audio, src):
+                ffmpeg_utils.extract_audio(src, audio)
 
             if is_cancelled():
                 raise RuntimeError("transcription cancelled")
@@ -1007,6 +1011,44 @@ async def start_transcribe(project_id: str, req: TranscribeRequest) -> dict:
         jobs.run(job, _transcribe_work(project_id, req.model_size, req.language))
     )
     return {"job_id": job.id}
+
+
+def _audio_fresh(audio: Path, src: Path) -> bool:
+    """The extracted WAV exists and is newer than the source it came from."""
+    try:
+        return audio.exists() and audio.stat().st_mtime >= src.stat().st_mtime
+    except OSError:
+        return False
+
+
+_prepare_inflight: set[str] = set()
+
+
+@app.post("/api/projects/{project_id}/prepare-audio")
+async def prepare_audio(project_id: str) -> dict:
+    """Prefetch: extract a clip's 16 kHz WAV in the background so "transcribe
+    all" overlaps clip N+1's extraction with clip N's ASR (extraction is
+    ffmpeg-cheap; ASR is the bottleneck — never two ASR jobs at once)."""
+    _require_project(project_id)
+    src = storage.find_source(project_id)
+    if src is None:
+        raise HTTPException(status_code=404, detail="source not found")
+    audio = storage.audio_path(project_id)
+    if _audio_fresh(audio, src) or project_id in _prepare_inflight:
+        return {"ready": _audio_fresh(audio, src)}
+
+    _prepare_inflight.add(project_id)
+
+    async def run() -> None:
+        try:
+            await asyncio.to_thread(ffmpeg_utils.extract_audio, src, audio)
+        except Exception as exc:  # noqa: BLE001 - prefetch is best-effort
+            print(f"prepare-audio failed for {project_id}: {exc}")
+        finally:
+            _prepare_inflight.discard(project_id)
+
+    asyncio.create_task(run())
+    return {"ready": False}
 
 
 @app.post("/api/jobs/{job_id}/cancel")

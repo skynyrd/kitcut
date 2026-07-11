@@ -23,6 +23,7 @@ import {
   insertReelAsset,
   listReels,
   mergeClips,
+  prepareAudio,
   reelFcpxmlUrl,
   removeReelVideo,
   renameReel,
@@ -59,7 +60,7 @@ import { ReelWaveTimeline } from './components/ReelWaveTimeline'
 import { SilenceControls } from './components/SilenceControls'
 import './App.css'
 
-const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3']
+const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
 const REEL_KEY = 'kitcut.reelId'
 const PAGE_SIZE = 5 // clips per timeline page
 
@@ -79,7 +80,7 @@ function App() {
 
   // active-clip editing state
   const [project, setProject] = useState<Project | null>(null)
-  const [model, setModel] = useState('large-v3')
+  const [model, setModel] = useState('large-v3-turbo')
   const [language, setLanguage] = useState('auto')
   const [progress, setProgress] = useState(0)
   const [progressMsg, setProgressMsg] = useState('')
@@ -740,9 +741,12 @@ function App() {
     const targets = clips
       .filter((c) => !c.transcribed && !c.asset_id && !busyIds.includes(c.id))
       .map((c) => c.id)
-    for (const id of targets) {
+    for (let i = 0; i < targets.length; i++) {
       if (transcribeAllAbortRef.current) break
-      await transcribeClip(id) // sequential: bounds Whisper memory
+      // overlap: extract clip N+1's audio while clip N runs ASR (the extraction
+      // is ffmpeg-cheap; ASR stays sequential to bound Whisper memory/GPU)
+      if (targets[i + 1]) void prepareAudio(targets[i + 1]).catch(() => {})
+      await transcribeClip(targets[i])
     }
   }
 
@@ -1024,6 +1028,7 @@ function App() {
           busyIds={busyIds}
           progressMsg={progressMsg}
           pageSize={PAGE_SIZE}
+          model={model}
           onSelect={(id) => goToClip(id, 0)}
           onReorder={onReorder}
           onRemove={onRemoveClip}
@@ -1054,6 +1059,7 @@ function App() {
                           <option key={m} value={m}>
                             {m}
                             {m === 'medium' || m === 'large-v3' ? ' (better TR)' : ''}
+                            {m === 'large-v3-turbo' ? ' (fast, near-equal TR)' : ''}
                           </option>
                         ))}
                       </select>
