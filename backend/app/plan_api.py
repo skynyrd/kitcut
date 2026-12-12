@@ -232,17 +232,19 @@ def _job_body(job) -> dict | None:
 async def export_final_cut(reel_id: str, body: FinalCutExport | None = None) -> dict:
     """Write the reel as a Final Cut project (and, with sound "rendered", its
     finished soundtrack) into the reel's export folder, in a background job.
-    A second request while one runs returns the running job."""
+    A second request while one runs returns the running job (once its title
+    language has been checked: one the reel has no subtitles in is refused
+    either way)."""
     if storage.load_reel(reel_id) is None:
         raise HTTPException(status_code=404, detail="reel not found")
-    running = _export_job(reel_id)
-    if running is not None and running.state.value in ("pending", "running"):
-        return {"job_id": running.id, "already_running": True}
     opts = body or FinalCutExport()
     try:
         planning.check_title_language(reel_id, opts.subtitles)
     except planning.PlanError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    running = _export_job(reel_id)
+    if running is not None and running.state.value in ("pending", "running"):
+        return {"job_id": running.id, "already_running": True}
     job = jobs.create("export")
     _export_jobs[reel_id] = job.id
 

@@ -524,21 +524,24 @@ def timed_subtitles(rp: ReelPlan) -> dict | None:
     for the reel.
 
     When the stored ones were built for another edit, or anything else they
-    depend on has changed since, they are built again: the spoken language and
-    what was translated before; Claude is not asked for anything. The result is
-    stored when this is the plan the preview plays. An export that lays the
-    picture out a little differently (the clips' own sound in Final Cut: every
-    cut on a whole frame) gets its own timing and leaves the stored subtitles
-    as they are."""
+    depend on has changed since, they are built again and stored: the spoken
+    language and what was translated before; Claude is not asked for
+    anything. That is done on the plan the preview plays. An export that lays
+    the picture out a little differently (the clips' own sound in Final Cut:
+    every cut on a whole frame) gets the subtitles of that plan, cue for cue
+    as stored (lines, translations, hand edits), with their times moved onto
+    its own pieces (`subtitle_store.retimed`); it stores nothing more."""
     timeline = subtitle_timeline(rp)
     stale = subtitle_store.out_of_date(rp.reel.id, timeline_tag=timeline.tag)
     if stale is None:
         return None
     if not stale["stale"]:
         return subtitle_store.load(rp.reel.id)
-    keep = bool(rp.plan.params.subframe_audio)
-    summary = subtitle_store.build_reel_subtitles(rp.reel.id, translate=False, timeline=timeline, keep=keep)
-    return subtitle_store.load(rp.reel.id) if keep else summary["built"]
+    if not rp.plan.params.subframe_audio:
+        subs = timed_subtitles(build(rp.reel.id, extract=not rp.skipped))
+        return None if subs is None else subtitle_store.retimed(subs, rp.clips, timeline)
+    subtitle_store.build_reel_subtitles(rp.reel.id, translate=False, timeline=timeline)
+    return subtitle_store.load(rp.reel.id)
 
 
 def _on_grid(t: float, sd: Fraction) -> Fraction:

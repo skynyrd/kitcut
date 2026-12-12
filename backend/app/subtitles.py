@@ -14,6 +14,9 @@ Steps:
      cues (minimum and maximum duration, reading speed, gaps, frame grid).
   4. `wrap`, `to_srt`, `to_vtt`: line breaking of free text (translations) and
      the subtitle file formats.
+  5. `words_by_ref`, `retime_cues`: cues built on one layout of the edit,
+     timed on another (cuts a few frames elsewhere) without grouping them
+     again.
 
 Break costs (lower is better; every word boundary is either a cue break, a
 line break inside a cue, or a plain space inside a line):
@@ -307,6 +310,45 @@ def output_words(clips: Iterable[ClipInput | Project], pieces: Sequence[Piece]) 
             w.end = w.start
         prev = w.start
     return out
+
+
+def words_by_ref(
+    clips: Iterable[ClipInput | Project], pieces: Sequence[Piece], refs: Iterable[str]
+) -> dict[str, SubWord]:
+    """The words named by `refs` (`SubWord.ref`: "clip:segment:word") on the
+    timeline of `pieces`, as `output_words` places them. A word that no piece
+    shows (another layout of the same edit cuts a few frames elsewhere, and
+    those frames were all that was left of it) is put where the pieces cut it
+    out: with no length, on the edge of its clip's piece that lies nearest to
+    it in the clip's own time. Refs that name no word, or a word of a clip
+    without pieces, are left out."""
+    clips = list(clips)
+    wanted = set(refs)
+    found = {w.ref: w for w in output_words(clips, pieces) if w.ref in wanted}
+    projects: dict[str, Project] = {}
+    for c in clips:
+        projects.setdefault(_clip_of(c).id, _clip_of(c))
+    by_clip: dict[str, list[tuple[int, Piece]]] = {}
+    for k, p in enumerate(pieces):
+        by_clip.setdefault(p.clip_id, []).append((k, p))
+    for ref in sorted(wanted - found.keys()):
+        try:
+            cid, seg_s, idx_s = ref.rsplit(":", 2)
+            seg_id, idx = int(seg_s), int(idx_s)
+        except ValueError:
+            continue
+        proj, mine = projects.get(cid), by_clip.get(cid)
+        seg = next((s for s in proj.segments if s.id == seg_id), None) if proj is not None else None
+        if seg is None or not mine or not 0 <= idx < len(seg.words):
+            continue
+        w = seg.words[idx]
+        ws, we = min(w.start, w.end), max(w.start, w.end)
+        k, p = min(mine, key=lambda kp: max(kp[1].src_in - we, ws - kp[1].src_out, 0.0))
+        s = min(max(ws, p.src_in), p.src_out)
+        t = p.out_start + (s - p.src_in)
+        found[ref] = SubWord(text=" ".join(w.text.split()), start=t, end=t, clip_id=cid, seg_id=seg_id,
+                             word_idx=idx, lang=(proj.language or "").lower(), src_start=s, src_end=s, piece=k)
+    return found
 
 
 # ---- rules ------------------------------------------------------------------------------
@@ -1090,6 +1132,40 @@ def time_cues(
         if any(len(x) > rules.max_chars for x in c.lines) or len(c.lines) > rules.max_lines:
             flags.append("long_line")
         c.flags = flags
+
+
+def retime_cues(
+    cues: Sequence[dict],
+    words: dict[str, SubWord],
+    rules: CueRules | None = None,
+    *,
+    frame_s: float | None = None,
+    timeline_end: float | None = None,
+) -> list[Cue]:
+    """Built cues (`Cue.to_dict`, with their refs) timed again on another
+    timeline, where `words` (by ref, see `words_by_ref`) lie on it: the same
+    cues with the same lines, timed by `time_cues` as `build_cues` times the
+    cues it makes. So each cue keeps its relation to its words (on the
+    timeline it was built on it gets back exactly the times it has), never
+    overlaps the next and keeps its place in the order. A cue goes by the
+    first and the last of its words that `words` has; a cue with none of them
+    follows the one before it (from where that one's last word ends)."""
+    rules = rules or CueRules()
+    out: list[Cue] = []
+    spans: list[SubWord] = []  # one per cue: from its first word's start to its last word's end
+    prev_start = prev_end = 0.0
+    for i, c in enumerate(cues):
+        mine = [words[r] for r in c.get("refs") or [] if r in words]
+        s, e = (mine[0].start, mine[-1].end) if mine else (prev_end, prev_end)
+        s = max(s, prev_start)  # (as `output_words` keeps them: starts never go back)
+        e = max(e, s)
+        prev_start, prev_end = s, e
+        spans.append(SubWord(text=c.get("text") or "", start=s, end=e))
+        out.append(Cue(start=0.0, end=0.0, lines=list(c.get("lines") or []), first=i, last=i + 1,
+                       id=c.get("id") or "", lang=c.get("lang") or "", flags=list(c.get("flags") or []),
+                       refs=list(c.get("refs") or [])))
+    time_cues(out, spans, rules, frame_s=frame_s, timeline_end=timeline_end)
+    return out
 
 
 def reading_end(start: float, slot_end: float, end: float, text_len: int, rules: CueRules) -> float:

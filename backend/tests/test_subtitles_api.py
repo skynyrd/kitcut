@@ -694,3 +694,105 @@ class TestCueWords:
         assert cues[0]["words"] == [] and cues[1]["words"] == []
         assert cues[2]["words"] and cues[2]["text"] == side["tracks"]["tr"]["cues"][2]["text"]
         assert client.get(f"/api/reels/{REEL}/subtitles/tr.srt").status_code == 200
+
+
+# ---- the subtitles on another layout of the same edit ----------------------------------------------
+
+
+LONG_EDIT = "The screen turns all the way round, which is a much longer sentence than the Turkish one."
+
+
+class TestAnotherLayout:
+    """`store.retimed`: the stored subtitles on a layout of the same edit whose
+    cuts lie a few frames elsewhere (the clips' own sound in Final Cut) are
+    the same cues, lines, translations and hand edits; only their times move."""
+
+    def layouts(self) -> tuple[list[Project], S.Timeline, S.Timeline]:
+        clips = [(storage.load_project(cid), None) for cid in ("a", "b")]
+        pieces = S.pieces_from_cuts(clips)
+        frame = S.sequence_frame(clips)
+        sd = frame[0] / frame[1]
+        other, pos = [], 0.0
+        for k, p in enumerate(pieces):  # every cut after the first piece a few frames elsewhere
+            a = p.src_in + (2 * sd if k else 0.0)
+            b = p.src_out - (sd if k + 1 < len(pieces) else 0.0)
+            other.append(S.Piece(p.clip_id, a, b, pos))
+            pos += b - a
+        assert len(pieces) >= 3
+        return [p for p, _ in clips], S.Timeline(pieces, frame, "here"), S.Timeline(other, frame, "there")
+
+    def checked(self, client) -> tuple[S.Timeline, int]:
+        """Turkish and English: the English by Claude, one cue by hand (much longer than
+        the Turkish: it needs more reading time; the cue with the most room after it) and
+        the first one the user left without a translation. Returns the layout they are
+        built on and the hand-edited cue's index."""
+        demo_reel()
+        set_languages(client, ["tr", "en"])
+        clips, here, _there = self.layouts()
+        store.build_reel_subtitles(REEL, translate=False, timeline=here)
+        first = en_cues(client)[0]
+        store.edit_cue(REEL, "en", first["id"], "Mine, for now.")
+        store.build_reel_subtitles(REEL, timeline=here)  # Claude translates the others
+        assert store.edit_cue(REEL, "en", first["id"], None, reset=True)["flags"] == ["untranslated"]
+        src = store.load(REEL)["source"]["cues"]
+        k = max(range(1, len(src)), key=lambda i: src[i]["slot_end"] - src[i]["end"])
+        store.edit_cue(REEL, "en", en_cues(client)[k]["id"], LONG_EDIT)
+        en = en_cues(client)
+        assert en[0]["origin"] is None and en[k]["origin"] == "edited" and len(en) >= 8
+        assert sum(c["origin"] == "claude" for c in en) == len(en) - 2
+        assert en[k]["end"] > src[k]["end"]  # it reads longer than its Turkish
+        assert store.out_of_date(REEL, timeline_tag="here")["stale"] is False
+        return here, k
+
+    def test_on_the_layout_they_were_built_on_they_are_what_is_stored(self, media, client, stub):
+        here, _k = self.checked(client)
+        data = store.load(REEL)
+        clips = [storage.load_project(cid) for cid in ("a", "b")]
+        got = store.retimed(data, clips, here)
+        assert got["tracks"] == data["tracks"] and got["source"] == data["source"]
+
+    def test_on_another_layout_only_the_times_change(self, media, client, stub):
+        _here, k = self.checked(client)
+        clips, _here, there = self.layouts()
+        data = store.load(REEL)
+        before = store.sidecar_path(REEL).read_bytes()
+        got = store.retimed(data, clips, there)
+        assert store.sidecar_path(REEL).read_bytes() == before  # nothing stored
+        rules = S.CueRules.from_dict(store.effective_settings(data, "tr")["rules"])
+        src = got["source"]["cues"]
+        assert sum(abs(c["start"] - s["start"]) > 1e-6 for c, s in zip(src, data["source"]["cues"])) >= len(src) // 2
+        timing = ("start", "end", "slot_end")
+        for lang in ("tr", "en"):
+            new, old = got["tracks"][lang]["cues"], data["tracks"][lang]["cues"]
+            # cue for cue what the Subtitles screen shows: lines, text, translation, hand edit, flags
+            assert [{k: v for k, v in c.items() if k not in timing} for c in new] == [
+                {k: v for k, v in c.items() if k not in timing} for c in old]
+            for c, s in zip(new, src):
+                assert c["id"] == s["id"] and c["start"] == s["start"]
+                if lang == "tr":
+                    assert c["end"] == s["end"]
+                elif not c["lines"]:  # not translated: left as it is, with no text
+                    assert c["flags"] == ["untranslated"] and c["end"] == s["end"]
+                else:  # a translation ends where a build ends it: more reading time when it needs it
+                    want = S.reading_end(s["start"], s["slot_end"], s["end"], len(c["text"]), rules)
+                    assert c["end"] == round(want, 4)
+        en = got["tracks"]["en"]["cues"]
+        assert en[k]["text"] == LONG_EDIT and en[k]["origin"] == "edited" and en[k]["end"] > src[k]["end"]
+        assert en[0]["lines"] == [] and "untranslated" in en[0]["flags"]
+        for a, b in zip(src, src[1:]):  # in order, never overlapping
+            assert a["start"] < a["end"] <= b["start"]
+
+    def test_nothing_built_and_an_empty_track(self, media, client):
+        demo_reel()
+        clips, here, there = self.layouts()
+        assert store.retimed(store.load(REEL), clips, there) == {"source": None, "tracks": {}}
+        for p in clips:  # every word hidden from the subtitles (the picture keeps them)
+            for s in p.segments:
+                for w in s.words:
+                    w.hidden = True
+            storage.save_project(p)
+        store.build_reel_subtitles(REEL, timeline=here)
+        data = store.load(REEL)
+        assert data["source"]["cues"] == [] and data["tracks"]["tr"]["cues"] == []
+        got = store.retimed(data, [storage.load_project(cid) for cid in ("a", "b")], there)
+        assert got["source"]["cues"] == [] and got["tracks"] == data["tracks"]

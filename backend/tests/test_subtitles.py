@@ -8,9 +8,11 @@ exporter's timeline is in test_subtitles_timeline.py."""
 
 from __future__ import annotations
 
+import math
 import random
 import re
 import time
+from fractions import Fraction
 
 import pytest
 
@@ -622,6 +624,189 @@ class TestOutputWords:
         pieces = [sub.Piece("a", 0.0, 0.5, 0.0), sub.Piece("a", 1.9, 2.5, 0.5)]
         words = sub.output_words([p], pieces)
         assert [(w.text, round(w.start, 3)) for w in words] == [("bir", 0.0), ("üç", 0.6)]
+
+
+# ---- built cues on another layout of the same edit -----------------------------------------------
+
+FS = Fraction(1, 25)
+
+
+def talk(text: str, *, cid: str = "a", pauses: dict[int, float] | None = None) -> Project:
+    """A clip at 25 fps whose transcript is `text`, spoken as `speak` speaks it."""
+    ws = speak(text, t0=0.6, clip=cid, pauses=pauses)
+    words = [Word(text=" " + w.text, start=w.start, end=w.end) for w in ws]
+    return Project(id=cid, name=cid, source_filename=f"{cid}.mov", duration=ws[-1].end + 2.0, fps=25.0,
+                   language="tr", segments=[Segment(id=0, start=words[0].start, end=words[-1].end, text=text,
+                                                    words=words)])
+
+
+def layout(cid: str, keep: list[tuple[int, int]]) -> list[sub.Piece]:
+    """Pieces keeping source frames [a, b) of clip `cid`, end to end, as an edit plan lays them out."""
+    out, pos = [], 0
+    for a, b in keep:
+        out.append(sub.Piece(cid, float(a * FS), float(b * FS), float(pos * FS)))
+        pos += b - a
+    return out
+
+
+def cut_pauses(p: Project) -> list[tuple[int, int]]:
+    """Source frames kept by an edit that shortens every pause over 0.6 s."""
+    ws = p.segments[0].words
+    keep, start = [], 0
+    for w, nxt in zip(ws, ws[1:]):
+        if nxt.start - w.end > 0.6:
+            keep.append((start, math.ceil((w.end + 0.15) / FS)))
+            start = math.floor((nxt.start - 0.12) / FS)
+    keep.append((start, math.ceil(p.duration / FS)))
+    return keep
+
+
+def elsewhere(keep: list[tuple[int, int]], rng: random.Random) -> list[tuple[int, int]]:
+    """The same edit with every cut a few whole frames elsewhere (as the plan of
+    the clips' own sound in Final Cut differs from the preview's)."""
+    out = [list(k) for k in keep]
+    for k in range(len(out) - 1):
+        out[k][1] += rng.randint(-3, 3)
+        out[k + 1][0] += rng.randint(-3, 3)
+    return [(a, b) for a, b in out]
+
+
+def built(p: Project, pieces: list[sub.Piece], rules: CueRules | None = None) -> list[dict]:
+    """The cues a build stores for `p` on `pieces` (`Cue.to_dict`)."""
+    words = sub.output_words([p], pieces)
+    return [c.to_dict() for c in build_cues(words, rules or CueRules(), "tr", frame_s=float(FS),
+                                            timeline_end=pieces[-1].out_end)]
+
+
+def moved(p: Project, cues: list[dict], pieces: list[sub.Piece], rules: CueRules | None = None) -> list[sub.Cue]:
+    words = sub.words_by_ref([p], pieces, [r for c in cues for r in c["refs"]])
+    return sub.retime_cues(cues, words, rules or CueRules(), frame_s=float(FS), timeline_end=pieces[-1].out_end)
+
+
+def random_talk(seed: int) -> Project:
+    rng = random.Random(seed)
+    text = random_text(rng, "tr", 30)
+    n = len(text.split())
+    return talk(text, pauses={k: rng.uniform(0.7, 2.5) for k in rng.sample(range(n - 1), n // 8)})
+
+
+class TestAnotherLayout:
+    """`words_by_ref` and `retime_cues`: cues built on one layout of the edit,
+    timed on another whose cuts lie a few frames elsewhere, are the same cues
+    timed as the builder times them there."""
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_on_the_layout_they_were_built_on_nothing_changes(self, seed):
+        p = random_talk(seed)
+        pieces = layout("a", cut_pauses(p))
+        stored = built(p, pieces)
+        assert len(stored) >= 15 and len(pieces) >= 4
+        assert [c.to_dict() for c in moved(p, stored, pieces)] == stored
+
+    @pytest.mark.parametrize("seed", range(6))
+    def test_on_another_layout_each_cue_keeps_its_lines_and_sits_on_its_words(self, seed):
+        rules = CueRules()
+        p = random_talk(seed)
+        keep = cut_pauses(p)
+        stored = built(p, layout("a", keep), rules)
+        other = layout("a", elsewhere(keep, random.Random(seed)))
+        end = other[-1].out_end
+        got = moved(p, stored, other, rules)
+        # the same cues, lines and words, in the same order
+        assert [(c.id, c.lines, c.refs) for c in got] == [(c["id"], c["lines"], c["refs"]) for c in stored]
+        assert sum(abs(c.start - s["start"]) > 1e-6 for c, s in zip(got, stored)) >= len(got) // 2  # they moved
+        words = {w.ref: w for w in sub.output_words([p], other)}
+        gap = rules.min_gap_frames * FS
+        prev_end = None
+        for c in got:
+            for t in (c.start, c.end):
+                assert abs(Fraction(t) / FS - round(Fraction(t) / FS)) < Fraction(1, 10**6)  # on a frame
+            assert c.end - c.start >= float(FS) - 1e-9 and c.end <= end + 1e-9
+            # it appears with its first word as this layout places it: lead_s before, on the next frame
+            lead = Fraction(words[c.refs[0]].start) - Fraction(rules.lead_s)
+            nominal = max(0, math.ceil(lead / FS - Fraction(1, 10**6)))
+            if prev_end is None or nominal * FS >= Fraction(prev_end) + gap - Fraction(1, 10**6):
+                assert round(Fraction(c.start) / FS) == nominal
+            else:  # held back by the cue before it
+                assert c.start == pytest.approx(prev_end + float(gap), abs=1e-9)
+            if prev_end is not None:
+                assert c.start >= prev_end + float(gap) - 1e-9  # never overlapping, the order kept
+            prev_end = c.end
+        # where a build on this layout groups a cue and its neighbours the same, it times it the same
+        fresh = built(p, other, rules)
+        at = {tuple(c["refs"]): k for k, c in enumerate(fresh)}
+        same = 0
+        for k, c in enumerate(got):
+            j = at.get(tuple(c.refs))
+            if j is None or (k > 0) != (j > 0) or (k + 1 < len(got)) != (j + 1 < len(fresh)):
+                continue
+            if k > 0 and got[k - 1].refs != fresh[j - 1]["refs"]:
+                continue
+            if k + 1 < len(got) and got[k + 1].refs != fresh[j + 1]["refs"]:
+                continue
+            assert (round(c.start, 4), round(c.end, 4), round(c.slot_end, 4)) == (
+                fresh[j]["start"], fresh[j]["end"], fresh[j]["slot_end"])
+            same += 1
+        assert same >= len(got) * 2 // 3
+
+    def evet(self):
+        """A short answer between two long pauses, of which the edit keeps only
+        its first 2 frames; the other layout cuts 3 frames earlier and so keeps
+        none of it."""
+        p = talk("Bugün yeni kameramı size tanıtacağım. Evet. Şimdi kutudan çıkaralım ve bakalım.",
+                 pauses={4: 2.0, 5: 2.0})
+        ws = p.segments[0].words
+        assert ws[5].text.strip() == "Evet."
+        a = math.floor(ws[5].start / FS) + 2
+        b = math.floor((ws[6].start - 1.0) / FS)
+        keep = [(0, a), (b, math.ceil(p.duration / FS))]
+        return p, layout("a", keep), layout("a", [(0, a - 3), keep[1]])
+
+    def test_a_word_the_other_layout_does_not_show_is_put_at_its_cut(self):
+        p, here, there = self.evet()
+        refs = [f"a:0:{k}" for k in range(len(p.segments[0].words))] + ["a:0:99", "a:7:0", "zz:0:0", "nonsense"]
+        shown = {w.ref: w for w in sub.output_words([p], there)}
+        got = sub.words_by_ref([p], there, refs)
+        assert "a:0:5" not in shown and set(got) == set(shown) | {"a:0:5"}  # no word for the bad refs
+        assert all(got[r] == w for r, w in shown.items())
+        evet = got["a:0:5"]
+        assert evet.text == "Evet." and evet.start == evet.end == there[0].out_end and evet.piece == 0
+        assert "a:0:5" in {w.ref for w in sub.output_words([p], here)}
+
+    def test_a_cue_whose_whole_stretch_the_other_layout_leaves_out_is_kept_at_the_cut(self):
+        rules = CueRules()
+        p, here, there = self.evet()
+        stored = built(p, here, rules)
+        k = next(i for i, c in enumerate(stored) if c["lines"] == ["Evet."])
+        assert 0 < k < len(stored) - 1
+        got = moved(p, stored, there, rules)
+        assert [c.lines for c in got] == [c["lines"] for c in stored]
+        cut = Fraction(there[0].out_end)
+        c, before, after = got[k], got[k - 1], got[k + 1]
+        # shown from just before the cut where its word was left out, for as long as a build shows it
+        assert round(Fraction(c.start) / FS) == math.ceil((cut - Fraction(rules.lead_s)) / FS - Fraction(1, 10**6))
+        assert c.end - c.start >= rules.min_duration - 1e-9 or c.end == pytest.approx(c.slot_end)
+        gap = rules.min_gap_frames * float(FS)
+        assert before.end + gap <= c.start + 1e-9 and c.end + gap <= after.start + 1e-9
+
+    def test_a_cue_none_of_whose_words_can_be_found_follows_the_one_before(self):
+        rules = CueRules()
+        p = talk("Bugün yeni kameramı tanıtacağım. Önce kutudan çıkaralım. Bakalım içinden neler çıkacak.")
+        pieces = layout("a", [(0, math.ceil(p.duration / FS))])
+        stored = built(p, pieces, rules)
+        assert len(stored) == 3
+        lost = [dict(c) for c in stored]
+        lost[1]["refs"] = ["gone:0:0", "a:9:9"]  # a clip that is not in the edit, a word that is not there
+        got = moved(p, lost, pieces, rules)
+        assert [c.lines for c in got] == [c["lines"] for c in stored]
+        assert (got[0].start, got[2].start) == (stored[0]["start"], stored[2]["start"])
+        gap = rules.min_gap_frames * float(FS)
+        assert got[0].end + gap == pytest.approx(got[1].start) and got[1].end - got[1].start >= float(FS) - 1e-9
+        assert got[1].end + gap <= got[2].start + 1e-9 and got[0].end > got[0].start
+
+    def test_nothing_to_time(self):
+        assert sub.retime_cues([], {}) == []
+        assert sub.words_by_ref([], [], ["a:0:0"]) == {}
 
 
 # ---- files -------------------------------------------------------------------------------------------

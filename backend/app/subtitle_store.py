@@ -69,9 +69,11 @@ from .subtitles import (
     output_words,
     pieces_from_cuts,
     reading_end,
+    retime_cues,
     sequence_frame,
     to_srt,
     to_vtt,
+    words_by_ref,
     wrap,
 )
 
@@ -458,7 +460,6 @@ def build_reel_subtitles(
     translate: bool = True,
     retranslate: bool = False,
     timeline: Timeline | None = None,
-    keep: bool = True,
     progress: ProgressFn | None = None,
     is_cancelled: Callable[[], bool] | None = None,
 ) -> dict:
@@ -466,11 +467,9 @@ def build_reel_subtitles(
     of every configured language (translating with Claude what the memory
     does not have), and store them. Works without Claude for the spoken
     language; a wanted translation Claude cannot make is reported in the
-    warnings (cues from the memory are still used). Returns a summary.
-
-    `keep=False` stores nothing: the summary then carries what would have
-    been stored as "built" ({"source", "tracks"}), for a finished video laid
-    out differently from the one the stored subtitles are for.
+    warnings (cues from the memory are still used). Returns a summary. (A
+    finished video laid out a little differently from the one they are built
+    for takes the stored ones with other times: `retimed`.)
 
     `retranslate` asks Claude again for every cue: machine translations in
     the memory are not used (except for a cue Claude then fails on, which
@@ -683,8 +682,7 @@ def build_reel_subtitles(
             warnings=warnings,
             translation=translation,
         )
-        if keep:
-            save(reel_id, current)
+        save(reel_id, current)
     summary = {
         "spoken": spoken,
         "languages": languages,
@@ -694,8 +692,6 @@ def build_reel_subtitles(
                         for lang, i in translation.items()},
         "warnings": warnings,
     }
-    if not keep:
-        summary["built"] = {"source": current["source"], "tracks": current["tracks"]}
     progress(1.0, f"{len(source)} cues" + (f"; {len(warnings)} warning(s)" if warnings else ""))
     return summary
 
@@ -809,6 +805,47 @@ def cue_words(cue: dict) -> list[list]:
     return out
 
 
+def retimed(data: dict, clips: list[Project], timeline: Timeline) -> dict:
+    """The built subtitles `data` (as `load` gives them, up to date for the
+    timeline they were built on) timed on another layout of the same edit, as
+    {"source", "tracks"}: the clips' own sound in Final Cut puts every cut on
+    a whole frame, so its pieces start and end a few frames elsewhere.
+
+    The cues stay what they are: the same cues with the same lines, texts,
+    translations, hand edits and flags; nothing is grouped, wrapped or
+    translated again and nothing is stored. Only their times change: every
+    source cue is timed where its words lie on `timeline`, by the rules of
+    the build (`subtitles.retime_cues`); a track's cue starts with its source
+    cue and ends with it, or, translated, where a build ends it
+    (`_translated_cue`)."""
+    source = data.get("source")
+    if not source:
+        return {"source": source, "tracks": data.get("tracks") or {}}
+    rules = CueRules.from_dict(effective_settings(data, source.get("lang") or "en")["rules"])
+    pieces = list(timeline.pieces)
+    cues = source.get("cues") or []
+    words = words_by_ref(clips, pieces, [r for c in cues for r in c.get("refs") or []])
+    timed = retime_cues(cues, words, rules, frame_s=timeline.frame[0] / timeline.frame[1],
+                        timeline_end=pieces[-1].out_end if pieces else None)
+    src = [{**c, "start": round(m.start, 4), "end": round(m.end, 4), "slot_end": round(m.slot_end, 4)}
+           for c, m in zip(cues, timed)]
+    by_id = {c["id"]: c for c in src}
+    tracks = {}
+    for lang, track in (data.get("tracks") or {}).items():
+        out = []
+        for c in track.get("cues") or []:
+            s = by_id.get(c.get("id"))
+            if s is None:  # (not a cue of this build: never written so)
+                out.append(dict(c))
+                continue
+            end = s["end"]
+            if track.get("kind") != "spoken" and c.get("text"):
+                end = round(reading_end(s["start"], s["slot_end"], s["end"], len(c["text"]), rules), 4)
+            out.append({**c, "start": s["start"], "end": end})
+        tracks[lang] = {**track, "cues": out}
+    return {"source": {**source, "frame": list(timeline.frame), "cues": src}, "tracks": tracks}
+
+
 def payload(reel_id: str, timeline_tag: str | None = None) -> dict:
     """Everything the UI needs (no memory). `timeline_tag`: see `out_of_date`.
 
@@ -872,6 +909,7 @@ __all__ = [
     "make_work",
     "edit_cue",
     "payload",
+    "retimed",
     "subtitle_file",
     "update_settings",
     "out_of_date",
