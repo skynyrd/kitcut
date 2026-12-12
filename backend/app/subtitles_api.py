@@ -108,19 +108,26 @@ async def build_subtitles(reel_id: str, body: BuildBody | None = None) -> dict:
             )
     job = jobs.create("subtitles")
     _build_jobs[reel_id] = job.id
+    asyncio.create_task(jobs.run(job, make_work(reel_id, translate=opts.translate, retranslate=opts.retranslate)))
+    out["job_id"] = job.id
+    return out
+
+
+def make_work(reel_id: str, *, translate: bool = True, retranslate: bool = False):
+    """The build job's work (progress, is_cancelled) -> summary, for this
+    endpoint and the processing pipeline. The cues are timed on the edit
+    plan, which is what the finished video is made from; the plan is made in
+    the job, as it can take a moment."""
 
     def work(progress, is_cancelled):
-        # timed on the edit plan: that is what the finished video is made from
         try:
             timeline = planning.reel_subtitle_timeline(reel_id)
         except planning.PlanError as exc:
             raise store.SubtitleError(f"the cuts of this video cannot be planned: {exc}") from None
-        return store.build_reel_subtitles(reel_id, translate=opts.translate, retranslate=opts.retranslate,
+        return store.build_reel_subtitles(reel_id, translate=translate, retranslate=retranslate,
                                           timeline=timeline, progress=progress, is_cancelled=is_cancelled)
 
-    asyncio.create_task(jobs.run(job, work))
-    out["job_id"] = job.id
-    return out
+    return work
 
 
 class CueEdit(BaseModel):

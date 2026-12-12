@@ -1,6 +1,6 @@
 import { memo, useState } from 'react'
 import type { AutocleanCounts, ProcessStatus } from '../api'
-import { cleanupLine, formatDuration, runHeadline, stageLabel } from '../processing'
+import { cleanupLine, formatDuration, runHeadline, stageLabel, stepLine } from '../processing'
 import '../processing.css'
 
 interface Props {
@@ -11,7 +11,8 @@ interface Props {
 }
 
 /** Compact view of the reel's server-side processing: overall bar, each
- *  clip's stage, failures with a retry, cancel, and what the clean-up did. */
+ *  clip's stage, failures with a retry, cancel, and what each step after
+ *  the clips (proofreading, clean-up, subtitles) did or why it was skipped. */
 export const ProcessingPanel = memo(function ProcessingPanel({
   status,
   cleanup,
@@ -24,8 +25,7 @@ export const ProcessingPanel = memo(function ProcessingPanel({
   const running = status.state === 'running'
   const pct = Math.round(status.progress * 100)
   const failed = status.clips.filter((c) => c.stage === 'error')
-  const cleanStep = status.reel_steps.find((s) => s.name === 'autoclean')
-  const line = cleanupLine(cleanup) ?? cleanStep?.summary ?? null
+  const steps = status.reel_steps.filter((s) => s.state !== 'pending')
 
   return (
     <section className="proc-panel" aria-label="processing">
@@ -92,17 +92,13 @@ export const ProcessingPanel = memo(function ProcessingPanel({
         </div>
       )}
 
-      {cleanStep && cleanStep.state !== 'pending' && (
-        <div className={`proc-step st-${cleanStep.state}`}>
-          <span className="proc-step-label">{cleanStep.label}:</span>{' '}
-          {cleanStep.state === 'running' && (cleanStep.message || 'running…')}
-          {cleanStep.state === 'done' && line}
-          {cleanStep.state === 'skipped' && `skipped (${cleanStep.message})`}
-          {cleanStep.state === 'cancelled' && 'not run (cancelled)'}
-          {cleanStep.state === 'error' && `failed: ${cleanStep.error}`}
-          {cleanStep.note && <div className="proc-note">{cleanStep.note}</div>}
+      {steps.map((st) => (
+        <div key={st.name} className={`proc-step st-${st.state}`}>
+          <span className="proc-step-label">{st.label}:</span>{' '}
+          {stepLine(st, st.name === 'autoclean' ? cleanupLine(cleanup) : null)}
+          {st.note && <div className="proc-note">{st.note}</div>}
         </div>
-      )}
+      ))}
     </section>
   )
 })

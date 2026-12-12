@@ -6,7 +6,17 @@ import {
   type FolderScan,
   type ReelFromFolderResult,
 } from '../api'
-import { formatBytes, formatDuration, orderFromFileDates, scanSummary } from '../processing'
+import {
+  formatBytes,
+  formatDuration,
+  orderFromFileDates,
+  rememberSubtitleChoice,
+  scanSummary,
+  shownSubtitleChoice,
+  storedSubtitleChoice,
+  subtitleRequest,
+  type SubtitleChoice,
+} from '../processing'
 import '../processing.css'
 
 interface Props {
@@ -31,7 +41,9 @@ function recordedAt(epoch: number): string {
 
 /** "New video from folder…": choose a folder (the native chooser on macOS,
  *  else a pasted path), check the clips it found in recording order, start.
- *  Nothing is copied; the server links the originals and processes them. */
+ *  Nothing is copied; the server links the originals and processes them:
+ *  transcribes and cuts every clip, then proofreads, cleans up and builds
+ *  the subtitles chosen here. */
 export function FolderImportDialog({ model, language, onLanguage, onClose, onCreated }: Props) {
   const [phase, setPhase] = useState<Phase>('picking')
   const [canPick, setCanPick] = useState(true)
@@ -39,6 +51,8 @@ export function FolderImportDialog({ model, language, onLanguage, onClose, onCre
   const [scan, setScan] = useState<FolderScan | null>(null)
   const [name, setName] = useState('')
   const [autoclean, setAutoclean] = useState(true)
+  const [proofread, setProofread] = useState(true)
+  const [subtitleChoice, setSubtitleChoice] = useState<SubtitleChoice>(() => storedSubtitleChoice())
   const [error, setError] = useState<string | null>(null)
   const opened = useRef(false)
 
@@ -103,6 +117,8 @@ export function FolderImportDialog({ model, language, onLanguage, onClose, onCre
         await createReelFromFolder(scan.path, {
           name: name.trim(),
           autoclean,
+          proofread,
+          ...subtitleRequest(subtitleChoice),
           model_size: model,
           language: language === 'auto' ? null : language,
         }),
@@ -220,6 +236,18 @@ export function FolderImportDialog({ model, language, onLanguage, onClose, onCre
                   <option value="en">English</option>
                 </select>
               </label>
+              <label
+                className="check inline"
+                title="Claude corrects misheard words; what it is unsure of is left for you to check"
+              >
+                <input
+                  type="checkbox"
+                  checked={proofread}
+                  onChange={(e) => setProofread(e.target.checked)}
+                  disabled={busy}
+                />
+                Proofread the transcript
+              </label>
               <label className="check inline">
                 <input
                   type="checkbox"
@@ -228,6 +256,24 @@ export function FolderImportDialog({ model, language, onLanguage, onClose, onCre
                   disabled={busy}
                 />
                 Clean up retakes and fillers when done
+              </label>
+              <label>
+                Subtitles{' '}
+                <select
+                  value={shownSubtitleChoice(subtitleChoice, language)}
+                  onChange={(e) => {
+                    const choice = e.target.value as SubtitleChoice
+                    setSubtitleChoice(choice)
+                    rememberSubtitleChoice(choice)
+                  }}
+                  disabled={busy}
+                >
+                  {language === 'auto' && <option value="spoken">spoken language only</option>}
+                  <option value="tr">Turkish</option>
+                  <option value="tr+en">Turkish + English</option>
+                  <option value="en">English</option>
+                  <option value="none">none</option>
+                </select>
               </label>
             </div>
           </>

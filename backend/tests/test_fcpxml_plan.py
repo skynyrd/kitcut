@@ -99,9 +99,10 @@ def write_wav(path: Path, seconds: Fraction, rate: int = RATE, channels: int = 2
     return path
 
 
-def export(reel_clips, plan, soundtrack=None, **opts) -> FP.PlanExport:
+def export(reel_clips, plan, soundtrack=None, titles=None, **opts) -> FP.PlanExport:
     reel = Reel(id="r", name="reel", clip_ids=[c.id for c, _ in reel_clips])
-    out = FP.export_reel_from_plan(reel, reel_clips, plan, FP.ExportOptions(**opts), soundtrack=soundtrack)
+    out = FP.export_reel_from_plan(reel, reel_clips, plan, FP.ExportOptions(**opts), soundtrack=soundtrack,
+                                   titles=titles)
     check_doc(out.xml)
     return out
 
@@ -987,3 +988,204 @@ def test_a_piece_that_cannot_end_on_its_cut_is_reported(tmp_path, clip_fd, seq_f
         assert "transition_shift" not in [w.code for w in out.warnings]
         b1 = shown(out, rc, plan)[2]
         assert b1.in_f - b1.seg.v_in == 5 and b1.end - b1.planned_end == -Fraction(1, 5000)
+
+
+# ── titles from the built subtitles ────────────────────────────────────────
+
+def cue(start, end, *lines: str) -> FP.TitleCue:
+    return FP.TitleCue(Fraction(start), Fraction(end), lines)
+
+
+def placed(xml: str) -> list[tuple[int, Fraction, Fraction, ET.Element]]:
+    """Every title or caption as (index of the spine clip it hangs off, where
+    it starts and ends on the timeline, the element), in timeline order."""
+    out = []
+    for i, el in enumerate(spine_clips(xml)):
+        for t in el:
+            if t.tag in ("title", "caption"):
+                start = T(el.get("offset")) + T(t.get("offset")) - T(el.get("start"))
+                out.append((i, start, start + T(t.get("duration")), t))
+    return sorted(out, key=lambda x: x[1])
+
+
+def check_titles(xml: str, sd: Fraction) -> None:
+    """On the timeline grid, in lane 1, one after the other, each starting on
+    a frame its parent shows."""
+    els = spine_clips(xml)
+    prev = Fraction(0)
+    for i, a, b, t in placed(xml):
+        assert t.get("lane") == "1"
+        assert (a / sd).denominator == 1 and (b / sd).denominator == 1 and b > a >= prev
+        off = T(els[i].get("offset"))
+        assert off <= a < off + T(els[i].get("duration"))
+        prev = b
+
+
+def cut_reel():
+    """A 25 fps clip (timecode 01:00:00:00) in three pieces: plan seconds
+    0-4, 4-6 and 6-8.4. The first cut carries a transition (the pieces lose
+    3 frames each side of it: timeline frames 0-97, 97-144, 144-204), the
+    second is plain."""
+    a = clip("a", 25.0, tc="01:00:00:00", cuts=[CutRegion(id="c1", start=4.0, end=6.0, transition=True),
+                                               CutRegion(id="c2", start=8.0, end=9.0)])
+    return pairs(a), make_plan([("a", 0, 100), ("a", 150, 50), ("a", 225, 60)], {"a": FD25})
+
+
+CUT_REEL_CUES = (
+    cue("1", "2", "bir", "iki"),
+    cue("3", "3.96", "üç"),            # ends on frames the transition trims: at the cut
+    cue("3.96", "4.08", "dört"),       # entirely on trimmed frames: left out
+    cue("4.08", "5", "beş"),           # starts on trimmed frames: at the cut
+    cue("5.6", "6.6", "altı"),         # over the plain cut: one title on the piece it starts in
+    cue("6.56", "7", "yedi"),          # would start before the one before ends
+    cue("7.2", "7.6"),                 # not translated
+    cue("8", "8.4", "sekiz"),          # ends with the video
+)
+
+
+@pytest.mark.parametrize("audio", ["clips", "rendered"])
+@pytest.mark.parametrize("subtitle_mode", ["title", "captions"])
+def test_one_title_per_cue_exact(tmp_path, audio, subtitle_mode):
+    rc, plan = cut_reel()
+    wav = write_wav(tmp_path / "s.wav", Fraction(210, 25)) if audio == "rendered" else None
+    out = export(rc, plan, soundtrack=wav, audio=audio, subtitle_mode=subtitle_mode,
+                 titles=FP.TitleTrack("tr", CUT_REEL_CUES))
+    nodes = spine(out.xml)
+    assert [n.tag for n in nodes] == ["asset-clip", "transition", "asset-clip", "asset-clip"]
+    assert T(nodes[1].get("offset")) == Fraction(94, 25)
+    els = spine_clips(out.xml)
+    assert [(T(e.get("offset")) * 25, T(e.get("duration")) * 25) for e in els] == [(0, 97), (97, 47), (144, 60)]
+    got = [(i, a * 25, b * 25, t.find(".//text-style").text, t.get("name"), T(t.get("offset")))
+           for i, a, b, t in placed(out.xml)]
+    assert got == [
+        (0, 25, 50, "bir\niki", "bir iki", Fraction(3601)),
+        (0, 75, 97, "üç", "üç", Fraction(3603)),
+        (1, 97, 119, "beş", "beş", Fraction(90153, 25)),
+        (1, 134, 159, "altı", "altı", Fraction(90190, 25)),      # reaches past its piece (ends at 144)
+        (2, 159, 169, "yedi", "yedi", Fraction(90240, 25)),
+        (2, 194, 204, "sekiz", "sekiz", Fraction(90275, 25)),
+    ]
+    assert out.titles == 6
+    check_titles(out.xml, Fraction(1, 25))
+    tag = "title" if subtitle_mode == "title" else "caption"
+    assert {t.tag for *_x, t in placed(out.xml)} == {tag}
+    if subtitle_mode == "title":
+        two = placed(out.xml)[0][3]
+        one = placed(out.xml)[1][3]
+        # a two-line title sits one line higher
+        assert two.find("param").get("value") != one.find("param").get("value")
+        assert ET.fromstring(out.xml).find(".//effect[@id='r3']") is not None
+    else:
+        assert all(t.get("role") == "iTT?captionFormat=ITT.tr" for *_x, t in placed(out.xml))
+    # the titles come right after the sound's fades and before anything else hanging off a piece
+    for el in els:
+        kids = [k.tag for k in el]
+        subs = [k for k, tg in enumerate(kids) if tg == tag]
+        if subs:
+            assert subs == list(range(subs[0], subs[0] + len(subs)))
+            assert all(tg == "adjust-volume" for tg in kids[:subs[0]])
+    assert [(w.code, w.message) for w in out.warnings if w.code.startswith("subtitles")] == [
+        ("subtitles_without_text", "1 of 8 subtitles have no text yet (not translated) and were left out"),
+        ("subtitles_on_trimmed_frames",
+         "1 subtitle(s) lie entirely on frames that transitions trim away and were left out"),
+    ]
+
+
+def test_titles_over_clip_junctions_with_mixed_rates():
+    """A 30 fps timeline with 25 fps and 59.94 fps footage: every title lies
+    exactly where its cue is in the plan, on the piece showing its first frame."""
+    rc, plan = mixed_reel()  # timeline frames 0-90-135-210-241-301-348
+    cues = (cue("2", "3", "a0 to the cut"), cue("4", "5", "over the junction into b"),
+            cue("5.5", "6", "b"), cue("7.9", "8.5", "over the junction into c"), cue("10.5", "11", "c"))
+    out = export(rc, plan, transitions=False, titles=FP.TitleTrack("en", cues))
+    grid_c = FP.clip_grid(*rc[2])
+    got = [(i, a * 30, b * 30, T(t.get("offset"))) for i, a, b, t in placed(out.xml)]
+    assert got == [
+        (0, 60, 90, Fraction(2)),
+        (1, 120, 150, Fraction(5)),
+        (2, 165, 180, Fraction(90100, 25) + 1),
+        (3, 237, 255, Fraction(90300, 25) + Fraction(27, 30)),
+        (5, 315, 330, (grid_c.t0 + 900) * Fraction(1001, 60000) + Fraction(14, 30)),
+    ]
+    check_titles(out.xml, Fraction(1, 30))
+    assert out.titles == 5 and not [w for w in out.warnings if w.code.startswith("subtitles")]
+
+
+def where_shown(ps: list[Shown], plan: P.EditPlan, t: Fraction, end: bool) -> int:
+    """The timeline frame showing plan time `t` (for an end: the moment
+    before it) through the exported piece of the plan's segment that holds
+    it, on that piece; read from the document."""
+    sd = Fraction(*plan.seq_fd)
+    k = max(i for i, p in enumerate(ps) if (p.plan_pos < t if end else p.plan_pos <= t) or i == 0)
+    p = ps[k]
+    at = p.off + (p.p_in + (t - p.plan_pos) - p.src_in)
+    frame = math.floor(at / sd + Fraction(1, 2))
+    return min(max(frame, p.off / sd), (p.off + p.dur) / sd)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_titles_follow_the_picture_through_transitions(seed):
+    """Random cues on mixed frame rates with transitions: each title spans
+    the frames that show its cue, never overlaps the one before, and each
+    cue is either a title or counted as left out."""
+    rng = random.Random(seed)
+    rc, plan = mixed_reel()
+    sd = Fraction(1, 30)
+    total = sum(s.n for s in plan.segments)
+    cues, t = [], 0
+    while True:
+        t += rng.randint(0, 8)
+        n = rng.randint(1, 40)
+        if t + n > total:
+            break
+        cues.append(cue(t * sd, (t + n) * sd, *(["söz"] if rng.random() < 0.9 else [])))
+        t += n
+    for tr in (False, True):
+        out = export(rc, plan, transitions=tr, titles=FP.TitleTrack("tr", tuple(cues)))
+        check_titles(out.xml, sd)
+        ps = shown(out, rc, plan)
+        titles = placed(out.xml)
+        left = {w.code: int(w.message.split()[0]) for w in out.warnings if w.code.startswith("subtitles")}
+        assert len(titles) + sum(left.values()) == len(cues) == out.titles + sum(left.values())
+        prev, it = 0, iter(titles)
+        for c in cues:
+            if not c.lines:
+                continue
+            a = max(where_shown(ps, plan, c.start, False), prev)
+            b = where_shown(ps, plan, c.end, True)
+            if b <= a:
+                continue
+            _i, a2, b2, _t = next(it)
+            assert (a2 / sd, b2 / sd) == (a, b)
+            prev = b
+        assert next(it, None) is None
+        if not tr:  # nothing trimmed: every cue with text is a title, exactly where it is in the plan
+            assert [(a, b) for _i, a, b, _t in titles] == [(c.start, c.end) for c in cues if c.lines]
+
+
+def test_an_empty_track_writes_no_titles():
+    rc, plan = cut_reel()
+    a = rc[0][0]
+    a.segments = [Segment(id=0, start=0.5, end=3.5, text="bir iki üç")]
+    out = export(rc, plan, titles=FP.TitleTrack("tr"))
+    assert placed(out.xml) == [] and out.titles == 0
+    assert ET.fromstring(out.xml).find(".//effect[@name='Basic Title']") is None
+    # without a track: the transcript's segments, as before
+    out = export(rc, plan)
+    assert out.titles == 1 and [t.find(".//text-style").text for *_x, t in placed(out.xml)] == ["bir iki üç"]
+
+
+def test_cue_titles_pass_the_dtd(tmp_path):
+    require_dtd()
+    rc, plan = mixed_reel()
+    total = sum(s.n for s in plan.segments) * Fraction(1, 30)
+    wav = write_wav(tmp_path / "s.wav", total)
+    cues = (cue("0", "1.5", "İlk satır", "ikinci satır"), cue("4", "5", 'a "quote" & <tag>'),
+            cue("5", "5.5"), cue("7.9", "8.5", "son"))
+    for audio in ("clips", "rendered"):
+        for sub in ("title", "captions"):
+            for tr in (True, False):
+                for version in ("1.9", "1.10", "1.11"):
+                    out = export(rc, plan, soundtrack=wav, audio=audio, subtitle_mode=sub, transitions=tr,
+                                 version=version, titles=FP.TitleTrack("tr", cues))
+                    assert out.titles == 3

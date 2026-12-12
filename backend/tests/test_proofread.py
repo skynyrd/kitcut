@@ -1115,6 +1115,107 @@ class TestUnreadWords:
         assert res["unclear"] == []
 
 
+class TestSomeClips:
+    """Reading only the clips that are new since the last proofreading, as the
+    processing pipeline does."""
+
+    RULES = (CASE, ("sonra", "Sonra", "casing", 0.9), ("gittik", "gittik.", "punctuation", 0.9),
+             ("tekrar", "tekrar.", "punctuation", 0.5))
+
+    def test_only_the_given_clips_are_read_and_the_rest_stands(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")), clip("b", flow("sonra geldik"))])
+        fixes(monkeypatch, *self.RULES)
+        proofread.analyze_reel("r1")  # by hand, without applying anything
+        c = by_text()
+        proofread.reject_corrections("r1", [c["merhaba"]["id"]])
+        first = proofread.load_result("r1")["read_clips"]
+        assert list(first) == ["a", "b"]
+        # a new clip; Claude would say the same about the old ones
+        storage.save_project(clip("c", flow("tekrar gittik")))
+        reel = storage.load_reel("r1")
+        reel.clip_ids.append("c")
+        storage.save_reel(reel)
+        n = len(calls(stub))
+        summary = proofread.proofread_reel("r1", auto_apply=True, clip_ids=["c"])
+        sent = [x["stdin"] for x in calls(stub)[n:]]
+        assert len(sent) == 1 and "gittik" in sent[0]
+        assert "merhaba" not in sent[0] and "sonra" not in sent[0]  # not even as context
+        assert summary["corrections"] == 2 and summary["words"] == 2
+        assert {x["text"] for x in summary["applied"]} == {"gittik"}
+        # the old clips: the rejection stands, and a suggestion left there by
+        # hand is not applied now (this run did not find it)
+        status = {x["text"]: x["status"] for x in proofread.load_result("r1")["corrections"]}
+        assert status == {"merhaba": "rejected", "sonra": "suggested", "tekrar": "suggested",
+                          "gittik": "applied"}
+        assert texts("b") == [" sonra", " geldik"] and texts("c") == [" tekrar", " gittik."]
+        assert {x["text"] for x in summary["review"]} == {"sonra", "tekrar"}
+        read = proofread.load_result("r1")["read_clips"]
+        assert list(read) == ["a", "b", "c"]
+        assert read["a"] == first["a"] and read["b"] == first["b"] and read["c"] > first["a"]
+
+    def test_what_counts_as_read(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")), clip("b", flow("sonra geldik", sid=3)),
+                         clip("e")])  # not transcribed yet
+        fixes(monkeypatch, *self.RULES)
+        monkeypatch.setenv("KITCUT_STUB_FAIL_IF", "### Clip 2 of 3")
+        proofread.analyze_reel("r1", max_chunk_words=3)
+        res = proofread.load_result("r1")
+        assert "1 of 2 parts failed" in res["warnings"][0]
+        assert list(res["read_clips"]) == ["a"]  # b's part failed; e has no transcript
+        assert proofread.read_clips(res) == res["read_clips"]
+        # Claude does not answer at all: nothing new is read, b is still to do
+        monkeypatch.setenv("KITCUT_STUB_MODE", "exit1")
+        monkeypatch.setattr(llm, "_status_cache", None)
+        proofread.analyze_reel("r1", clip_ids=["b"])
+        assert list(proofread.load_result("r1")["read_clips"]) == ["a"]
+        # a result from before results kept this: every clip counts as read then
+        legacy = proofread.load_result("r1")
+        del legacy["read_clips"]
+        proofread.save_result("r1", legacy)
+        assert proofread.read_clips(proofread.load_result("r1")) is None
+        assert proofread.read_clips(None) == {}
+        monkeypatch.setenv("KITCUT_STUB_MODE", "ok")
+        monkeypatch.delenv("KITCUT_STUB_FAIL_IF")
+        monkeypatch.setattr(llm, "_status_cache", None)
+        proofread.analyze_reel("r1", clip_ids=["b"])
+        read = proofread.load_result("r1")["read_clips"]
+        assert list(read) == ["a", "b", "e"]
+        assert read["a"] == read["e"] == legacy["created_at"] < read["b"]
+
+    def test_an_undone_correction_is_not_applied_again(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes geldi"))])
+        fixes(monkeypatch, CASE, JOIN)
+        summary = proofread.proofread_reel("r1", auto_apply=True)
+        assert {x["text"] for x in summary["applied"]} == {"merhaba", "her kes"}
+        joined = by_text()["her kes"]["id"]
+        proofread.revert_corrections("r1", [joined])
+        assert by_text()["her kes"]["reverted"] is True
+        assert proofread.load_result("r1")["counts"]["auto"] == 0
+        # read again (a part that failed before, a run by hand): found again, left alone
+        summary = proofread.proofread_reel("r1", auto_apply=True)
+        assert summary["applied"] == [] and joined in summary["new"]
+        assert by_text()["her kes"]["status"] == "suggested" and by_text()["her kes"]["reverted"] is True
+        assert texts("a") == [" Merhaba,", " her", " kes", " geldi"]
+        # applied by hand, it is an ordinary correction again
+        proofread.apply_corrections("r1", [joined])
+        assert "reverted" not in by_text()["her kes"] and texts("a")[1] == " herkes"
+
+    def test_new_clips_without_words(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")),
+                         clip("b", flow("ııı"))])
+        p = storage.load_project("b")
+        p.segments[0].words[0].removed = True
+        storage.save_project(p)
+        fixes(monkeypatch, *self.RULES)
+        proofread.analyze_reel("r1", clip_ids=["a"])
+        n = len(calls(stub))
+        summary = proofread.analyze_reel("r1", clip_ids=["b"])
+        assert len(calls(stub)) == n  # nothing to ask
+        assert summary["words"] == 0 and summary["new"] == []
+        assert list(proofread.load_result("r1")["read_clips"]) == ["a", "b"]
+        assert by_text()["merhaba"]["status"] == "suggested"
+
+
 class TestIds:
     def test_a_new_correction_never_takes_an_old_id(self, media, stub, monkeypatch):
         make_reel("r1", [clip("a", flow("birşey tekrar geldi"))])

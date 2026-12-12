@@ -1476,6 +1476,119 @@ class TestSubtitlesOnThePlan:
         assert subtitle_store.load(REEL)["built_from"]["timeline"] is None
 
 
+def final_cut_titles(xml: str) -> list[tuple[int, int, str]]:
+    """The project's titles as (first timeline frame, frame after the last, text)."""
+    from xml.etree import ElementTree as ET
+
+    def t(v: str) -> Fraction:
+        n, _, d = v[:-1].partition("/")
+        return Fraction(int(n), int(d or 1))
+
+    out = []
+    for el in ET.fromstring(xml).find(".//spine"):
+        for title in el.findall("title"):
+            a = t(el.get("offset")) + t(title.get("offset")) - t(el.get("start"))
+            b = a + t(title.get("duration"))
+            assert (a * FPS).denominator == 1 and (b * FPS).denominator == 1
+            out.append((int(a * FPS), int(b * FPS), title.find(".//text-style").text))
+    return sorted(out)
+
+
+class TestTitlesFromTheSubtitles:
+    """The Final Cut project's titles are the built subtitles of one language."""
+
+    def export(self, world, **body) -> dict:
+        c = world.client
+        r = c.post(f"/api/reels/{REEL}/export/final-cut", json={"transitions": False, **body})
+        assert r.status_code == 200, r.text
+        job = wait_export(c, r.json())
+        assert job["state"] == "done", job["error"]
+        return job["result"]
+
+    def test_one_title_per_cue_on_its_frames(self, world):
+        speak_turkish(world, "en")
+        build_subtitles(world)  # Claude is off: the English cues have no text yet
+        res = self.export(world)
+        cues = subtitle_store.load(REEL)["tracks"]["tr"]["cues"]
+        assert len(cues) >= 6
+        assert res["titles"] == {"from": "subtitles", "lang": "tr", "name": "Turkish", "count": len(cues)}
+        got = final_cut_titles(Path(res["fcpxml"]).read_text(encoding="utf-8"))
+        assert got == [(round(c["start"] * FPS), round(c["end"] * FPS), "\n".join(c["lines"])) for c in cues]
+        assert not [w for w in res["warnings"] if w["code"].startswith("subtitles")]
+
+    def test_the_choices(self, world):
+        c = world.client
+        url = f"/api/reels/{REEL}/export/final-cut"
+        # nothing built: a language is refused at once, the default is the transcript
+        r = c.post(url, json={"subtitles": "tr"})
+        assert r.status_code == 400
+        assert r.json()["detail"] == "there are no Turkish subtitles for titles: build the subtitles first"
+        res = self.export(world)
+        assert res["titles"]["from"] == "transcript" and res["titles"]["count"] > 0
+        speak_turkish(world, "en")
+        build_subtitles(world)
+        n = len(subtitle_store.load(REEL)["tracks"]["tr"]["cues"])
+        # English: none translated, so no titles, and the warning says why
+        res = self.export(world, subtitles="en")
+        assert res["titles"] == {"from": "subtitles", "lang": "en", "name": "English", "count": 0}
+        assert final_cut_titles(Path(res["fcpxml"]).read_text(encoding="utf-8")) == []
+        assert {"code": "subtitles_without_text",
+                "message": f"{n} of {n} subtitles have no text yet (not translated) and were left out"} \
+            in res["warnings"]
+        # none at all
+        res = self.export(world, subtitles=None)
+        text = Path(res["fcpxml"]).read_text(encoding="utf-8")
+        assert res["titles"] is None and "<title " not in text and "Basic Title" not in text
+        assert dtd_errors(text) is None
+        # the first subtitle language by default, and by name
+        assert self.export(world)["titles"]["lang"] == "tr"
+        assert self.export(world, subtitles="tr")["titles"]["count"] == n
+        # a language the reel has no subtitles in
+        for code, message in (("de", "there are no German subtitles for titles: the subtitles are in Turkish, "
+                                     "English"),
+                              ("xx", "unknown subtitle language 'xx'")):
+            r = c.post(url, json={"subtitles": code})
+            assert r.status_code == 400 and r.json()["detail"] == message
+            with pytest.raises(planning.PlanError, match=message):
+                planning.export_final_cut(REEL, sound="clips", subtitles=code)
+        r = c.put(f"/api/reels/{REEL}/subtitles/settings", json={"languages": ["en", "tr"]})
+        assert r.status_code == 200, r.text
+        assert self.export(world)["titles"]["lang"] == "en"  # (timed again, with the order as set now)
+
+    def test_out_of_date_subtitles_are_made_again_and_it_says_so(self, world):
+        speak_turkish(world)
+        build_subtitles(world)
+        p = storage.load_project("clip1")
+        word = next(w for w in p.segments[0].words if not w.removed)
+        word.text = " Kırmızıbalık"
+        storage.save_project(p)
+        res = self.export(world)
+        (note,) = [w for w in res["warnings"] if w["code"] == "subtitles_out_of_date"]
+        assert note["message"].startswith("The subtitles were out of date (the transcript or the cuts changed in: ")
+        text = Path(res["fcpxml"]).read_text(encoding="utf-8")
+        assert "Kırmızıbalık" in text
+        assert res["titles"]["count"] == len(subtitle_store.load(REEL)["tracks"]["tr"]["cues"])
+        # a different edit alone only moves them: nothing to say
+        r = world.client.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"})
+        assert r.status_code == 200, r.text
+        res = self.export(world)
+        assert not [w for w in res["warnings"] if w["code"] == "subtitles_out_of_date"]
+
+    def test_without_subtitles_the_project_is_as_before(self, world):
+        from app import fcpxml_plan
+
+        for sound in ("clips", "rendered"):
+            res = self.export(world, sound=sound)
+            assert res["titles"]["from"] == "transcript" and res["titles"]["count"] > 0
+            rp = planning.build(REEL, subframe_audio=(sound == "rendered"))
+            pairs = [(p, storage.find_source(p.id)) for p in rp.clips]
+            options = fcpxml_plan.ExportOptions(audio=sound, fades=True, split_edits=False, transitions=False)
+            snd = Path(res["soundtrack"]) if res["soundtrack"] else None
+            before = fcpxml_plan.export_reel_from_plan(rp.reel, pairs, rp.plan, options, soundtrack=snd)
+            assert Path(res["fcpxml"]).read_text(encoding="utf-8") == before.xml
+        assert world.client.get(f"/api/reels/{REEL}/subtitles").json()["built"] is False
+
+
 class TestStoppingTheServer:
     def test_running_jobs_are_asked_to_stop_and_waited_for(self, monkeypatch):
         ended_at: list[float] = []

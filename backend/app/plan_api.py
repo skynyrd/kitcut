@@ -8,7 +8,8 @@
     GET  /api/reels/{id}/plan/overlays           the overlays on the finished video's timeline (small: after
                                                  one was placed or changed the cut itself is the same)
     GET  /api/reels/{id}/plan/audio?v=<tag>&q=   the finished sound (16-bit WAV; byte ranges)
-    POST /api/reels/{id}/export/final-cut        {sound?, transitions?} -> background job
+    POST /api/reels/{id}/export/final-cut        {sound?, transitions?, subtitles?} -> background job; subtitles:
+                                                 "auto" (default), a subtitle language, or null for no titles
     POST /api/reels/{id}/export/video            {quality?, codec?, burn_subtitles?} -> background job that
                                                  renders the finished video file (POST /api/jobs/{job}/cancel
                                                  stops it)
@@ -209,6 +210,8 @@ def plan_audio(reel_id: str, request: Request, v: str | None = None,
 class FinalCutExport(BaseModel):
     sound: Literal["rendered", "clips"] = "rendered"
     transitions: bool = True
+    # the titles: "auto", a subtitle language of the reel, or None for none (`planning.export_final_cut`)
+    subtitles: str | None = planning.TITLES_AUTO
 
 
 def _export_job(reel_id: str):
@@ -236,13 +239,17 @@ async def export_final_cut(reel_id: str, body: FinalCutExport | None = None) -> 
     if running is not None and running.state.value in ("pending", "running"):
         return {"job_id": running.id, "already_running": True}
     opts = body or FinalCutExport()
+    try:
+        planning.check_title_language(reel_id, opts.subtitles)
+    except planning.PlanError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
     job = jobs.create("export")
     _export_jobs[reel_id] = job.id
 
     def work(progress, is_cancelled):
         try:
             return planning.export_final_cut(reel_id, sound=opts.sound, transitions=opts.transitions,
-                                             progress=progress)
+                                             subtitles=opts.subtitles, progress=progress)
         except HTTPException as exc:  # (a missing original: its message is for the user, its status is not)
             raise planning.PlanError(str(exc.detail)) from None
 

@@ -240,6 +240,9 @@ export function deleteOverlay(reelId: string, id: string): Promise<unknown> {
 export interface FinalCutOptions {
   sound: 'rendered' | 'clips'
   transitions: boolean
+  /** the titles: a subtitle language of the reel, null for none, or 'auto'
+   *  (its first subtitle language; the transcript when none are built) */
+  subtitles: string | null
 }
 
 /** A subtitle file written next to an export (one per language with text). */
@@ -254,6 +257,8 @@ export interface FinalCutResult {
   fcpxml: string
   soundtrack: string | null
   subtitles?: SubtitleFile[]
+  /** what the titles were made of and how many there are; null: no titles */
+  titles?: { from: 'subtitles' | 'transcript'; lang: string; name: string; count: number } | null
   sound: 'rendered' | 'clips'
   transitions: boolean
   duration: number
@@ -339,14 +344,14 @@ export interface SubtitleLanguage {
   name: string
 }
 
-/** The languages the reel has subtitles in (built, with at least one cue). */
+/** The languages the reel has subtitles in: built, with text in at least one
+ *  cue (a language nothing is translated into yet has cues without text). */
 export async function getSubtitleLanguages(reelId: string): Promise<SubtitleLanguage[]> {
-  const body = await call<{ tracks?: Record<string, { lang: string; name: string; cues?: unknown[] }> }>(
-    `/api/reels/${reelId}/subtitles`,
-    'reading the subtitles',
-  )
+  const body = await call<{
+    tracks?: Record<string, { lang: string; name: string; cues?: { text?: string }[] }>
+  }>(`/api/reels/${reelId}/subtitles`, 'reading the subtitles')
   return Object.values(body.tracks ?? {})
-    .filter((t) => (t.cues?.length ?? 0) > 0)
+    .filter((t) => (t.cues ?? []).some((c) => !!c.text))
     .map((t) => ({ lang: t.lang, name: t.name }))
 }
 

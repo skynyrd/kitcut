@@ -292,7 +292,7 @@ describe('the export panel', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Export to Final Cut' }))
     })
     const post = calls.find((c) => c.method === 'POST')!
-    expect(post.body).toEqual({ sound: 'clips', transitions: false })
+    expect(post.body).toEqual({ sound: 'clips', transitions: false, subtitles: 'auto' })
     expect(await screen.findByText('40% writing the sound')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Exporting…' })).toBeDisabled()
     expect(await screen.findByText('Done.', {}, { timeout: 3000 })).toBeInTheDocument()
@@ -353,10 +353,95 @@ describe('the export panel', () => {
     tag: 'tag1',
   }
   const tracks = {
-    tr: { lang: 'tr', name: 'Turkish', cues: [{ id: 'c1' }] },
-    en: { lang: 'en', name: 'English', cues: [{ id: 'c1' }] },
+    tr: { lang: 'tr', name: 'Turkish', cues: [{ id: 'c1', text: 'Merhaba' }] },
+    en: { lang: 'en', name: 'English', cues: [{ id: 'c1', text: 'Hello' }] },
     de: { lang: 'de', name: 'German', cues: [] },
+    fr: { lang: 'fr', name: 'French', cues: [{ id: 'c1', text: '' }] }, // nothing translated yet
   }
+
+  it('asks for the titles of the Final Cut project in the chosen subtitle language, or for none', async () => {
+    let done = false
+    const calls = stubFetch(
+      (url, init) => {
+        if (url !== '/api/reels/r1/export/final-cut' || init?.method !== 'POST') return undefined
+        done = true
+        return json({ job_id: 'j1' })
+      },
+      (url) => (url === '/api/reels/r1/subtitles' ? json({ tracks }) : undefined),
+      (url) =>
+        url === '/api/reels/r1/export'
+          ? json({
+              job: done
+                ? {
+                    id: 'j1',
+                    kind: 'export',
+                    state: 'done',
+                    progress: 1,
+                    message: '',
+                    error: null,
+                    result: { ...result, titles: { from: 'subtitles', lang: 'en', name: 'English', count: 212 } },
+                  }
+                : null,
+              folder: '/exports',
+            })
+          : undefined,
+    )
+    render(<ExportPanel reelId="r1" planTag="tag1" blocked={null} />)
+    const titles = await screen.findByLabelText('Titles')
+    // the languages with text; the first one unless another is chosen
+    await waitFor(() =>
+      expect(within(titles).getAllByRole('option').map((o) => o.textContent)).toEqual([
+        'Turkish subtitles',
+        'English subtitles',
+        'None',
+      ]),
+    )
+    expect((titles as HTMLSelectElement).value).toBe('tr')
+    fireEvent.change(titles, { target: { value: 'en' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Export to Final Cut' }))
+    })
+    expect(calls.find((c) => c.method === 'POST')!.body).toEqual({ sound: 'rendered', transitions: true, subtitles: 'en' })
+    expect(await screen.findByText('212 titles from the English subtitles.', {}, { timeout: 3000 })).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Titles'), { target: { value: '' } })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Export to Final Cut' }))
+    })
+    expect(calls.filter((c) => c.method === 'POST')[1].body).toEqual({ sound: 'rendered', transitions: true, subtitles: null })
+  })
+
+  it('offers the transcript as titles while no subtitles are built', async () => {
+    const calls = stubFetch(
+      (url, init) => (url === '/api/reels/r1/export/final-cut' && init?.method === 'POST' ? json({ job_id: 'j1' }) : undefined),
+      (url) => (url === '/api/reels/r1/subtitles' ? json({ tracks: {} }) : undefined),
+      (url) =>
+        url === '/api/reels/r1/export'
+          ? json({
+              job: {
+                id: 'j0',
+                kind: 'export',
+                state: 'done',
+                progress: 1,
+                message: '',
+                error: null,
+                result: { ...result, titles: { from: 'transcript', lang: 'tr', name: 'Turkish', count: 1 } },
+              },
+              folder: '/exports',
+            })
+          : undefined,
+    )
+    render(<ExportPanel reelId="r1" planTag="tag1" blocked={null} />)
+    const titles = await screen.findByLabelText('Titles')
+    expect(within(titles).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'The transcript as recognised (no subtitles are built)',
+      'None',
+    ])
+    expect(await screen.findByText('1 title from the transcript as recognised (no subtitles are built).')).toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Export to Final Cut' }))
+    })
+    expect(calls.find((c) => c.method === 'POST')!.body).toEqual({ sound: 'rendered', transitions: true, subtitles: 'auto' })
+  })
 
   it('renders the video with the chosen quality, format and subtitles, and can be stopped', async () => {
     let polls = 0

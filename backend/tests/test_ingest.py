@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ffmpeg_utils, ingest, pipeline, sources, storage
+from app import ffmpeg_utils, ingest, pipeline, sources, storage, subtitle_store
 from app import main as main_mod
 from app.models import ProjectStatus
 from tests.fakes import FakeASR, fake_media, isolate_storage
@@ -192,7 +192,10 @@ class TestFromFolder:
         assert [c["name"] for c in body["clips"]] == ["C0001.MP4", "C0002.MP4"]
         assert body["added"] == 2 and body["skipped"][0]["name"] == "broken.mov"
         assert body["process"] == {"state": "running"}
-        assert started == [(body["reel"]["id"], {"model_size": None, "language": None, "autoclean": True})]
+        assert started == [(body["reel"]["id"], {"model_size": None, "language": None, "autoclean": True,
+                                                  "proofread": True, "subtitles": True})]
+        # the subtitles follow the spoken language unless asked otherwise
+        assert subtitle_store.load(body["reel"]["id"])["settings"]["languages"] is None
         # symlinks to the originals, nothing copied
         for c in body["clips"]:
             src = storage.find_source(c["id"])
@@ -206,6 +209,28 @@ class TestFromFolder:
         r = TestClient(main_mod.app).post(
             "/api/reels/from-folder", json={"path": str(folder.root), "name": " Kamera ", "process": False})
         assert r.json()["reel"]["name"] == "Kamera" and r.json()["process"] is None
+
+    def test_proofreading_and_subtitle_choices(self, folder, monkeypatch):
+        started = []
+        monkeypatch.setattr(pipeline, "start", lambda reel_id, **kw: started.append(kw) or {"state": "running"})
+        folder.add("A.mov", {})
+        client = TestClient(main_mod.app)
+        r = client.post("/api/reels/from-folder", json={
+            "path": str(folder.root), "proofread": False, "subtitles": True, "subtitle_languages": ["tr", "en"],
+            "language": "tr"})
+        assert r.status_code == 200, r.text
+        assert started[-1]["proofread"] is False and started[-1]["subtitles"] is True
+        assert subtitle_store.load(r.json()["reel"]["id"])["settings"]["languages"] == ["tr", "en"]
+        # kept for later even when nothing is processed now
+        r = client.post("/api/reels/from-folder", json={
+            "path": str(folder.root), "process": False, "subtitle_languages": ["en"]})
+        assert subtitle_store.load(r.json()["reel"]["id"])["settings"]["languages"] == ["en"]
+        assert len(started) == 1
+        # a language the subtitles do not know: refused before any reel is made
+        before = len(storage.list_reels())
+        r = client.post("/api/reels/from-folder", json={"path": str(folder.root), "subtitle_languages": ["xx"]})
+        assert r.status_code == 400 and "unknown subtitle language" in r.json()["detail"]
+        assert len(storage.list_reels()) == before and len(started) == 1
 
     def test_empty_folder_is_refused_without_creating_a_reel(self, folder):
         folder.add("notes.txt")

@@ -244,8 +244,24 @@ def _subtitle_piece(
     """One subtitle child of an asset-clip — a Basic Title or an iTT caption.
     Over-long text is word-wrapped; titles move up one line per extra line so a
     multi-line block doesn't overflow the bottom of frame."""
-    style_def = _style_def(style_id)
     wrapped, n_lines = _wrap_subtitle(text)
+    return _subtitle_lines(use_title, lang, style_id, off, dur, text, wrapped, n_lines, effect_ref)
+
+
+def _subtitle_lines(
+    use_title: bool,
+    lang: str,
+    style_id: int,
+    off: str,
+    dur: str,
+    text: str,
+    wrapped: str,
+    n_lines: int,
+    effect_ref: str = "r3",
+) -> str:
+    """`_subtitle_piece` for text already broken into `n_lines` lines
+    (`wrapped`, joined by newlines); `text` is the one-line text."""
+    style_def = _style_def(style_id)
     name = escape(text[:40])  # menu label: original (single-line) text
     body = escape(wrapped)  # may contain newlines → multi-line in FCP
     if use_title:

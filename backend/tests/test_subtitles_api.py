@@ -644,3 +644,53 @@ class TestFiles:
         assert get(client)["built"] is False
         build(client)
         assert get(client)["built"] is True
+
+
+# ---- the words of a spoken cue ------------------------------------------------------------------------
+
+
+class TestCueWords:
+    def test_each_spoken_cue_names_its_words_in_order(self, media, client, stub):
+        demo_reel()
+        set_languages(client, ["tr", "en"])
+        build(client)
+        body = get(client)
+        cues = body["tracks"]["tr"]["cues"]
+        seen = []
+        for c in cues:
+            assert c["words"], c
+            texts = []
+            for cid, seg, idx in c["words"]:
+                assert isinstance(cid, str) and isinstance(seg, int) and isinstance(idx, int)
+                texts.append(storage.load_project(cid).segments[seg].words[idx].text.strip())
+            assert " ".join(texts) == c["text"]
+            seen += [tuple(w) for w in c["words"]]
+        # every kept word once, in playing order; the removed filler is not among them
+        kept = [(p.id, s.id, i) for p in (storage.load_project("a"), storage.load_project("b"))
+                for s in p.segments for i, w in enumerate(s.words) if not w.removed]
+        assert seen == kept
+        assert all("words" not in c for c in body["tracks"]["en"]["cues"])  # translations need none
+
+    def test_the_ids_are_the_ones_a_word_correction_takes(self, media, client):
+        demo_reel()
+        build(client)
+        cue = get(client)["tracks"]["tr"]["cues"][0]
+        cid, seg, idx = cue["words"][0]
+        r = client.put(f"/api/projects/{cid}/word-text",
+                       json={"segment_id": seg, "word_index": idx, "text": " Yarın"})
+        assert r.status_code == 200, r.text
+        build(client)
+        assert get(client)["tracks"]["tr"]["cues"][0]["text"].startswith("Yarın size")
+
+    def test_a_sidecar_from_before_reads_as_before(self, media, client):
+        demo_reel()
+        build(client)
+        side = json.loads(store.sidecar_path(REEL).read_text(encoding="utf-8"))
+        assert all("words" not in c for c in side["tracks"]["tr"]["cues"])  # derived, never stored
+        side["source"]["cues"][0].pop("refs")  # a cue that names no words
+        side["source"]["cues"][1]["refs"] = ["broken"]
+        store.sidecar_path(REEL).write_text(json.dumps(side), encoding="utf-8")
+        cues = get(client)["tracks"]["tr"]["cues"]
+        assert cues[0]["words"] == [] and cues[1]["words"] == []
+        assert cues[2]["words"] and cues[2]["text"] == side["tracks"]["tr"]["cues"][2]["text"]
+        assert client.get(f"/api/reels/{REEL}/subtitles/tr.srt").status_code == 200

@@ -143,6 +143,17 @@ def find_cli() -> str | None:
     return None
 
 
+def problem() -> str | None:
+    """Why Claude cannot be asked at all, found without running anything
+    (turned off, not installed), or None. `status()` starts the CLI to find
+    out more; this is for deciding whether to try."""
+    if not enabled():
+        return "Claude is turned off for kitcut (KITCUT_LLM=off)"
+    if find_cli() is None:
+        return "Claude Code is not installed (no `claude` command found)"
+    return None
+
+
 def child_env() -> dict[str, str]:
     """Environment for the CLI: ours, minus API-key variables unless opted in."""
     env = dict(os.environ)

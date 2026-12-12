@@ -21,7 +21,8 @@ from the reel as it is stored and hands the results on:
   the whole soundtrack.
 * `export_final_cut(...)`, `export_video(...)`: the reel as a Final Cut
   project, or as a finished video file (`engine/video_render.py`), in the
-  reel's export folder, with its subtitles as .srt files next to it.
+  reel's export folder, with its subtitles as .srt files next to it; the
+  Final Cut project shows one of their languages as titles.
 * `subtitle_timeline(...)`, `timed_subtitles(...)`: the reel's subtitles
   (`subtitle_store`) are timed on the plan, since the plan is what the
   finished video is made from.
@@ -46,7 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 import numpy as np
 
@@ -57,7 +58,10 @@ from .engine import plan as P
 from .engine import planner
 from .engine.features import Features
 from .models import PlanSettings, Project, Reel
-from .subtitle_translate import lang_name
+from .subtitle_translate import LANG_NAMES, lang_name
+
+if TYPE_CHECKING:
+    from .fcpxml_plan import TitleTrack
 
 SOUND_SR = 48000  # Hz: the finished sound
 DRAFT_SR = 16000  # Hz: the analysis sound, used when an original cannot be read
@@ -537,11 +541,17 @@ def timed_subtitles(rp: ReelPlan) -> dict | None:
     return subtitle_store.load(rp.reel.id) if keep else summary["built"]
 
 
-def _on_frame(t: float, sd: Fraction) -> float:
-    """`t` seconds, put back on the frame time it was rounded from (stored
-    cue times keep four decimals) when it lies that close to one."""
+def _on_grid(t: float, sd: Fraction) -> Fraction:
+    """`t` seconds, put back exactly on the frame time it was rounded from
+    (stored cue times keep four decimals) when it lies that close to one."""
     k = round(Fraction(t) / sd)
-    return float(k * sd) if abs(Fraction(t) - k * sd) < Fraction(2, 10000) else t
+    return k * sd if abs(Fraction(t) - k * sd) < Fraction(2, 10000) else Fraction(t)
+
+
+def _on_frame(t: float, sd: Fraction) -> float:
+    """`_on_grid` as a float (`t` itself when it lies on no frame time)."""
+    on = _on_grid(t, sd)
+    return t if on == Fraction(t) else float(on)
 
 
 def burn_cues(rp: ReelPlan, subs: dict | None, lang: str) -> tuple[list[video_render.BurnCue], list[str]]:
@@ -560,6 +570,67 @@ def burn_cues(rp: ReelPlan, subs: dict | None, lang: str) -> tuple[list[video_re
         notes.append(f"{missing} of {len(track['cues'])} {lang_name(lang)} subtitles are not translated yet "
                      "and are missing in the video")
     return cues, notes
+
+
+TITLES_AUTO = "auto"
+
+
+def _subtitle_languages(data: dict) -> list[str]:
+    """The reel's subtitle languages, as they are set now (the built tracks
+    are these, or are made again with them when out of date)."""
+    return subtitle_store.effective_settings(data, (data.get("source") or {}).get("lang") or "en")["languages"]
+
+
+def check_title_language(reel_id: str, choice: str | None) -> None:
+    """`PlanError` when `choice` (`export_final_cut`'s `subtitles`) names a
+    language the reel cannot have titles in: unknown, no subtitles built, or
+    not one of its subtitle languages. Cheap, for answering a request at once;
+    the export checks again on the subtitles it then uses."""
+    if choice is None or choice == TITLES_AUTO:
+        return
+    code = choice.strip().lower()
+    if code not in LANG_NAMES:
+        raise PlanError(f"unknown subtitle language {choice!r}")
+    data = subtitle_store.load(reel_id)
+    if not data.get("built_from") or data.get("source") is None:
+        raise PlanError(f"there are no {lang_name(code)} subtitles for titles: build the subtitles first")
+    langs = _subtitle_languages(data)
+    if code not in langs:
+        raise PlanError(f"there are no {lang_name(code)} subtitles for titles: the subtitles are in "
+                        + ", ".join(lang_name(lg) for lg in langs))
+
+
+def final_cut_titles(rp: ReelPlan, subs: dict | None, choice: str | None) -> tuple[TitleTrack | None, dict | None]:
+    """What the Final Cut project's titles are made of: (the cues to write
+    as titles, or None for the clips' transcript segments as before there
+    were subtitles; what to report about them, or None when there are no
+    titles at all).
+
+    `choice` is a subtitle language, None for no titles, or "auto": the
+    first of the reel's subtitle languages when subtitles were built, else
+    the transcript. Cues not translated yet are left out (the export says how
+    many). `subs` are the reel's subtitles timed on this plan
+    (`timed_subtitles`). `PlanError` for a language without subtitles."""
+    from . import fcpxml_plan
+
+    sd = Fraction(*rp.plan.seq_fd)
+    tracks = (subs or {}).get("tracks") or {}
+    if choice is None:
+        return fcpxml_plan.TitleTrack(""), None
+    if choice == TITLES_AUTO:
+        langs = _subtitle_languages(subtitle_store.load(rp.reel.id))
+        lang = next((lg for lg in [*langs, *sorted(tracks)] if lg in tracks), None)
+        if lang is None:
+            spoken = subtitle_store.spoken_language(rp.clips)
+            return None, {"from": "transcript", "lang": spoken, "name": lang_name(spoken)}
+    else:
+        check_title_language(rp.reel.id, choice)
+        lang = choice.strip().lower()
+        if lang not in tracks:  # (built meanwhile with other languages)
+            raise PlanError(f"there are no {lang_name(lang)} subtitles for titles: build the subtitles first")
+    cues = tuple(fcpxml_plan.TitleCue(_on_grid(c["start"], sd), _on_grid(c["end"], sd), tuple(c.get("lines") or ()))
+                 for c in tracks[lang].get("cues") or [])
+    return fcpxml_plan.TitleTrack(lang, cues), {"from": "subtitles", "lang": lang, "name": lang_name(lang)}
 
 
 def write_subtitle_files(folder: Path, base: str, subs: dict | None) -> list[dict]:
@@ -1055,15 +1126,25 @@ def clear_export_leftovers() -> None:
 
 
 def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool = True,
-                     progress=None) -> dict:
+                     subtitles: str | None = TITLES_AUTO, progress=None) -> dict:
     """Write the reel as a Final Cut project into its export folder.
 
     sound="rendered": the finished soundtrack is rendered next to the project
     and the project plays it, piece by piece under the picture (exactly what
     the preview plays). sound="clips": every piece plays its own clip's sound
     with short fades at the cuts (stays editable in Final Cut; the cuts sit on
-    picture frames). Returns where the files are and what could not be
-    exported exactly as planned."""
+    picture frames).
+
+    `subtitles` chooses the titles (`final_cut_titles`): a subtitle language
+    of the reel (one title per cue), None (no titles) or "auto". The
+    subtitles are timed on the plan of this export (`timed_subtitles`): when
+    they were built for another edit, or the transcript changed since, they
+    are made again without Claude (translations made earlier are kept, cues
+    not translated yet are left out) and a warning says so.
+
+    Returns where the files are, what the titles are (`titles`: from
+    "subtitles" or the "transcript", the language and how many; None without
+    titles) and what could not be exported exactly as planned."""
     from . import fcpxml_plan  # here: it imports the older exporter, which this module is imported by
 
     if sound not in fcpxml_plan.AUDIO_MODES:
@@ -1084,6 +1165,20 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
             raise PlanError(f"“{p.name}” has no source file")
         sources.check_exportable(p, src)
         pairs.append((p, src))
+    # the titles before the soundtrack: a language without subtitles is
+    # reported before anything is rendered
+    stale = subtitle_store.out_of_date(rp.reel.id, timeline_tag=subtitle_timeline(rp).tag)
+    subs = timed_subtitles(rp)
+    title_track, titles = final_cut_titles(rp, subs, subtitles)
+    notes = []
+    if titles is not None and titles["from"] == "subtitles" and stale is not None:
+        # a different edit alone only moves them; the rest changes what they say
+        reasons = [r for r in stale["reasons"] if r != "the edit changed"]
+        if reasons:
+            notes.append({"code": "subtitles_out_of_date", "message": (
+                "The subtitles were out of date (" + "; ".join(reasons) + "): the titles were made again from "
+                "the transcript as it is now, with the translations made before. Build the subtitles again to "
+                "translate what is new.")})
 
     folder = export_folder(rp.reel)
     base = safe_filename(rp.reel.name, rp.reel.id)
@@ -1108,7 +1203,8 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
     step(0.9, "writing the Final Cut project")
     options = fcpxml_plan.ExportOptions(audio=sound, fades=True, split_edits=False, transitions=transitions)
     try:
-        result = fcpxml_plan.export_reel_from_plan(rp.reel, pairs, rp.plan, options, soundtrack=soundtrack)
+        result = fcpxml_plan.export_reel_from_plan(rp.reel, pairs, rp.plan, options, soundtrack=soundtrack,
+                                                   titles=title_track)
     except ValueError as exc:
         raise PlanError(str(exc)) from exc
     folder.mkdir(parents=True, exist_ok=True)
@@ -1119,12 +1215,13 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
         os.replace(tmp, xml_path)
     finally:
         tmp.unlink(missing_ok=True)
-    subtitle_files = write_subtitle_files(folder, base, timed_subtitles(rp))
+    subtitle_files = write_subtitle_files(folder, base, subs)
     step(1.0, "done")
     return {
         "folder": str(folder),
         "fcpxml": str(xml_path),
         "subtitles": subtitle_files,
+        "titles": None if titles is None else {**titles, "count": result.titles},
         "soundtrack": str(soundtrack) if soundtrack is not None else None,
         "sound": sound,
         "transitions": transitions,
@@ -1133,7 +1230,7 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
         "peak_db": None if sound_info is None or sound_info["peak_db"] == float("-inf")
         else round(sound_info["peak_db"], 1),
         "clipped": 0 if sound_info is None else sound_info["clipped"],
-        "warnings": [{"code": w.code, "message": w.message} for w in result.warnings],
+        "warnings": notes + [{"code": w.code, "message": w.message} for w in result.warnings],
         "tag": rp.tag,
     }
 

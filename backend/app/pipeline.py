@@ -20,7 +20,12 @@ library clip, or removed from the reel during the run).
 Playback proxies are built alongside, at low priority and a few at a time
 (`main._enqueue_proxy`, `ffmpeg_utils.proxy_concurrency`).
 
-After the last clip, the reel-wide steps in REEL_STEPS run in order.
+After the last clip, the reel-wide steps in REEL_STEPS run in order:
+proofreading (Claude corrects what the recogniser got wrong in the clips not
+proofread yet; what is safe is applied, the rest is left to check), the
+clean-up (retakes, false starts, fillers), and the subtitles of the languages
+the reel is set to. A step whose feature the user started by hand waits for
+that job, then looks again whether anything is left to do.
 
 Cancel lets the step that is running finish (a recogniser run cannot be
 stopped halfway without losing it, and a clip whose transcription finished
@@ -46,10 +51,11 @@ from typing import Awaitable, Callable
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from . import autoclean, storage
+from . import autoclean, glossary, llm, proofread, storage, subtitle_store
 from . import transcribe as asr
 from .jobs import Job, JobState, jobs
 from .models import Project, ProjectStatus
+from .subtitle_translate import lang_name
 
 log = logging.getLogger("kitcut.pipeline")
 
@@ -90,10 +96,14 @@ class Options:
     model_size: str
     language: str | None  # None = auto-detect
     autoclean: bool = True
-    use_llm: bool = True  # False: the clean-up runs its word list only
-    # passed to the recogniser (names/terms it should spell right); nothing
-    # sets it yet, a glossary will
+    # False: Claude is not asked for anything (the clean-up runs its word
+    # list only, nothing is proofread or translated)
+    use_llm: bool = True
+    # passed to the recogniser (names/terms it should spell right); `start`
+    # takes the glossary's terms when none is given
     initial_prompt: str | None = None
+    proofread: bool = True
+    subtitles: bool = True
 
 
 @dataclass
@@ -140,7 +150,7 @@ class RunContext:
 
     reel_id: str
     options: Options
-    processed: list[str]  # clips transcribed or cut in this run
+    processed: dict[str, float]  # clips transcribed or cut in this run -> when that was done
     ready: list[str]  # clips with a transcript, in running order
 
 
@@ -152,14 +162,192 @@ class ReelStep:
     """A step that runs once over the whole reel after the last clip.
 
     `skip_reason(ctx)` returns why the step should not run this time, or None
-    to run it. `run(ctx, progress, cancelled)` does the work (a coroutine; wrap
-    blocking code in `asyncio.to_thread` or use `jobs.run`), raises on failure,
-    and returns {"summary": str, "note": str | None, ...} for the status."""
+    to run it (it may block: it runs in a worker thread). `run(ctx, progress,
+    cancelled)` does the work (a coroutine; wrap blocking code in
+    `asyncio.to_thread` or use `_run_as_job`), raises on failure (on a
+    cancel: `autoclean.Cancelled`), and returns {"summary": str, "note":
+    str | None, ...} for the status.
+
+    `jobs_of()`, when given, is the registry of the feature's own jobs (reel
+    id -> its latest job id), which its endpoint shows. While a job of it the
+    user started runs for the reel, the step waits for it, then asks
+    `skip_reason` again: there may be nothing left to do."""
 
     name: str
     label: str
     skip_reason: Callable[[RunContext], str | None]
     run: Callable[[RunContext, ProgressFn, CancelledFn], Awaitable[dict]]
+    jobs_of: Callable[[], dict[str, str]] | None = None
+
+
+def _running_job(registry: dict[str, str], reel_id: str) -> Job | None:
+    job = jobs.get(registry.get(reel_id, ""))
+    return job if job is not None and job.state in (JobState.pending, JobState.running) else None
+
+
+async def _run_as_job(
+    ctx: RunContext,
+    progress: ProgressFn,
+    cancelled: CancelledFn,
+    *,
+    kind: str,
+    registry: dict[str, str],
+    work: Callable[[ProgressFn, CancelledFn], dict],
+    failed: str,
+) -> Job:
+    """Run `work` as the reel's job of this kind, registered where the
+    feature's endpoint looks (`registry`), so it shows there as running and
+    the user's "start" returns it instead of starting a second one. Progress
+    goes to the job and the step; either's cancel stops it. Returns the
+    finished job; raises `autoclean.Cancelled` when it was stopped and
+    RuntimeError when it failed."""
+
+    def tracked(job_progress: ProgressFn, job_cancelled: CancelledFn) -> dict:
+        def both(value: float, message: str = "") -> None:
+            job_progress(value, message)
+            progress(value, message)
+
+        return work(both, lambda: job_cancelled() or cancelled())
+
+    job = jobs.create(kind)
+    registry[ctx.reel_id] = job.id
+    await jobs.run(job, tracked)
+    if job.state == JobState.error:
+        if cancelled() or job.cancel_requested:
+            raise autoclean.Cancelled(job.error or "cancelled")
+        raise RuntimeError(job.error or failed)
+    return job
+
+
+def _proofread_jobs() -> dict[str, str]:
+    from . import proofread_api
+
+    return proofread_api._jobs
+
+
+def _proofread_todo(ctx: RunContext) -> list[str]:
+    """The transcribed clips the proofreading has not read as they are now:
+    never read completely, or transcribed by this run after it read them. A
+    result from before results named the clips they read counts every clip
+    this run did not transcribe as read (as the clean-up does)."""
+    read = proofread.read_clips(proofread.load_result(ctx.reel_id))
+    if read is None:
+        return [cid for cid in ctx.ready if cid in ctx.processed]
+    return [cid for cid in ctx.ready
+            if cid not in read or read[cid] < ctx.processed.get(cid, float("-inf"))]
+
+
+def _proofread_skip(ctx: RunContext) -> str | None:
+    if not ctx.options.proofread:
+        return "turned off"
+    if not ctx.options.use_llm:
+        return "it needs Claude, which is turned off for this run"
+    problem = llm.problem()
+    if problem is not None:
+        return f"it needs Claude: {problem}"
+    if not ctx.ready:
+        return "no transcribed clips"
+    if not _proofread_todo(ctx):
+        # reading them again would only bring back corrections the user
+        # undid or rejected on purpose
+        return "nothing new to proofread since the last proofreading"
+    return None
+
+
+async def _proofread_run(ctx: RunContext, progress: ProgressFn, cancelled: CancelledFn) -> dict:
+    """Proofreading (`proofread.py`) of the clips not proofread yet, with the
+    corrections it finds that are safe for their kind applied; the others
+    stay suggestions to check. Registered as the reel's proofreading job, so
+    GET /api/reels/{id}/proofread shows it running."""
+    todo = _proofread_todo(ctx)
+    job = await _run_as_job(
+        ctx, progress, cancelled,
+        kind="proofread",
+        registry=_proofread_jobs(),
+        work=proofread.make_work(ctx.reel_id, auto_apply=True, clip_ids=todo),
+        failed="proofreading failed",
+    )
+    out = job.result or {}
+    if out.get("words") and out.get("engine") != "claude":
+        reason = ((proofread.load_result(ctx.reel_id) or {}).get("llm") or {}).get("error") or "no answer"
+        raise RuntimeError(f"nothing was proofread: Claude did not answer ({reason.strip().rstrip('.')})")
+    counts = (proofread.load_result(ctx.reel_id) or {}).get("counts") or {}
+    applied = len(out.get("applied") or [])
+    summary = f"{applied} corrected, {counts.get('suggested', 0)} to check"
+    if counts.get("unclear"):
+        summary += f", {counts['unclear']} unclear to listen to"
+    if counts.get("glossary_candidates"):
+        summary += f", {counts['glossary_candidates']} names for the glossary"
+    warnings = [w for w in out.get("warnings") or [] if w != "The previous result is kept."]
+    return {
+        "summary": summary if out.get("words") else "no words to proofread in the new clips",
+        "note": " ".join(warnings) or None,
+        "clips": len(todo),
+        "applied": applied,
+        "counts": counts,
+        "warnings": warnings,
+    }
+
+
+def _subtitles_jobs() -> dict[str, str]:
+    from . import subtitles_api
+
+    return subtitles_api._build_jobs
+
+
+def _untranslated(data: dict) -> int:
+    return sum(subtitle_store.track_counts(t)["untranslated"] for t in (data.get("tracks") or {}).values())
+
+
+def _subtitles_skip(ctx: RunContext) -> str | None:
+    from . import planning
+
+    if not ctx.options.subtitles:
+        return "turned off"
+    if not ctx.ready:
+        return "no transcribed clips"
+    data = subtitle_store.load(ctx.reel_id)
+    if data.get("built_from") is None:
+        return None
+    stale = subtitle_store.out_of_date(ctx.reel_id, data, planning.subtitle_tag(ctx.reel_id))
+    if stale is None or stale["stale"]:
+        return None
+    if _untranslated(data) and ctx.options.use_llm and llm.problem() is None:
+        return None  # Claude can translate what is missing now
+    return "already up to date"
+
+
+async def _subtitles_run(ctx: RunContext, progress: ProgressFn, cancelled: CancelledFn) -> dict:
+    """The subtitles (`subtitle_store`) timed on the edit plan: the spoken
+    language, and the translations the reel is set to when Claude may be
+    asked (earlier translations and hand edits are kept either way).
+    Registered as the reel's subtitle build, so GET /api/reels/{id}/subtitles
+    shows it running."""
+    from . import subtitles_api
+
+    job = await _run_as_job(
+        ctx, progress, cancelled,
+        kind="subtitles",
+        registry=_subtitles_jobs(),
+        work=subtitles_api.make_work(ctx.reel_id, translate=ctx.options.use_llm),
+        failed="building the subtitles failed",
+    )
+    out = job.result or {}
+    languages = list(out.get("languages") or [])
+    tracks = out.get("tracks") or {}
+    summary = f"{', '.join(lang_name(lg) for lg in languages)}: {out.get('cues', 0)} subtitles"
+    missing = [f"{tracks[lg]['untranslated']} {lang_name(lg)}" for lg in languages
+               if (tracks.get(lg) or {}).get("untranslated")]
+    if missing:
+        summary += f" ({', '.join(missing)} not translated)"
+    return {
+        "summary": summary,
+        "note": " ".join(out.get("warnings") or []) or None,
+        "languages": languages,
+        "cues": out.get("cues", 0),
+        "tracks": tracks,
+        "warnings": out.get("warnings") or [],
+    }
 
 
 def _autoclean_skip(ctx: RunContext) -> str | None:
@@ -174,41 +362,26 @@ def _autoclean_skip(ctx: RunContext) -> str | None:
     return None
 
 
+def _autoclean_jobs() -> dict[str, str]:
+    return _main()._autoclean_jobs
+
+
 async def _autoclean_run(ctx: RunContext, progress: ProgressFn, cancelled: CancelledFn) -> dict:
     """The clean-up (`autoclean.py`) with every unflagged suggestion at or
     above the default confidence applied. It is registered as the reel's
     autoclean job, so GET /api/reels/{id}/autoclean shows it running."""
-    main = _main()
-    # one clean-up per reel at a time: wait for one the user started
-    while True:
-        other = jobs.get(main._autoclean_jobs.get(ctx.reel_id, ""))
-        if other is None or other.state not in (JobState.pending, JobState.running):
-            break
-        progress(0.0, "waiting for the clean-up already running")
-        await asyncio.sleep(0.5)
-
-    work = autoclean.make_work(
-        ctx.reel_id,
-        use_llm=ctx.options.use_llm,
-        auto_apply=True,
-        min_confidence=autoclean.DEFAULT_MIN_CONFIDENCE,
+    await _run_as_job(
+        ctx, progress, cancelled,
+        kind="autoclean",
+        registry=_autoclean_jobs(),
+        work=autoclean.make_work(
+            ctx.reel_id,
+            use_llm=ctx.options.use_llm,
+            auto_apply=True,
+            min_confidence=autoclean.DEFAULT_MIN_CONFIDENCE,
+        ),
+        failed="clean-up failed",
     )
-
-    def tracked(job_progress: ProgressFn, job_cancelled: CancelledFn) -> dict:
-        def both(value: float, message: str = "") -> None:
-            job_progress(value, message)
-            progress(value, message)
-
-        return work(both, lambda: job_cancelled() or cancelled())
-
-    job = jobs.create("autoclean")
-    main._autoclean_jobs[ctx.reel_id] = job.id
-    await jobs.run(job, tracked)
-    if job.state == JobState.error:
-        if cancelled():
-            raise autoclean.Cancelled(job.error or "cancelled")
-        raise RuntimeError(job.error or "clean-up failed")
-
     result = autoclean.load_result(ctx.reel_id) or {}
     counts = result.get("counts") or {}
     note = None
@@ -232,11 +405,13 @@ async def _autoclean_run(ctx: RunContext, progress: ProgressFn, cancelled: Cance
     }
 
 
-# The reel-wide steps, in order. A transcript proofreading step belongs
-# BEFORE the clean-up (the clean-up reads the words, so it should see the
-# corrected ones): add its ReelStep as the first entry of this list.
+# The reel-wide steps, in order. Proofreading comes before the clean-up (the
+# clean-up reads the words, so it should see the corrected ones), the
+# subtitles last (made of the corrected words the clean-up left).
 REEL_STEPS: list[ReelStep] = [
-    ReelStep("autoclean", "Clean-up", _autoclean_skip, _autoclean_run),
+    ReelStep("proofread", "Proofreading", _proofread_skip, _proofread_run, _proofread_jobs),
+    ReelStep("autoclean", "Clean-up", _autoclean_skip, _autoclean_run, _autoclean_jobs),
+    ReelStep("subtitles", "Subtitles", _subtitles_skip, _subtitles_run, _subtitles_jobs),
 ]
 
 
@@ -292,7 +467,7 @@ class ReelRun:
         self.cancel_requested = False
         self.started_at = time.time()
         self.finished_at: float | None = None
-        self.processed: list[str] = []
+        self.processed: dict[str, float] = {}  # clip id -> when it was transcribed or cut
         self.loop = asyncio.get_running_loop()
         self.task: asyncio.Task | None = None
         self._last_emit = 0.0
@@ -371,6 +546,9 @@ class ReelRun:
                 "model_size": self.options.model_size,
                 "language": self.options.language,
                 "autoclean": self.options.autoclean,
+                "proofread": self.options.proofread,
+                "subtitles": self.options.subtitles,
+                "use_llm": self.options.use_llm,
             },
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -579,7 +757,7 @@ async def _transcribe_stage(run: ReelRun, c: ClipRun) -> bool:
     if result.get("removed"):
         run.set_stage(c, "skipped", note="removed from the reel")
         return False
-    run.processed.append(c.id)
+    run.processed[c.id] = time.time()
     return True
 
 
@@ -604,7 +782,7 @@ async def _cut_stage(run: ReelRun, c: ClipRun) -> None:
         run.set_stage(c, "error", error=_error_text(exc))
         return
     if c.needs == "cut" and c.id not in run.processed:
-        run.processed.append(c.id)
+        run.processed[c.id] = time.time()
     run.set_stage(c, "done", progress=1.0, note=None)
 
 
@@ -678,49 +856,81 @@ async def _drive(run: ReelRun) -> None:
         run.changed(force=True)
 
 
+WAIT_POLL_S = 0.5  # how often a step looks whether the user's own job has ended
+
+
+async def _wait_for_job(job: Job, cancelled: CancelledFn) -> None:
+    """Until `job` has ended; raises `autoclean.Cancelled` on the run's cancel
+    (the user's job goes on: it is theirs)."""
+    while job.state in (JobState.pending, JobState.running):
+        if cancelled():
+            raise autoclean.Cancelled("cancelled while waiting")
+        await asyncio.sleep(WAIT_POLL_S)
+
+
 async def _reel_steps(run: ReelRun) -> None:
     ready = []
     for cid, c in run.clips.items():
         p = storage.load_project(cid)
         if p is not None and p.status == ProjectStatus.transcribed and not p.asset_id:
             ready.append(cid)
-    ctx = RunContext(run.reel_id, run.options, list(run.processed), ready)
+    ctx = RunContext(run.reel_id, run.options, dict(run.processed), ready)
     for step, st in zip(REEL_STEPS, run.steps):
         if run.cancelled():
             st.state = "cancelled"
             continue
-        reason = step.skip_reason(ctx)
-        if reason is not None:
-            st.state, st.message = "skipped", reason
+        await _one_step(run, ctx, step, st)
+        run.changed(force=True)
+
+
+async def _one_step(run: ReelRun, ctx: RunContext, step: ReelStep, st: StepRun) -> None:
+    """Run one reel-wide step and put its outcome on `st`. A failure stays
+    with the step: the steps after it still run."""
+
+    def progress(value: float, message: str = "") -> None:
+        def apply() -> None:
+            if st.state != "running":  # landed after the step ended
+                return
+            st.progress = max(0.0, min(1.0, value))
+            st.message = message
+            run.changed()
+
+        run.post(apply)
+
+    try:
+        reason = await asyncio.to_thread(step.skip_reason, ctx)
+        waited = False
+        # One job of a kind per reel at a time. The loop ends with no job of
+        # the user's running and nothing awaited since that was seen, so
+        # `step.run` registers this step's job before another can be started.
+        while reason is None and step.jobs_of is not None:
+            other = _running_job(step.jobs_of(), ctx.reel_id)
+            if other is None:
+                break
+            st.state, st.message = "running", f"waiting for the {step.label.lower()} started by hand"
             run.changed(force=True)
-            continue
-        st.state = "running"
+            await _wait_for_job(other, run.cancelled)
+            waited = True
+            reason = await asyncio.to_thread(step.skip_reason, ctx)
+        if reason is not None:
+            if waited:
+                reason = f"{reason} (after the {step.label.lower()} started by hand)"
+            st.state, st.message = "skipped", reason
+            return
+        st.state, st.message = "running", ""
         run.changed(force=True)
-
-        def progress(value: float, message: str = "", st: StepRun = st) -> None:
-            def apply() -> None:
-                if st.state != "running":  # landed after the step ended
-                    return
-                st.progress = max(0.0, min(1.0, value))
-                st.message = message
-                run.changed()
-
-            run.post(apply)
-
-        try:
-            out = await step.run(ctx, progress, run.cancelled)
-        except autoclean.Cancelled:
-            st.state = "cancelled"
-        except Exception as exc:  # noqa: BLE001 - a failed step does not undo the clips
-            log.warning("reel step %s failed for %s: %s", step.name, run.reel_id, exc)
-            st.state, st.error = "error", _error_text(exc)
-        else:
-            st.state, st.progress = "done", 1.0
-            st.summary = out.get("summary")
-            st.note = out.get("note")
-            st.result = out
-            st.message = ""
-        run.changed(force=True)
+        out = await step.run(ctx, progress, run.cancelled)
+    except autoclean.Cancelled:
+        st.state, st.message = "cancelled", ""
+    except Exception as exc:  # noqa: BLE001 - a failed step does not undo the clips
+        log.warning("reel step %s failed for %s: %s", step.name, run.reel_id, exc)
+        st.state, st.error, st.message = "error", _error_text(exc), ""
+    else:
+        st.state, st.progress = "done", 1.0
+        st.summary = out.get("summary")
+        st.note = out.get("note")
+        st.result = out
+        st.message = ""
 
 
 # ---- registry & entry points ---------------------------------------------------------------
@@ -744,17 +954,32 @@ def start(
     autoclean: bool = True,
     use_llm: bool = True,
     initial_prompt: str | None = None,
+    proofread: bool = True,
+    subtitles: bool = True,
+    subtitle_languages: list[str] | None = None,
 ) -> dict:
     """Start processing a reel, or return the run already going for it.
     Must be called on the server's event loop. `language` left out = the
     reel's last used language (else auto-detect); given (None = auto) it is
-    remembered on the reel for next time."""
+    remembered on the reel for next time. `subtitle_languages` given (e.g.
+    ["tr", "en"]) become the reel's subtitle languages; a list the subtitles
+    do not accept is HTTP 400. Without `initial_prompt` the recogniser gets
+    the glossary's terms (`glossary.whisper_prompt`), when there are any."""
+    if subtitle_languages is not None:
+        try:
+            subtitle_store.validate_languages(subtitle_languages)
+        except subtitle_store.SubtitleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     current = _runs.get(reel_id)
     if current is not None and current.state == "running":
         return {**current.status(), "already_running": True}
     reel = storage.load_reel(reel_id)
     if reel is None:
         raise HTTPException(status_code=404, detail="reel not found")
+    if subtitle_languages is not None:
+        subtitle_store.update_settings(reel_id, languages=subtitle_languages)
+    if initial_prompt is None:
+        initial_prompt = glossary.whisper_prompt() or None
     if language is _UNSET:
         lang = reel.language
     else:
@@ -768,6 +993,8 @@ def start(
         autoclean=autoclean,
         use_llm=use_llm,
         initial_prompt=initial_prompt,
+        proofread=proofread,
+        subtitles=subtitles,
     )
     run = ReelRun(reel_id, options)
     run.sync_clips()  # so the answer already lists the clips and their stages
@@ -852,7 +1079,10 @@ class ProcessRequest(BaseModel):
     model_size: str | None = None  # None = the server default (KITCUT_MODEL / by backend)
     language: str | None = None  # left out = reel's last used; null/"auto" = detect
     autoclean: bool = True
-    use_llm: bool = True  # False: clean-up with the built-in word list only
+    use_llm: bool = True  # False: no Claude (clean-up with the built-in word list; no proofreading, no translation)
+    proofread: bool = True  # Claude corrects the transcript before the clean-up
+    subtitles: bool = True  # build the subtitles at the end
+    subtitle_languages: list[str] | None = None  # e.g. ["tr", "en"]; left out = the reel's own setting
 
 
 @router.post("/api/reels/{reel_id}/process")
@@ -866,6 +1096,9 @@ async def start_processing(reel_id: str, body: ProcessRequest | None = None) -> 
         language=language,
         autoclean=opts.autoclean,
         use_llm=opts.use_llm,
+        proofread=opts.proofread,
+        subtitles=opts.subtitles,
+        subtitle_languages=opts.subtitle_languages,
     )
 
 

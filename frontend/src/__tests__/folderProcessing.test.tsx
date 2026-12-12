@@ -29,7 +29,7 @@ function status(clips: ProcessClip[], extra: Partial<ProcessStatus> = {}): Proce
     progress: 0.5,
     message: 'transcribing b.mov',
     error: null,
-    options: { model_size: 'small', language: null, autoclean: true },
+    options: { model_size: 'small', language: null, autoclean: true, proofread: true, subtitles: true, use_llm: true },
     started_at: 0,
     finished_at: null,
     counts: { queued: 0, audio: 0, transcribing: 0, cutting: 0, done: 0, error: 0, skipped: 0, total: clips.length },
@@ -84,6 +84,7 @@ class FakeSocket {
 let fetchMock: ReturnType<typeof vi.fn>
 
 beforeEach(() => {
+  localStorage.clear()
   fetchMock = vi.fn()
   vi.stubGlobal('fetch', fetchMock)
   FakeSocket.all = []
@@ -159,6 +160,66 @@ describe('ProcessingPanel', () => {
     render(<ProcessingPanel status={s} cleanup={null} onCancel={noop} onRetry={noop} />)
     expect(screen.getByText(/2 removed, 0 to check/)).toBeInTheDocument()
     expect(screen.getByText(/Claude was not used/)).toBeInTheDocument()
+  })
+
+  it('shows every step after the clips: what it did, why it was skipped, what failed', () => {
+    const step = (name: string, label: string, extra: Partial<ProcessStatus['reel_steps'][0]>) => ({
+      name,
+      label,
+      state: 'pending' as const,
+      progress: 0,
+      message: '',
+      summary: null,
+      note: null,
+      error: null,
+      ...extra,
+    })
+    const s = status([clip('a', 'done')], {
+      reel_steps: [
+        step('proofread', 'Proofreading', {
+          state: 'done',
+          summary: '12 corrected, 3 to check, 2 unclear to listen to',
+          note: 'Clip 2 was not read: Claude did not answer.',
+        }),
+        step('autoclean', 'Clean-up', { state: 'skipped', message: 'turned off' }),
+        step('subtitles', 'Subtitles', { state: 'running', message: 'translating into English' }),
+        step('later', 'Later', {}),
+      ],
+    })
+    const { rerender } = render(<ProcessingPanel status={s} cleanup={null} onCancel={noop} onRetry={noop} />)
+    expect(screen.getByText('Proofreading:')).toBeInTheDocument()
+    expect(screen.getByText(/12 corrected, 3 to check, 2 unclear to listen to/)).toBeInTheDocument()
+    expect(screen.getByText(/Clip 2 was not read/)).toBeInTheDocument()
+    expect(screen.getByText(/skipped \(turned off\)/)).toBeInTheDocument()
+    expect(screen.getByText(/translating into English/)).toBeInTheDocument()
+    expect(screen.queryByText('Later:')).toBeNull() // not started yet
+    const after = {
+      ...s,
+      state: 'done' as const,
+      reel_steps: [
+        step('proofread', 'Proofreading', { state: 'skipped', message: 'it needs Claude: Claude Code is not installed' }),
+        step('autoclean', 'Clean-up', { state: 'cancelled' }),
+        step('subtitles', 'Subtitles', { state: 'error', error: 'the cuts of this video cannot be planned' }),
+      ],
+    }
+    rerender(<ProcessingPanel status={after} cleanup={null} onCancel={noop} onRetry={noop} />)
+    expect(screen.getByText(/skipped \(it needs Claude: Claude Code is not installed\)/)).toBeInTheDocument()
+    expect(screen.getByText(/not run \(cancelled\)/)).toBeInTheDocument()
+    expect(screen.getByText(/failed: the cuts of this video cannot be planned/)).toBeInTheDocument()
+    rerender(
+      <ProcessingPanel
+        status={{
+          ...after,
+          reel_steps: [step('subtitles', 'Subtitles', { state: 'done', summary: 'Turkish, English: 312 subtitles' })],
+        }}
+        cleanup={{ suggested: 4, applied: 23, rejected: 0, flagged: 0, total: 27 }}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    )
+    // the clean-up's stored counts belong to the clean-up only
+    expect(screen.getByText(/Turkish, English: 312 subtitles/)).toBeInTheDocument()
+    expect(screen.queryByText(/23 removed/)).toBeNull()
   })
 })
 
@@ -263,9 +324,55 @@ describe('FolderImportDialog', () => {
       path: '/footage/shoot',
       name: 'shoot',
       autoclean: false,
+      proofread: true,
+      subtitles: true,
+      subtitle_languages: null, // the spoken language
       model_size: 'large-v3-turbo',
       language: 'tr',
     })
+  })
+
+  it('proofreads and builds the subtitles of the spoken language unless told otherwise, and remembers the choice', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === '/api/pick-folder') return json({ path: '/footage/shoot' })
+      if (url === '/api/folders/scan') return json(scan)
+      if (url === '/api/reels/from-folder') return json({ reel: { id: 'r9' }, clips: [], added: 2, skipped: [], process: null })
+      return json({}, { status: 404 })
+    })
+    const starts = () =>
+      fetchMock.mock.calls.filter((c) => c[0] === '/api/reels/from-folder').map((c) => JSON.parse(c[1].body))
+    const onCreated = vi.fn()
+
+    // the spoken language is set: the default shows it
+    const first = render(<FolderImportDialog {...dialogDefaults} language="tr" onCreated={onCreated} />)
+    const subtitles = (await screen.findByLabelText(/Subtitles/)) as HTMLSelectElement
+    expect(subtitles.value).toBe('tr')
+    expect(screen.getByLabelText(/Proofread the transcript/)).toBeChecked()
+    fireEvent.click(screen.getByLabelText(/Proofread the transcript/))
+    fireEvent.change(subtitles, { target: { value: 'tr+en' } })
+    fireEvent.click(screen.getByText('Start'))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(starts()[0]).toMatchObject({ proofread: false, subtitles: true, subtitle_languages: ['tr', 'en'] })
+    first.unmount()
+
+    // the next video gets the same subtitles; proofreading is on again
+    const second = render(<FolderImportDialog {...dialogDefaults} onCreated={onCreated} />)
+    expect(((await screen.findByLabelText(/Subtitles/)) as HTMLSelectElement).value).toBe('tr+en')
+    expect(screen.getByLabelText(/Proofread the transcript/)).toBeChecked()
+    fireEvent.change(screen.getByLabelText(/Subtitles/), { target: { value: 'none' } })
+    fireEvent.click(screen.getByText('Start'))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(2))
+    expect(starts()[1]).toMatchObject({ proofread: true, subtitles: false, subtitle_languages: null })
+    second.unmount()
+
+    // back to the spoken language, detected per clip
+    localStorage.clear()
+    render(<FolderImportDialog {...dialogDefaults} onCreated={onCreated} />)
+    const shown = (await screen.findByLabelText(/Subtitles/)) as HTMLSelectElement
+    expect(shown.value).toBe('spoken')
+    fireEvent.click(screen.getByText('Start'))
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(3))
+    expect(starts()[2]).toMatchObject({ subtitles: true, subtitle_languages: null })
   })
 
   it('leaves the language to be detected per clip when none is chosen', async () => {

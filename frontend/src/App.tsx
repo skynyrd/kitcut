@@ -1331,7 +1331,16 @@ function App() {
   const onProcessingRetry = useCallback(() => {
     const p = processingRef.current
     const opts = p?.status?.options
-    void p?.start(opts ? { model_size: opts.model_size, autoclean: opts.autoclean } : {})
+    void p?.start(
+      opts
+        ? {
+            model_size: opts.model_size,
+            autoclean: opts.autoclean,
+            proofread: opts.proofread,
+            subtitles: opts.subtitles,
+          }
+        : {},
+    )
   }, [])
 
   // the run's unfinished clips count as busy (Stop button, no re-transcribe)

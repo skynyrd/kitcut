@@ -975,7 +975,14 @@ export interface ProcessStatus {
   progress: number
   message: string
   error: string | null
-  options: { model_size: string; language: string | null; autoclean: boolean } | null
+  options: {
+    model_size: string
+    language: string | null
+    autoclean: boolean
+    proofread: boolean
+    subtitles: boolean
+    use_llm: boolean
+  } | null
   started_at: number | null
   finished_at: number | null
   counts: Record<ClipStage | 'total', number>
@@ -988,6 +995,9 @@ export interface ProcessOptions {
   model_size?: string
   language?: string | null // null = auto-detect; leave out = the reel's last one
   autoclean?: boolean
+  proofread?: boolean // Claude corrects the transcript before the clean-up (default on)
+  subtitles?: boolean // build the subtitles at the end (default on)
+  subtitle_languages?: string[] | null // e.g. ['tr', 'en']; leave out = the reel's own setting
 }
 
 export function startProcessing(reelId: string, opts: ProcessOptions = {}): Promise<ProcessStatus> {
@@ -1016,6 +1026,9 @@ export function createReelFromFolder(
     name?: string
     recursive?: boolean
     autoclean?: boolean
+    proofread?: boolean
+    subtitles?: boolean
+    subtitle_languages?: string[] | null // null or left out: the spoken language
     model_size?: string // left out: the server's default for this machine
     language?: string | null // null or left out: detected per clip
   } = {},
@@ -1025,6 +1038,9 @@ export function createReelFromFolder(
     name: opts.name || null,
     recursive: opts.recursive ?? false,
     autoclean: opts.autoclean ?? true,
+    proofread: opts.proofread ?? true,
+    subtitles: opts.subtitles ?? true,
+    subtitle_languages: opts.subtitle_languages ?? null,
     model_size: opts.model_size ?? null,
     language: opts.language ?? null,
   })

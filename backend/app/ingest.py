@@ -28,7 +28,7 @@ from urllib.parse import unquote, urlparse
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from . import ffmpeg_utils, pipeline, storage
+from . import ffmpeg_utils, pipeline, storage, subtitle_store
 
 router = APIRouter()
 
@@ -274,15 +274,25 @@ class ReelFromFolder(BaseModel):
     recursive: bool = False
     process: bool = True  # start the processing pipeline right away
     autoclean: bool = True
+    proofread: bool = True
+    subtitles: bool = True
+    subtitle_languages: list[str] | None = None  # e.g. ["tr", "en"]; None = the spoken language
     model_size: str | None = None
     language: str | None = None  # None = auto-detect
 
 
 @router.post("/api/reels/from-folder")
 async def reel_from_folder(body: ReelFromFolder) -> dict:
-    """A new reel with every video of the folder, in recording order, and
-    (unless process=false) its processing started."""
+    """A new reel with every video of the folder, in recording order, its
+    subtitle languages set, and (unless process=false) its processing
+    started. Subtitle languages the subtitles do not accept are refused
+    (400) before anything is made."""
     main = _main()
+    if body.subtitle_languages is not None:
+        try:
+            subtitle_store.validate_languages(body.subtitle_languages)
+        except subtitle_store.SubtitleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
     found = await asyncio.to_thread(scan_folder, body.path, body.recursive)
     if not found["files"]:
         why = "; ".join(f"{s['name']}: {s['reason']}" for s in found["skipped"][:3])
@@ -297,6 +307,8 @@ async def reel_from_folder(body: ReelFromFolder) -> dict:
     )
     for cid in added:
         main._enqueue_proxy(cid)
+    if body.subtitle_languages is not None:
+        subtitle_store.update_settings(reel_id, languages=body.subtitle_languages)
     process = None
     if body.process and added:
         process = pipeline.start(
@@ -304,6 +316,8 @@ async def reel_from_folder(body: ReelFromFolder) -> dict:
             model_size=body.model_size,
             language=body.language,
             autoclean=body.autoclean,
+            proofread=body.proofread,
+            subtitles=body.subtitles,
         )
     reel = main._require_reel(reel_id)
     return {

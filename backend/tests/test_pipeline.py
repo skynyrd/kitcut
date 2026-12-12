@@ -1,13 +1,16 @@
 """The reel processing pipeline (app/pipeline.py): stage machine, ordering and
 concurrency limits, cancel, failure isolation, clips added/removed mid-run,
-restart recovery, the reel-wide steps, and the HTTP/WebSocket surface.
+restart recovery, the reel-wide steps (proofreading, clean-up, subtitles),
+and the HTTP/WebSocket surface.
 
 Speech recognition, ffmpeg and VAD are fakes (tests/fakes.py); Claude is
-off (KITCUT_LLM=off), so the clean-up never reaches the `claude` CLI."""
+off (KITCUT_LLM=off) or the stand-in CLI (tests/stub_claude.py), so nothing
+reaches the real `claude`."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 import time
@@ -16,8 +19,10 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from app import autoclean, ffmpeg_utils, pipeline, storage
+from app import (autoclean, ffmpeg_utils, glossary, llm, pipeline, planning, proofread, proofread_api, storage,
+                 subtitle_store)
 from app import main as main_mod
+from app import subtitles_api
 from app import transcribe as transcribe_mod
 from app.models import Project, ProjectStatus, Reel
 from tests.fakes import FakeASR, Tracker, fake_media, isolate_storage, segments, write_wav
@@ -25,38 +30,87 @@ from tests.fakes import FakeASR, Tracker, fake_media, isolate_storage, segments,
 
 @pytest.fixture
 def base(tmp_path, monkeypatch):
-    """Fake media and recogniser; the real clean-up (Claude off)."""
+    """Fake media and recogniser; the real reel-wide steps (Claude off). The
+    fake sound is a second of silence, too little to plan an edit on: the
+    subtitles are timed on the cut list's layout instead (what they fall
+    back to when a reel has no plan)."""
     isolate_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(planning, "reel_subtitle_timeline", lambda reel_id: None)
+    monkeypatch.setattr(planning, "subtitle_tag", lambda reel_id: None)
     audio = fake_media(monkeypatch)
     asr = FakeASR()
     monkeypatch.setattr(main_mod, "transcribe", asr)
     proxies: list[str] = []
     monkeypatch.setattr(main_mod, "_enqueue_proxy", lambda cid: proxies.append(cid))
     monkeypatch.setattr(pipeline, "_runs", {})
-    return SimpleNamespace(tmp=tmp_path, audio=audio, asr=asr, proxies=proxies, cleanups=[])
+    monkeypatch.setattr(proofread_api, "_jobs", {})
+    monkeypatch.setattr(subtitles_api, "_build_jobs", {})
+    monkeypatch.setattr(main_mod, "_autoclean_jobs", {})
+    return SimpleNamespace(tmp=tmp_path, audio=audio, asr=asr, proxies=proxies, cleanups=[],
+                           proofreads=[], builds=[], order=[], hooks={})
 
 
 @pytest.fixture
 def env(base, monkeypatch):
-    """`base` with the clean-up replaced by a recorder."""
-    cleanups = base.cleanups
+    """`base` with the reel-wide steps replaced by recorders, and Claude
+    counted as there (none of them asks it). A hook in `env.hooks[name]`
+    runs inside that step's work (to fail it, or hold it)."""
+    monkeypatch.setattr(llm, "problem", lambda: None)
 
-    def fake_make_work(reel_id, use_llm=True, auto_apply=False, min_confidence=0.7):
+    def statuses(reel_id):
+        reel = storage.load_reel(reel_id)
+        return [storage.load_project(c).status.value for c in reel.clip_ids]
+
+    def fake_autoclean(reel_id, use_llm=True, auto_apply=False, min_confidence=0.7):
         def work(progress, is_cancelled):
+            base.order.append("autoclean")
             reel = storage.load_reel(reel_id)
-            cleanups.append({
+            base.cleanups.append({
                 "reel_id": reel_id,
                 "use_llm": use_llm,
                 "auto_apply": auto_apply,
-                "statuses": [storage.load_project(c).status.value for c in reel.clip_ids],
+                "statuses": statuses(reel_id),
                 "cut": [storage.load_project(c).auto_history is not None for c in reel.clip_ids],
             })
             progress(0.5, "thinking")
+            base.hooks.get("autoclean", lambda p, c: None)(progress, is_cancelled)
             return {"suggestions": 0, "engine": "lexicon", "warnings": []}
 
         return work
 
-    monkeypatch.setattr(pipeline.autoclean, "make_work", fake_make_work)
+    def fake_proofread(reel_id, auto_apply=False, clip_ids=None, **kw):
+        def work(progress, is_cancelled):
+            started = time.time()
+            base.order.append("proofread")
+            base.proofreads.append({"reel_id": reel_id, "auto_apply": auto_apply,
+                                    "clip_ids": clip_ids, "statuses": statuses(reel_id)})
+            progress(0.5, "asking Claude")
+            base.hooks.get("proofread", lambda p, c: None)(progress, is_cancelled)
+            # a result that names the clips it read, as the real one does
+            result = proofread.load_result(reel_id) or {"corrections": [], "unclear": []}
+            result["read_clips"] = {**(proofread.read_clips(result) or {}),
+                                    **{cid: started for cid in clip_ids}}
+            proofread.save_result(reel_id, result)
+            return {"corrections": 3, "new": ["x", "y", "z"], "words": 30, "engine": "claude",
+                    "applied": [{"id": "x"}, {"id": "y"}], "review": [{"id": "z"}], "warnings": []}
+
+        return work
+
+    def fake_subtitles(reel_id, translate=True, retranslate=False):
+        def work(progress, is_cancelled):
+            base.order.append("subtitles")
+            base.builds.append({"reel_id": reel_id, "translate": translate, "statuses": statuses(reel_id)})
+            progress(0.5, "placing words")
+            base.hooks.get("subtitles", lambda p, c: None)(progress, is_cancelled)
+            return {"spoken": "tr", "languages": ["tr", "en"], "cues": 12,
+                    "tracks": {"tr": {"cues": 12, "untranslated": 0}, "en": {"cues": 12, "untranslated": 0}},
+                    "warnings": []}
+
+        return work
+
+    monkeypatch.setattr(pipeline.autoclean, "make_work", fake_autoclean)
+    monkeypatch.setattr(pipeline.proofread, "make_work", fake_proofread)
+    monkeypatch.setattr(subtitles_api, "make_work", fake_subtitles)
     return base
 
 
@@ -93,6 +147,11 @@ async def wait_for(event: threading.Event) -> None:
 
 def stages(run) -> dict[str, str]:
     return {cid: c.stage for cid, c in run.clips.items()}
+
+
+def step(run, name: str) -> dict:
+    """A reel-wide step's status, by name."""
+    return next(s for s in run.status()["reel_steps"] if s["name"] == name)
 
 
 class TestStageMachine:
@@ -277,8 +336,8 @@ class TestFailuresAndCancel:
         for cid in ids[2:]:  # the rest untouched
             p = storage.load_project(cid)
             assert p.status == ProjectStatus.created and p.error is None
-        assert env.cleanups == []  # no reel-wide steps after a cancel
-        assert run.steps[0].state == "cancelled"
+        assert env.cleanups == [] and env.order == []  # no reel-wide steps after a cancel
+        assert [s.state for s in run.steps] == ["cancelled"] * 3
         assert run.job.state.value == "done"
 
     def test_the_generic_job_cancel_also_stops_it(self, env):
@@ -347,8 +406,7 @@ class TestReelSteps:
         call = env.cleanups[0]
         assert call["statuses"] == ["transcribed"] * 3 and all(call["cut"])
         assert call["auto_apply"] is True and call["use_llm"] is True
-        step = run.status()["reel_steps"][0]
-        assert step["name"] == "autoclean" and step["state"] == "done"
+        assert step(run, "autoclean")["state"] == "done"
         # registered as the reel's clean-up job (GET /autoclean shows it)
         assert main_mod._autoclean_jobs["reel_t"]
 
@@ -356,7 +414,8 @@ class TestReelSteps:
         make_reel(env.tmp, 2)
         run = run_pipeline("reel_t", autoclean=False)
         assert env.cleanups == []
-        assert run.steps[0].state == "skipped" and run.steps[0].message == "turned off"
+        cleanup = step(run, "autoclean")
+        assert cleanup["state"] == "skipped" and cleanup["message"] == "turned off"
         assert run.progress() == 1.0
 
     def test_cleanup_not_rerun_when_nothing_new(self, env):
@@ -365,7 +424,7 @@ class TestReelSteps:
         autoclean.save_result("reel_t", {"suggestions": []})  # a clean-up exists
         run = run_pipeline("reel_t")
         assert len(env.cleanups) == 1
-        assert run.steps[0].message == "no new clips since the last clean-up"
+        assert step(run, "autoclean")["message"] == "no new clips since the last clean-up"
 
     def test_real_cleanup_without_claude_reports_it_plainly(self, base, monkeypatch):
         def with_filler(*a, **kw):
@@ -376,14 +435,353 @@ class TestReelSteps:
         monkeypatch.setattr(main_mod, "transcribe", with_filler)
         make_reel(base.tmp, 2)
         run = run_pipeline("reel_t")  # Claude wanted, but KITCUT_LLM=off
-        step = run.status()["reel_steps"][0]
-        assert step["state"] == "done"
-        assert step["summary"] == "2 removed, 0 to check"  # the "ııı" of each clip
-        assert step["note"].startswith("Claude was not used, so only the built-in list")
-        assert "Reason: Claude is turned off" in step["note"]
-        assert "built-in list" in step["note"]
+        cleanup = step(run, "autoclean")
+        assert cleanup["state"] == "done"
+        assert cleanup["summary"] == "2 removed, 0 to check"  # the "ııı" of each clip
+        assert cleanup["note"].startswith("Claude was not used, so only the built-in list")
+        assert "Reason: Claude is turned off" in cleanup["note"]
+        assert "built-in list" in cleanup["note"]
         result = autoclean.load_result("reel_t")
         assert result["counts"]["applied"] == 2 and result["engine"] == "lexicon"
+
+
+class TestProofreadingAndSubtitles:
+    def test_proofreading_then_clean_up_then_subtitles(self, env):
+        ids = make_reel(env.tmp, 3)
+        run = run_pipeline("reel_t")
+        assert env.order == ["proofread", "autoclean", "subtitles"]
+        assert env.proofreads == [{"reel_id": "reel_t", "auto_apply": True, "clip_ids": ids,
+                                   "statuses": ["transcribed"] * 3}]
+        assert env.builds == [{"reel_id": "reel_t", "translate": True, "statuses": ["transcribed"] * 3}]
+        steps = run.status()["reel_steps"]
+        assert [(s["name"], s["label"], s["state"]) for s in steps] == [
+            ("proofread", "Proofreading", "done"), ("autoclean", "Clean-up", "done"),
+            ("subtitles", "Subtitles", "done")]
+        assert step(run, "proofread")["summary"] == "2 corrected, 0 to check"
+        assert step(run, "subtitles")["summary"] == "Turkish, English: 12 subtitles"
+        # registered where the features' own endpoints look for their jobs
+        assert proofread_api._jobs["reel_t"] and subtitles_api._build_jobs["reel_t"]
+        assert run.status()["options"] == {"model_size": run.options.model_size, "language": None,
+                                           "autoclean": True, "proofread": True, "subtitles": True,
+                                           "use_llm": True}
+
+    def test_turned_off_or_without_claude(self, env, monkeypatch):
+        make_reel(env.tmp, 2)
+        run = run_pipeline("reel_t", proofread=False, subtitles=False)
+        assert env.order == ["autoclean"]
+        assert step(run, "proofread")["message"] == step(run, "subtitles")["message"] == "turned off"
+        assert run.status()["options"]["proofread"] is False and run.status()["options"]["subtitles"] is False
+        make_reel(env.tmp, 1, start=5)
+        run = run_pipeline("reel_t", use_llm=False)
+        assert step(run, "proofread")["message"] == "it needs Claude, which is turned off for this run"
+        assert env.proofreads == [] and env.builds[-1]["translate"] is False
+        make_reel(env.tmp, 1, start=6)
+        monkeypatch.setattr(llm, "problem", lambda: "Claude Code is not installed (no `claude` command found)")
+        run = run_pipeline("reel_t")
+        assert step(run, "proofread")["message"] == (
+            "it needs Claude: Claude Code is not installed (no `claude` command found)")
+        assert env.proofreads == [] and step(run, "subtitles")["state"] == "done"
+
+    def test_a_second_run_reads_only_what_is_new(self, env):
+        ids = make_reel(env.tmp, 2)
+        run_pipeline("reel_t")
+        run = run_pipeline("reel_t")  # nothing new
+        assert len(env.proofreads) == 1
+        assert step(run, "proofread")["message"] == "nothing new to proofread since the last proofreading"
+        more = make_reel(env.tmp, 1, start=5)
+        run_pipeline("reel_t")
+        assert env.proofreads[-1]["clip_ids"] == more
+        # a clip this run transcribes again is read again
+        p = storage.load_project(ids[0])
+        p.status = ProjectStatus.created
+        storage.save_project(p)
+        run_pipeline("reel_t")
+        assert env.proofreads[-1]["clip_ids"] == [ids[0]]
+        # a result from before results named the clips they read: what this run transcribed
+        result = proofread.load_result("reel_t")
+        del result["read_clips"]
+        proofread.save_result("reel_t", result)
+        later = make_reel(env.tmp, 1, start=7)
+        run_pipeline("reel_t")
+        assert env.proofreads[-1]["clip_ids"] == later and len(env.proofreads) == 4
+
+    def test_a_failing_step_leaves_the_next_ones_running(self, env):
+        make_reel(env.tmp, 2)
+
+        def boom(progress, cancelled):
+            raise RuntimeError("Claude fell over")
+
+        env.hooks["proofread"] = boom
+        run = run_pipeline("reel_t")
+        assert run.state == "done" and env.order == ["proofread", "autoclean", "subtitles"]
+        failed = step(run, "proofread")
+        assert failed["state"] == "error" and failed["error"] == "Claude fell over"
+        assert step(run, "autoclean")["state"] == step(run, "subtitles")["state"] == "done"
+        env.hooks["proofread"] = lambda p, c: None
+        run = run_pipeline("reel_t")  # nothing was read: the next run reads it
+        assert step(run, "proofread")["state"] == "done" and len(env.proofreads) == 2
+
+    def test_cancel_stops_the_running_step_and_the_rest(self, env):
+        from app.jobs import jobs
+
+        make_reel(env.tmp, 2)
+        entered = threading.Event()
+
+        def hold(progress, cancelled):
+            entered.set()
+            deadline = time.monotonic() + 10
+            while not cancelled() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise subtitle_store.Cancelled("subtitle build cancelled")
+
+        env.hooks["subtitles"] = hold
+
+        async def during(run):
+            await wait_for(entered)
+            pipeline.cancel("reel_t")
+
+        run = run_pipeline("reel_t", during=during)
+        assert run.state == "cancelled"
+        assert [(s.name, s.state) for s in run.steps] == [
+            ("proofread", "done"), ("autoclean", "done"), ("subtitles", "cancelled")]
+        assert jobs.get(subtitles_api._build_jobs["reel_t"]).error == "subtitle build cancelled"
+        # cancelled during the first step: none of the others starts
+        env.order.clear()
+        entered.clear()
+        env.hooks.clear()
+        env.hooks["proofread"] = hold
+        make_reel(env.tmp, 1, start=5)
+        run = run_pipeline("reel_t", during=during)
+        assert env.order == ["proofread"]
+        assert [s.state for s in run.steps] == ["cancelled"] * 3
+
+    def test_the_steps_fill_the_rest_of_the_bar(self, env):
+        make_reel(env.tmp, 1)
+        seen = []
+
+        def look(name):
+            def hook(progress, cancelled):
+                run = pipeline._runs["reel_t"]
+                st = next(s for s in run.steps if s.name == name)
+                deadline = time.monotonic() + 10
+                while st.progress < 0.5 and time.monotonic() < deadline:  # the step's own 0.5
+                    time.sleep(0.01)
+                seen.append((name, run.progress(), run.message()))
+
+            return hook
+
+        for name in ("proofread", "autoclean", "subtitles"):
+            env.hooks[name] = look(name)
+        run = run_pipeline("reel_t")
+        assert seen == [("proofread", 0.9167, "proofreading: asking Claude"),
+                        ("autoclean", 0.95, "clean-up: thinking"),
+                        ("subtitles", 0.9833, "subtitles: placing words")]
+        assert run.progress() == 1.0
+
+    def test_a_job_started_by_hand_is_waited_for_and_not_done_twice(self, env, monkeypatch):
+        from app.jobs import JobState, jobs
+
+        monkeypatch.setattr(pipeline, "WAIT_POLL_S", 0.02)
+        ids = make_reel(env.tmp, 2)
+        mine = jobs.create("proofread")  # the user's, started while the clips were transcribed
+        mine.state = JobState.running
+        proofread_api._jobs["reel_t"] = mine.id
+        waiting = []
+
+        async def during(run):
+            deadline = time.monotonic() + 10
+            while step(run, "proofread")["message"] != "waiting for the proofreading started by hand":
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            waiting.append(run.status()["message"])
+            # it reads every clip as they are now, then ends
+            proofread.save_result("reel_t", {"corrections": [], "unclear": [],
+                                             "read_clips": {cid: time.time() for cid in ids}})
+            mine.state = JobState.done
+
+        run = run_pipeline("reel_t", during=during)
+        assert waiting == ["proofreading: waiting for the proofreading started by hand"]
+        assert env.proofreads == [] and proofread_api._jobs["reel_t"] == mine.id
+        assert step(run, "proofread")["state"] == "skipped"
+        assert step(run, "proofread")["message"] == (
+            "nothing new to proofread since the last proofreading (after the proofreading started by hand)")
+        # one that read the clips before this run transcribed them again does not cover them
+        p = storage.load_project(ids[1])
+        p.status = ProjectStatus.created
+        storage.save_project(p)
+        mine.state = JobState.running
+
+        async def ends(run):
+            await asyncio.sleep(0.1)
+            mine.state = JobState.done
+
+        run = run_pipeline("reel_t", during=ends)
+        assert [c["clip_ids"] for c in env.proofreads] == [[ids[1]]]
+        assert step(run, "proofread")["state"] == "done"
+
+    def test_cancel_while_waiting_leaves_the_users_job_alone(self, env, monkeypatch):
+        from app.jobs import JobState, jobs
+
+        monkeypatch.setattr(pipeline, "WAIT_POLL_S", 0.02)
+        make_reel(env.tmp, 1)
+        mine = jobs.create("subtitles")
+        mine.state = JobState.running
+        subtitles_api._build_jobs["reel_t"] = mine.id
+
+        async def during(run):
+            deadline = time.monotonic() + 10
+            while step(run, "subtitles")["message"] != "waiting for the subtitles started by hand":
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            pipeline.cancel("reel_t")
+
+        run = run_pipeline("reel_t", during=during)
+        assert run.state == "cancelled" and step(run, "subtitles")["state"] == "cancelled"
+        assert env.builds == [] and mine.state == JobState.running and not mine.cancel_requested
+
+    def test_subtitle_languages_are_stored_and_checked(self, env):
+        make_reel(env.tmp, 1)
+        run_pipeline("reel_t", subtitle_languages=["tr", "en"])
+        assert subtitle_store.load("reel_t")["settings"]["languages"] == ["tr", "en"]
+        with TestClient(main_mod.app) as client:
+            for bad, msg in ((["tr", "xx"], "unknown subtitle language"), ([], "non-empty"),
+                             (["tr", "tr"], "twice")):
+                r = client.post("/api/reels/reel_t/process", json={"subtitle_languages": bad})
+                assert r.status_code == 400 and msg in r.json()["detail"], r.text
+            assert client.get("/api/reels/reel_t/process").json()["state"] == "done"  # nothing started
+            r = client.post("/api/reels/reel_t/process",
+                            json={"subtitle_languages": ["en"], "proofread": False, "subtitles": True})
+            assert r.status_code == 200 and r.json()["options"]["proofread"] is False
+            for _ in range(300):
+                if client.get("/api/reels/reel_t/process").json()["state"] != "running":
+                    break
+                time.sleep(0.02)
+        assert subtitle_store.load("reel_t")["settings"]["languages"] == ["en"]
+
+    def test_the_real_steps_without_claude(self, base):
+        make_reel(base.tmp, 2)
+        run = run_pipeline("reel_t", subtitle_languages=["tr", "en"])
+        assert step(run, "proofread")["state"] == "skipped"
+        assert step(run, "proofread")["message"] == "it needs Claude: Claude is turned off for kitcut (KITCUT_LLM=off)"
+        subs = step(run, "subtitles")
+        assert subs["state"] == "done", subs
+        n = subs["result"]["cues"]
+        assert n >= 2 and subs["summary"] == f"Turkish, English: {n} subtitles ({n} English not translated)"
+        assert "English subtitles need Claude, which is not available" in subs["note"]
+        assert set(subtitle_store.load("reel_t")["tracks"]) == {"tr", "en"}
+        # nothing new: every step says why it has nothing to do
+        run = run_pipeline("reel_t")
+        assert [(s["name"], s["state"], s["message"]) for s in run.status()["reel_steps"]] == [
+            ("proofread", "skipped", "it needs Claude: Claude is turned off for kitcut (KITCUT_LLM=off)"),
+            ("autoclean", "skipped", "no new clips since the last clean-up"),
+            ("subtitles", "skipped", "already up to date")]
+
+
+# The stand-in Claude for a whole run: proofreading ("her kes" is one word,
+# sure; "geldi" might end a sentence, unsure), no retakes, and an English text
+# for every subtitle.
+STUB_ANSWERS = r"""
+import json, re
+
+def answer(stdin, args):
+    schema = args[args.index("--json-schema") + 1]
+    words = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"\[(\d+)\](\S+)", stdin)]
+    if '"translations"' in schema:
+        cues = re.finditer(r'^\[(\d+)\] \(max (\d+)\) (.*)$', stdin, re.M)
+        return {"translations": [{"n": int(n), "text": ("EN " + t)[:int(most)]} for n, most, t in
+                                 (m.groups() for m in cues)]}
+    if '"corrections"' in schema:
+        fixes = []
+        for (i, a), (j, b) in zip(words, words[1:]):
+            if (a, b) == ("her", "kes") and j == i + 1:
+                fixes.append({"start": i, "end": j, "text": "herkes", "kind": "spacing",
+                              "confidence": 0.95, "note": "stub"})
+        fixes += [{"start": i, "end": i, "text": "geldi.", "kind": "punctuation", "confidence": 0.5,
+                   "note": "stub"} for i, w in words if w == "geldi"]
+        return {"corrections": fixes, "unclear": [], "glossary_candidates": []}
+    return {"removals": []}
+"""
+
+
+@pytest.fixture
+def claude(base, monkeypatch):
+    """`base` with the stand-in Claude answering every request, and clips
+    that say "merhaba her kes geldi"."""
+    from tests import stub_claude
+
+    stub_claude.clean_env(monkeypatch)
+    monkeypatch.delenv("KITCUT_LLM", raising=False)
+    script = base.tmp / "answers.py"
+    script.write_text(STUB_ANSWERS, encoding="utf-8")
+    monkeypatch.setenv("KITCUT_CLAUDE_BIN", str(stub_claude.install(base.tmp)))
+    monkeypatch.setenv("KITCUT_STUB_MODE", "ok")
+    monkeypatch.setenv("KITCUT_STUB_SCRIPT", str(script))
+    monkeypatch.setenv("KITCUT_STUB_RECORD", str(base.tmp / "calls.jsonl"))
+    monkeypatch.setattr(llm, "_status_cache", None)
+    monkeypatch.setattr(llm, "_UNSUPPORTED", set())
+
+    def speech(*a, **kw):
+        out = base.asr(*a, **kw)
+        out["segments"] = segments("merhaba her kes geldi")
+        return out
+
+    monkeypatch.setattr(main_mod, "transcribe", speech)
+    return base
+
+
+class TestWithClaude:
+    def test_a_rerun_keeps_what_the_user_changed_by_hand(self, claude):
+        base = claude
+        ids = make_reel(base.tmp, 2)
+        run = run_pipeline("reel_t", subtitle_languages=["tr", "en"])
+        assert [(s["name"], s["state"]) for s in run.status()["reel_steps"]] == [
+            ("proofread", "done"), ("autoclean", "done"), ("subtitles", "done")], run.status()["reel_steps"]
+        assert step(run, "proofread")["summary"] == "2 corrected, 2 to check"
+        n = step(run, "subtitles")["result"]["cues"]
+        assert step(run, "subtitles")["summary"] == f"Turkish, English: {n} subtitles"
+
+        def words(cid):
+            return [w.text.strip() for w in storage.load_project(cid).segments[0].words]
+
+        assert words(ids[0]) == words(ids[1]) == ["merhaba", "herkes", "geldi"]
+        # by hand: one correction undone, one suggestion rejected, one English subtitle rewritten
+        result = proofread.load_result("reel_t")
+        joined = next(c for c in result["corrections"] if c["clip_id"] == ids[0] and c["status"] == "applied")
+        assert proofread.revert_corrections("reel_t", [joined["id"]])["reverted"] == [joined["id"]]
+        unsure = next(c for c in result["corrections"] if c["clip_id"] == ids[1] and c["status"] == "suggested")
+        proofread.reject_corrections("reel_t", [unsure["id"]])
+        first = subtitle_store.load("reel_t")["tracks"]["en"]["cues"][0]
+        assert first["text"].startswith("EN ")
+        subtitle_store.edit_cue("reel_t", "en", first["id"], "My own words.")
+
+        calls = base.tmp / "calls.jsonl"
+        before = len(calls.read_text().splitlines())
+        new = make_reel(base.tmp, 1, start=5)
+        run = run_pipeline("reel_t")
+        assert all(s["state"] == "done" for s in run.status()["reel_steps"]), run.status()["reel_steps"]
+        asked = [json.loads(x) for x in calls.read_text().splitlines()[before:]]
+        proofreading = [c["stdin"] for c in asked if '"corrections"' in c["args"][c["args"].index("--json-schema") + 1]]
+        assert len(proofreading) == 1 and "Clip 3 of 3" in proofreading[0] and "Clip 1 of 3" not in proofreading[0]
+        assert words(ids[0]) == ["merhaba", "her", "kes", "geldi"]  # still undone
+        assert words(new[0]) == ["merhaba", "herkes", "geldi"]
+        status = {(c["clip_id"], c["text"]): c["status"] for c in proofread.load_result("reel_t")["corrections"]}
+        assert status[(ids[0], "her kes")] == "suggested" and status[(ids[1], "geldi")] == "rejected"
+        en = subtitle_store.load("reel_t")["tracks"]["en"]["cues"]
+        assert en[0]["text"] == "My own words." and en[0]["origin"] == "edited"
+        assert all(c["text"] for c in en)
+
+    def test_claude_failing_fails_the_proofreading_only(self, claude, monkeypatch):
+        make_reel(claude.tmp, 2)
+        monkeypatch.setenv("KITCUT_STUB_MODE", "exit1")
+        run = run_pipeline("reel_t")
+        failed = step(run, "proofread")
+        assert failed["state"] == "error"
+        assert failed["error"].startswith("nothing was proofread: Claude did not answer (")
+        assert step(run, "autoclean")["state"] == step(run, "subtitles")["state"] == "done"
+        # nothing counts as read: once Claude answers, the next run reads every clip
+        monkeypatch.setenv("KITCUT_STUB_MODE", "ok")
+        run = run_pipeline("reel_t")
+        assert step(run, "proofread")["summary"] == "2 corrected, 2 to check"
 
 
 class TestOptions:
@@ -400,6 +798,20 @@ class TestOptions:
         assert run.options.model_size == transcribe_mod.DEFAULT_MODEL
         run_pipeline("reel_t", language="auto")
         assert storage.load_reel("reel_t").language is None
+
+    def test_the_glossary_is_the_recognisers_prompt(self, env):
+        glossary.save(glossary.Glossary(terms=[glossary.GlossaryTerm(term="Zhiyun", aliases=["jiyun"]),
+                                               glossary.GlossaryTerm(term="Sony")]))
+        make_reel(env.tmp, 2)
+        run = run_pipeline("reel_t")
+        assert env.asr.prompts == ["Zhiyun, Sony."] * 2 and run.options.initial_prompt == "Zhiyun, Sony."
+        make_reel(env.tmp, 1, start=5)
+        run_pipeline("reel_t", initial_prompt="Kitcut")  # one given wins
+        assert env.asr.prompts[-1] == "Kitcut"
+        glossary.save(glossary.Glossary())  # nothing to say: no prompt
+        make_reel(env.tmp, 1, start=6)
+        run = run_pipeline("reel_t")
+        assert env.asr.prompts[-1] is None and run.options.initial_prompt is None
 
     def test_default_model_by_backend(self, monkeypatch):
         monkeypatch.delenv("KITCUT_MODEL", raising=False)
@@ -566,7 +978,8 @@ class TestHTTP:
             final = events[-1]["detail"]
             assert final["state"] == "done"
             assert [c["stage"] for c in final["clips"]] == ["done"] * 3
-            assert final["reel_steps"][0]["state"] == "done"
+            assert [(s["name"], s["state"]) for s in final["reel_steps"]] == [
+                ("proofread", "done"), ("autoclean", "done"), ("subtitles", "done")]
             assert client.get("/api/reels/reel_t/process").json()["progress"] == 1.0
 
     def test_cancel_endpoint_and_unknown_reel(self, env):

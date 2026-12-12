@@ -7,6 +7,7 @@ import type {
   FolderScan,
   ProcessClip,
   ProcessStatus,
+  ProcessStep,
 } from './api'
 
 export const ACTIVE_STAGES: ClipStage[] = ['audio', 'transcribing', 'cutting']
@@ -100,6 +101,73 @@ export function cleanupLine(counts: AutocleanCounts | null | undefined): string 
   if (!counts) return null
   if (!counts.applied && !counts.suggested) return 'nothing to remove'
   return `${counts.applied} removed, ${counts.suggested} to check`
+}
+
+/** What a reel-wide step (proofreading, clean-up, subtitles) did or is
+ *  doing. `done` stands in for the run's own summary when given (the
+ *  clean-up's stored counts: the user may have reviewed since). */
+export function stepLine(st: ProcessStep, done?: string | null): string {
+  switch (st.state) {
+    case 'pending':
+      return 'waiting'
+    case 'running':
+      return st.message || 'running…'
+    case 'done':
+      return done ?? st.summary ?? 'done'
+    case 'skipped':
+      return `skipped (${st.message})`
+    case 'cancelled':
+      return 'not run (cancelled)'
+    case 'error':
+      return `failed: ${st.error}`
+  }
+}
+
+/** Which subtitles a new video gets: the spoken language only (the
+ *  default), fixed languages, or none. Remembered across visits. */
+export type SubtitleChoice = 'spoken' | 'tr' | 'tr+en' | 'en' | 'none'
+const SUBTITLE_CHOICES: SubtitleChoice[] = ['spoken', 'tr', 'tr+en', 'en', 'none']
+export const SUBTITLE_CHOICE_KEY = 'kitcut.subtitles'
+
+export function storedSubtitleChoice(): SubtitleChoice {
+  try {
+    const value = localStorage.getItem(SUBTITLE_CHOICE_KEY) as SubtitleChoice | null
+    return value && SUBTITLE_CHOICES.includes(value) ? value : 'spoken'
+  } catch {
+    return 'spoken'
+  }
+}
+
+export function rememberSubtitleChoice(choice: SubtitleChoice): void {
+  try {
+    localStorage.setItem(SUBTITLE_CHOICE_KEY, choice)
+  } catch {
+    /* private mode: just not remembered */
+  }
+}
+
+/** The choice as the dialog shows it: "the spoken language only" is that
+ *  language once one is chosen. */
+export function shownSubtitleChoice(choice: SubtitleChoice, language: string): SubtitleChoice {
+  if (choice !== 'spoken') return choice
+  return language === 'tr' || language === 'en' ? language : 'spoken'
+}
+
+/** The choice as the server takes it. */
+export function subtitleRequest(choice: SubtitleChoice): {
+  subtitles: boolean
+  subtitle_languages: string[] | null
+} {
+  switch (choice) {
+    case 'none':
+      return { subtitles: false, subtitle_languages: null }
+    case 'spoken':
+      return { subtitles: true, subtitle_languages: null }
+    case 'tr+en':
+      return { subtitles: true, subtitle_languages: ['tr', 'en'] }
+    default:
+      return { subtitles: true, subtitle_languages: [choice] }
+  }
 }
 
 /** One line about the run as a whole. */

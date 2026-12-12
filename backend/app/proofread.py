@@ -17,7 +17,16 @@ Pipeline (`analyze_reel`):
      model could not make sense of ("unclear", for the user to listen to) and
      names worth adding to the glossary. Nothing in the clips changes yet.
      Words this run did not read (a failed part; every word when Claude was
-     not used) keep what the previous result said about them.
+     not used; the other clips when only some are read, `clip_ids`) keep
+     what the previous result said about them.
+
+A result names the clips it has read completely, with the time the reading
+started (`read_clips`). The processing pipeline reads only the clips that
+are new since then, or that it transcribed again: a second run does not ask
+Claude about words it has read, and leaves alone what the user decided about
+them. A correction the user undid is marked `reverted`; found again on the
+same words, it stays marked, and automatic mode never applies it again (as a
+rejection carries over).
 
 `apply_corrections` changes word texts. When the number of words changes (a
 split or a join), the words of the range are rebuilt inside the same time
@@ -36,7 +45,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from itertools import groupby
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 from . import autoclean, glossary, reeltext, storage
 from .models import Project, Word
@@ -204,8 +213,11 @@ def kept(w: WordRef) -> bool:
     return not w.removed and not w.hidden
 
 
-def build_transcript(clips: list[Project]) -> Transcript:
-    return reeltext.build_transcript(clips, numbered=kept)
+def build_transcript(clips: list[Project], only: Collection[str] | None = None) -> Transcript:
+    """The kept words numbered (`only`: those of these clips)."""
+    if only is None:
+        return reeltext.build_transcript(clips, numbered=kept)
+    return reeltext.build_transcript(clips, numbered=lambda w: kept(w) and w.clip_id in only)
 
 
 def numbered_lines(words: list[WordRef]) -> list[str]:
@@ -622,7 +634,7 @@ def status_counts(result: dict) -> dict:
             counts[st] += 1
         if st == "suggested":
             by_kind[c.get("kind", "?")] = by_kind.get(c.get("kind", "?"), 0) + 1
-            if float(c.get("confidence", 0)) >= float(c.get("auto_threshold", 1.0)):
+            if float(c.get("confidence", 0)) >= float(c.get("auto_threshold", 1.0)) and not c.get("reverted"):
                 counts["auto"] += 1
     counts["total"] = len(corrections)
     counts["by_kind"] = by_kind
@@ -646,6 +658,16 @@ def save_result(reel_id: str, result: dict) -> None:
     reeltext.write_json_atomic(result_path(reel_id), result)
 
 
+def read_clips(result: dict | None) -> dict[str, float] | None:
+    """{clip id: when the reading of it started} for the clips the result has
+    read completely as they were then. Empty without a result; None for a
+    result stored before results kept this."""
+    if not result:
+        return {}
+    clips = result.get("read_clips")
+    return dict(clips) if isinstance(clips, dict) else None
+
+
 # ---- analysis -------------------------------------------------------------------------------------
 
 
@@ -656,9 +678,14 @@ def analyze_reel(
     progress: ProgressFn | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     max_chunk_words: int = MAX_CHUNK_WORDS,
+    clip_ids: Collection[str] | None = None,
 ) -> dict:
     """Proofread a reel and store the result (clips are not changed).
-    Returns a short summary; the full result is in the sidecar."""
+    Returns a short summary; the full result is in the sidecar. Its "new"
+    lists the corrections this run found that are still suggestions.
+
+    `clip_ids` limits the reading to these clips: what the previous result
+    says about the others stays as it was."""
     progress = progress or (lambda v, m="": None)
     cancelled = is_cancelled or (lambda: False)
 
@@ -667,13 +694,18 @@ def analyze_reel(
             raise reeltext.Cancelled("proofreading cancelled")
 
     check()
+    started = time.time()
     progress(0.02, "reading transcripts")
     clips = reeltext.load_clips(reel_id)
     shapes = {p.id: reeltext.clip_shape(p) for p in clips}
-    t = build_transcript(clips)
+    selected = {p.id for p in clips if clip_ids is None or p.id in clip_ids}
+    whole = build_transcript(clips)
+    t = whole if clip_ids is None else build_transcript(clips, only=selected)
+    # the kept words of the clips not read now: what was said about them stands
+    outside = {(w.clip_id, w.seg_id, w.word_idx) for w in whole.live if w.clip_id not in selected}
     g = glossary.load()
     languages = {pos: p.language for pos, p in enumerate(clips)}
-    main_language = reel_language(clips, t)
+    main_language = reel_language(clips, whole)
 
     answers: list[Answer] = []
     chunks: list[Chunk] = []
@@ -711,9 +743,25 @@ def analyze_reel(
     unclear = _first_per_id([u for a in answers for s in a.unclear for u in unclear_items(s, t)])
     candidates = glossary_candidates([c for a in answers for c in a.candidates], g)
 
+    failed = reeltext.unread_words(t, chunks, ok_parts) if t.live else set()
+    transcribed = {p.id for p in clips if p.id in selected and p.segments}
+
+    def read_now(previous: dict, changed: set[str], present: list[str]) -> dict[str, float]:
+        """`read_clips` after this run: the selected clips read completely
+        (every part answered, not changed meanwhile) are read as of `started`;
+        the others keep what the previous result said."""
+        before = read_clips(previous)
+        if before is None:  # stored before results kept this: it read every clip then
+            before = {p.id: float(previous.get("created_at") or 0.0) for p in clips}
+        done = transcribed - {k[0] for k in failed} - changed
+        out = {cid: at for cid, at in before.items() if cid not in selected}
+        out.update({cid: started for cid in done})
+        return {cid: out[cid] for cid in present if cid in out}
+
     warnings: list[str] = []
     if not t.live:
-        warnings.append("No transcribed words to proofread. Transcribe the clips first.")
+        warnings.append("No transcribed words to proofread."
+                        + (" Transcribe the clips first." if clip_ids is None else ""))
     elif not llm_info.get("used"):
         reason = llm_info.get("error") or "no answer"
         warnings.append(f"Claude was not used ({reason}); nothing was proofread.")
@@ -748,11 +796,14 @@ def analyze_reel(
             # stands, with every status; only the report of this run is new.
             previous["llm"] = llm_info
             previous["warnings"] = warnings + ["The previous result is kept."]
+            previous["read_clips"] = read_now(previous, set(), [p.id for p in clips])
             save_result(reel_id, previous)
             kept = sum(1 for c in previous.get("corrections", []) if c.get("status") != "applied")
             progress(1.0, "nothing proofread; the previous result is kept")
             return {
                 "corrections": 0,
+                "new": [],
+                "words": len(t.live),
                 "kept": kept,
                 "unclear": len(previous.get("unclear", [])),
                 "glossary_candidates": len(previous.get("glossary_candidates", [])),
@@ -767,18 +818,18 @@ def analyze_reel(
         changed = {
             p.id for p in now if p.id in shapes and reeltext.clip_shape(p) != shapes[p.id]
         }
-        if changed:
+        if changed & selected:
             corrections = [c for c in corrections if c["clip_id"] not in changed]
             unclear = [u for u in unclear if u["clip_id"] not in changed]
             warnings.append(
-                f"{len(changed)} clip(s) changed during proofreading and were skipped; "
+                f"{len(changed & selected)} clip(s) changed during proofreading and were skipped; "
                 "run it again."
             )
         projects = {p.id: p for p in now}
         order = {p.id: i for i, p in enumerate(now)}
         # Words this run did not read (a failed part, a clip that changed
         # meanwhile) keep what the previous result said about them.
-        unread = reeltext.unread_words(t, chunks, ok_parts)
+        unread = failed | outside
         numbered = reeltext.word_keys(build_transcript(now))
 
         def unread_item(it: dict) -> bool:
@@ -805,11 +856,18 @@ def analyze_reel(
             if c.get("status") == "rejected" and c.get("clip_id") in projects
             and _resolve(projects[c["clip_id"]], c) is not None
         }
+        reverted = {
+            correction_key(c) for c in previous.get("corrections", [])
+            if c.get("status") == "suggested" and c.get("reverted") and c.get("clip_id") in projects
+            and _resolve(projects[c["clip_id"]], c) is not None
+        }
         dismissed = {unclear_key(u): u["id"] for u in previous.get("unclear", [])
                      if u.get("status") == "dismissed"}
         for c in corrections:
             if c["id"] in rejected:
                 c["id"], c["status"] = rejected[c["id"]], "rejected"
+            elif c["id"] in reverted:
+                c["reverted"] = True
         for u in unclear:
             if u["id"] in dismissed:
                 u["id"], u["status"] = dismissed[u["id"]], "dismissed"
@@ -840,11 +898,14 @@ def analyze_reel(
             result["glossary_candidates"] = glossary_candidates(
                 candidates + previous.get("glossary_candidates", []), g
             )
+        result["read_clips"] = read_now(previous, changed, list(projects))
         save_result(reel_id, result)
     n = len(corrections)
     progress(1.0, f"{n} corrections, {len(result['unclear'])} unclear")
     return {
         "corrections": n,
+        "new": [c["id"] for c in corrections if c["status"] == "suggested"],
+        "words": len(t.live),
         "kept": len(kept),
         "unclear": len(result["unclear"]),
         "glossary_candidates": len(result["glossary_candidates"]),
@@ -925,19 +986,23 @@ def proofread_reel(
     thresholds: dict[str, float] | None = None,
     progress: ProgressFn | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    clip_ids: Collection[str] | None = None,
 ) -> dict:
-    """Analyse, then (with `auto_apply`) apply what is safe: every correction
-    at or above its kind's threshold (`AUTO_THRESHOLDS`, overridable per kind
-    with `thresholds`; `min_confidence` is an extra floor for all kinds).
+    """Analyse (`clip_ids`: only these clips), then (with `auto_apply`) apply
+    what is safe: every correction this run found at or above its kind's
+    threshold (`AUTO_THRESHOLDS`, overridable per kind with `thresholds`;
+    `min_confidence` is an extra floor for all kinds). Suggestions an earlier
+    run left about words not read now stay for the user to decide.
     For server-side callers: no HTTP involved. The summary lists what was
-    applied and what is left for review."""
+    applied and what is left for review (in the whole result)."""
     progress = progress or (lambda v, m="": None)
     summary = analyze_reel(
         reel_id, normalize_spoken=normalize_spoken, progress=progress,
-        is_cancelled=is_cancelled,
+        is_cancelled=is_cancelled, clip_ids=clip_ids,
     )
     if auto_apply:
-        out = apply_corrections(reel_id, "auto", min_confidence, thresholds=thresholds)
+        out = apply_corrections(reel_id, "auto", min_confidence, thresholds=thresholds,
+                                among=summary["new"])
         result = load_result(reel_id) or {}
         by_id = {c["id"]: c for c in result.get("corrections", [])}
         summary["applied"] = [_brief(by_id[i]) for i in out["applied"] if i in by_id]
@@ -959,6 +1024,7 @@ def make_work(
     min_confidence: float | None = None,
     normalize_spoken: bool = False,
     thresholds: dict[str, float] | None = None,
+    clip_ids: Collection[str] | None = None,
 ):
     """A `jobs.run` work function: (progress, is_cancelled) -> summary."""
 
@@ -966,7 +1032,7 @@ def make_work(
         return proofread_reel(
             reel_id, auto_apply=auto_apply, min_confidence=min_confidence,
             normalize_spoken=normalize_spoken, thresholds=thresholds,
-            progress=progress, is_cancelled=is_cancelled,
+            progress=progress, is_cancelled=is_cancelled, clip_ids=clip_ids,
         )
 
     return work
@@ -1219,10 +1285,10 @@ def _select(
     thresholds: dict[str, float] | None = None,
 ) -> tuple[list[dict], list[str]]:
     floor = float(min_confidence or 0.0)
-    if ids == "auto":
+    if ids == "auto":  # never one the user undid
         chosen = [
             c for c in items
-            if c.get("status") == "suggested"
+            if c.get("status") == "suggested" and not c.get("reverted")
             and float(c.get("confidence", 0)) >= max(
                 floor, auto_threshold(c.get("kind", ""), bool(c.get("glossary")), thresholds)
             )
@@ -1259,15 +1325,20 @@ def apply_corrections(
     ids: list[str] | str,
     min_confidence: float | None = None,
     thresholds: dict[str, float] | None = None,
+    among: Collection[str] | None = None,
 ) -> dict:
     """Write the chosen corrections into the clips. `ids` is a list, "all"
     (every suggested correction ≥ min_confidence) or "auto" (the rules of
-    automatic mode). A correction whose words changed since the analysis, or
-    whose split/join is not possible, is skipped with a reason."""
+    automatic mode); `among` limits the choice to these ids. A correction
+    whose words changed since the analysis, or whose split/join is not
+    possible, is skipped with a reason."""
     with LOCK:
         result = _require_result(reel_id)
         reel = storage.load_reel(reel_id)
         chosen, unknown = _select(result.get("corrections", []), ids, min_confidence, thresholds)
+        if among is not None:
+            among = set(among)
+            chosen = [c for c in chosen if c["id"] in among]
         chosen.sort(key=lambda c: (c.get("clip_index", 0), c.get("start", 0)))
         skipped = [{"id": c["id"], "reason": "already applied"}
                    for c in chosen if c.get("status") == "applied"]
@@ -1293,6 +1364,7 @@ def apply_corrections(
             ac_changed |= _follow(result, ac, edits, skip=c)
             seq += 1
             c["status"] = "applied"
+            c.pop("reverted", None)
             c["applied_seq"] = seq  # the order of undo, latest first
             c["applied_at"] = time.time()
             applied.append(cid)
@@ -1347,6 +1419,7 @@ def revert_corrections(reel_id: str, ids: list[str] | str) -> dict:
             if under and c["undo"].get("mode") == "rebuild":
                 _restore_under(corrections, c, edits[0], under)
             c["status"] = "suggested"
+            c["reverted"] = True  # automatic mode leaves it alone from now on
             c.pop("undo", None)
             c.pop("applied_seq", None)
             c.pop("applied_at", None)

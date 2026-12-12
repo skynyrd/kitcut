@@ -41,6 +41,16 @@ function burnLanguage(o: VideoOptions, ctx: Context): string | null {
   return ctx.languages.some((l) => l.lang === o.burn_subtitles) ? o.burn_subtitles : null
 }
 
+/** The titles of the Final Cut project as the panel shows and asks for them:
+ *  '' for none, a subtitle language the reel has, or 'auto' while no
+ *  subtitles are built (the titles are then the transcript). The language is
+ *  asked for by name, so what is shown is what is made. */
+function titleChoice(o: FinalCutOptions, ctx: Context): string {
+  if (o.subtitles === null) return ''
+  if (ctx.languages.length === 0) return 'auto'
+  return ctx.languages.some((l) => l.lang === o.subtitles) ? (o.subtitles as string) : ctx.languages[0].lang
+}
+
 interface ExportKind<O, R> {
   id: string
   title: string
@@ -67,14 +77,25 @@ function clippedLine(clipped: number): string[] {
   return clipped > 0 ? [`The sound is too loud in ${clipped} ${clipped === 1 ? 'place' : 'places'} (it clips).`] : []
 }
 
+function titlesLine(titles: FinalCutResult['titles']): string[] {
+  if (titles === undefined) return [] // (an export made before the result said)
+  if (titles === null) return ['No titles.']
+  const n = `${titles.count} ${titles.count === 1 ? 'title' : 'titles'}`
+  return [
+    titles.from === 'subtitles'
+      ? `${n} from the ${titles.name} subtitles.`
+      : `${n} from the transcript as recognised (no subtitles are built).`,
+  ]
+}
+
 const finalCut: ExportKind<FinalCutOptions, FinalCutResult> = {
   id: 'final-cut',
   title: 'Export to Final Cut',
   working: 'Exporting…',
   noun: 'The export',
   stoppable: false,
-  defaults: { sound: 'rendered', transitions: true },
-  options: (o, set, disabled) => (
+  defaults: { sound: 'rendered', transitions: true, subtitles: 'auto' },
+  options: (o, set, disabled, ctx) => (
     <>
       <div className="rv-feel-row">
         <span className="rv-fix-label">Sound</span>
@@ -106,9 +127,28 @@ const finalCut: ExportKind<FinalCutOptions, FinalCutResult> = {
         />
         Short dissolves between clips
       </label>
+      <label className="rv-export-burn">
+        <span className="rv-fix-label">Titles</span>
+        <select
+          value={titleChoice(o, ctx)}
+          disabled={disabled}
+          onChange={(e) => set({ ...o, subtitles: e.target.value || null })}
+        >
+          {ctx.languages.length > 0 ? (
+            ctx.languages.map((l) => (
+              <option key={l.lang} value={l.lang}>
+                {l.name} subtitles
+              </option>
+            ))
+          ) : (
+            <option value="auto">The transcript as recognised (no subtitles are built)</option>
+          )}
+          <option value="">None</option>
+        </select>
+      </label>
     </>
   ),
-  start: startFinalCutExport,
+  start: (reelId, o, ctx) => startFinalCutExport(reelId, { ...o, subtitles: titleChoice(o, ctx) || null }),
   job: (st) => st.job,
   files: (r) => [
     { label: 'Final Cut project', path: r.fcpxml },
@@ -117,6 +157,7 @@ const finalCut: ExportKind<FinalCutOptions, FinalCutResult> = {
   ],
   summary: (r) => [
     `${fmtTime(r.duration)} long, ${r.cuts} ${r.cuts === 1 ? 'cut' : 'cuts'}, ${r.sound === 'rendered' ? 'finished sound' : 'clips’ own sound'}${r.transitions ? ', dissolves between clips' : ''}.`,
+    ...titlesLine(r.titles),
     ...clippedLine(r.clipped),
     ...(r.warnings ?? []).map((w) => w.message),
   ],
@@ -282,20 +323,18 @@ export function ExportPanel({ reelId, planTag, blocked }: Props) {
     }
   }, [follow])
 
-  // the reel's subtitle languages, read when the render's options are opened
+  // the reel's subtitle languages, read each time a kind's options are opened
   // (they change only where subtitles are built, on another screen)
-  const wantsLanguages = kind.id === video.id
   useEffect(() => {
-    if (!wantsLanguages) return
     let stop = false
     getSubtitleLanguages(reelId).then(
       (list) => !stop && setLanguages(list),
-      () => !stop && setLanguages([]), // none to offer: rendered without subtitles in the picture
+      () => !stop && setLanguages([]), // none to offer: no subtitles in the picture, the transcript as titles
     )
     return () => {
       stop = true
     }
-  }, [reelId, wantsLanguages])
+  }, [reelId, kindId])
 
   const job = state ? kind.job(state) : null
   const running = isRunning(job)

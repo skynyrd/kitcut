@@ -90,6 +90,22 @@ except that with mixed frame rates a title running over a piece's edge now
 ends exactly on it. A seam with a transition gets no fades and no split edit:
 the transition crossfades the sound itself.
 
+Given the reel's built subtitles of one language (``titles``), every cue is
+one title instead: its lines as the title's text, from the timeline frame
+that shows the cue's first frame to the one where it ends. A time of the plan
+is placed through the piece that shows it: where no transition trims a piece
+that is the same time, and each transition, which trims half its length from
+both pieces, moves what follows it earlier by what it trims; a cue time on
+trimmed frames goes to the cut. The title hangs off the piece that shows its
+first frame. A cue that runs over a cut into the next piece stays one title
+reaching past its parent's end (a connected item may; it moves with the
+piece it starts in) rather than two titles split at the cut: it is on screen
+once, for its whole time, and is edited in one place. Titles never overlap
+in their lane: the placing keeps the cues' order, and a cue that would start
+before the one before it has ended starts when that one ends. A cue without
+text (not translated yet) and one that lies entirely on trimmed frames are
+left out and counted in a warning.
+
 Which cut a seam inside one clip belongs to differs from the older export in
 one case. The older export gives a seam the transition of an opted-in cut
 only when the kept interval ends exactly where that cut starts. Here the seam
@@ -150,8 +166,9 @@ mode cannot write), ``fade_clamped`` (crossfades longer than half a piece
 allows), ``past_media_end`` (pieces shortened to the last video frame),
 ``audio_past_media`` (split sound cut at the media's edge),
 ``transition_shift`` (pieces after a transition that end before their planned
-cut, with how much each loses) and ``soundtrack_length`` (the soundtrack is
-not as long as the timeline).
+cut, with how much each loses), ``soundtrack_length`` (the soundtrack is
+not as long as the timeline), ``subtitles_without_text`` and
+``subtitles_on_trimmed_frames`` (cues left out, see above).
 """
 from __future__ import annotations
 
@@ -178,6 +195,7 @@ from .fcpxml import (
     _render_transition,
     _segment_text,
     _seq_audio_rate,
+    _subtitle_lines,
     _subtitle_piece,
     _tf,
     _to_frames,
@@ -191,6 +209,8 @@ __all__ = [
     "ExportOptions",
     "ExportWarning",
     "PlanExport",
+    "TitleCue",
+    "TitleTrack",
     "build_reel_fcpxml_from_plan",
     "clip_grid",
     "export_reel_from_plan",
@@ -249,6 +269,25 @@ class ExportWarning:
 class PlanExport:
     xml: str
     warnings: list[ExportWarning]
+    titles: int = 0  # subtitle items written (titles or captions)
+
+
+@dataclass(frozen=True)
+class TitleCue:
+    """One subtitle, shown from ``start`` to ``end`` (seconds of the plan's
+    timeline, which is the finished video's). No lines: no text yet."""
+
+    start: Fraction
+    end: Fraction
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TitleTrack:
+    """The subtitles of one language, in order, to write as titles."""
+
+    lang: str
+    cues: tuple[TitleCue, ...] = ()
 
 
 def build_reel_fcpxml_from_plan(
@@ -258,10 +297,11 @@ def build_reel_fcpxml_from_plan(
     options: ExportOptions = DEFAULT_OPTIONS,
     *,
     soundtrack: Path | None = None,
+    titles: TitleTrack | None = None,
 ) -> str:
     """The FCPXML document for ``plan`` (see ``export_reel_from_plan`` for the
     warnings)."""
-    return export_reel_from_plan(reel, clips, plan, options, soundtrack=soundtrack).xml
+    return export_reel_from_plan(reel, clips, plan, options, soundtrack=soundtrack, titles=titles).xml
 
 
 # ── small exact helpers ─────────────────────────────────────────────────────
@@ -422,12 +462,15 @@ def export_reel_from_plan(
     options: ExportOptions = DEFAULT_OPTIONS,
     *,
     soundtrack: Path | None = None,
+    titles: TitleTrack | None = None,
 ) -> PlanExport:
     """Write ``plan`` as one Final Cut project (see the module docstring).
 
     ``clips`` are the reel's clips in reel order with their source files; the
     first one sets the timeline's frame grid and audio rate, as in the older
-    export. Raises ``ValueError`` when the plan does not fit these clips (an
+    export. ``titles``: one title per cue of these subtitles (none for an
+    empty track); left out, the titles are the clips' transcript segments, as
+    in the older export. Raises ``ValueError`` when the plan does not fit these clips (an
     unknown clip, another frame grid than ``clip_grid`` gives, a broken plan,
     a piece entirely past its media) or when "rendered" mode has no
     soundtrack. Everything that is exported but not exactly as planned is
@@ -546,39 +589,17 @@ def export_reel_from_plan(
     else:
         _clip_sound(pieces, seam_after, trans, sd, rate, options, warnings)
 
-    # ── subtitles: on the timeline grid, inside the piece that carries them ──
-    style_id = 0
-    subs_by_clip: dict[int, _Subs] = {}
-    for pc in pieces:
-        clip = clips[pc.clip_idx][0]
-        index = subs_by_clip.get(pc.clip_idx)
-        if index is None:
-            index = subs_by_clip[pc.clip_idx] = _Subs(clip)
-        cd = _frame_s(pc.grid.fd)
-        t0_s = pc.grid.t0 * cd
-        lo = math.ceil((t0_s + pc.in_f * cd) / sd)
-        hi = math.floor((t0_s + pc.in_f * cd + pc.length * sd) / sd)
-        lang = clip.language or "en"
-        subs = []
-        for si in index.overlapping(pc.p_in, pc.p_out):
-            sg = clip.segments[si]
-            ov_s = max(Fraction(sg.start), pc.p_in)
-            ov_e = min(Fraction(sg.end), pc.p_out)
-            if ov_e <= ov_s:
-                continue
-            text = _segment_text(sg)
-            if not text:
-                continue
-            a = max(_nearest((t0_s + ov_s) / sd), lo)
-            b = min(_nearest((t0_s + ov_e) / sd), hi)
-            if b <= a:
-                continue
-            style_id += 1
-            subs.append(_subtitle_piece(use_title, lang, style_id, _tf(a, seq_fd), _tf(b - a, seq_fd), text))
+    # ── subtitles: on the timeline grid, on the piece that carries them ──
+    if titles is not None:
+        attached = _cue_titles(pieces, titles, seq_fd, use_title, plan_pos, warnings)
+    else:
+        attached = _segment_titles(pieces, clips, seq_fd, use_title)
+    for i, pc in enumerate(pieces):
         # connected items after adjust-volume (DTD order), subtitles first
         vol = [c for c in pc.children if c.lstrip().startswith("<adjust-volume")]
         rest = [c for c in pc.children if not c.lstrip().startswith("<adjust-volume")]
-        pc.children = vol + subs + rest
+        pc.children = vol + attached.get(i, []) + rest
+    n_titles = sum(len(v) for v in attached.values())
 
     # ── transitions and swipe sounds ──
     sfx_src = fx._sfx_source() if options.transitions else None
@@ -628,7 +649,7 @@ def export_reel_from_plan(
             f'      <media-rep kind="original-media" src="{"file://" + quote(str(src.resolve()))}"/>\n'
             "    </asset>\n"
         )
-    if use_title:
+    if use_title and (titles is None or n_titles):
         resources.append(
             '    <effect id="r3" name="Basic Title" '
             'uid=".../Titles.localized/Bumper:Opener.localized/'
@@ -675,7 +696,95 @@ def export_reel_from_plan(
             "</fcpxml>\n"
         ),
         warnings=warnings,
+        titles=n_titles,
     )
+
+
+def _segment_titles(pieces: list[_Piece], clips: list[tuple[Project, Path]], seq_fd: tuple[int, int],
+                    use_title: bool) -> dict[int, list[str]]:
+    """The older export's titles, by piece index: each transcript segment the
+    piece's planned picture overlaps, clamped inside the piece."""
+    sd = _frame_s(seq_fd)
+    style_id = 0
+    subs_by_clip: dict[int, _Subs] = {}
+    out: dict[int, list[str]] = {}
+    for i, pc in enumerate(pieces):
+        clip = clips[pc.clip_idx][0]
+        index = subs_by_clip.get(pc.clip_idx)
+        if index is None:
+            index = subs_by_clip[pc.clip_idx] = _Subs(clip)
+        cd = _frame_s(pc.grid.fd)
+        t0_s = pc.grid.t0 * cd
+        lo = math.ceil((t0_s + pc.in_f * cd) / sd)
+        hi = math.floor((t0_s + pc.in_f * cd + pc.length * sd) / sd)
+        lang = clip.language or "en"
+        subs = []
+        for si in index.overlapping(pc.p_in, pc.p_out):
+            sg = clip.segments[si]
+            ov_s = max(Fraction(sg.start), pc.p_in)
+            ov_e = min(Fraction(sg.end), pc.p_out)
+            if ov_e <= ov_s:
+                continue
+            text = _segment_text(sg)
+            if not text:
+                continue
+            a = max(_nearest((t0_s + ov_s) / sd), lo)
+            b = min(_nearest((t0_s + ov_e) / sd), hi)
+            if b <= a:
+                continue
+            style_id += 1
+            subs.append(_subtitle_piece(use_title, lang, style_id, _tf(a, seq_fd), _tf(b - a, seq_fd), text))
+        out[i] = subs
+    return out
+
+
+def _cue_titles(pieces: list[_Piece], track: TitleTrack, seq_fd: tuple[int, int], use_title: bool,
+                plan_end: Fraction, warnings: list[ExportWarning]) -> dict[int, list[str]]:
+    """One title per cue of ``track``, by the index of the piece it hangs off
+    (see the module docstring). ``plan_end`` is the plan timeline's length."""
+    sd = _frame_s(seq_fd)
+    plan_starts = [pc.plan_pos for pc in pieces]
+    starts = [pc.pos for pc in pieces]
+
+    def frame(t: Fraction, end: bool) -> int:
+        """The timeline frame where plan time ``t`` is shown, through the piece
+        that shows it (for an end: the moment before it), on that piece."""
+        t = min(max(t, Fraction(0)), plan_end)
+        k = max(0, (bisect.bisect_left if end else bisect.bisect_right)(plan_starts, t) - 1)
+        pc = pieces[k]
+        x = pc.pos * sd + (pc.p_in - pc.in_f * _frame_s(pc.grid.fd)) + (t - pc.plan_pos)
+        return min(max(_nearest(x / sd), pc.pos), pc.pos + pc.length)
+
+    out: dict[int, list[str]] = {}
+    written = no_text = trimmed = 0
+    last_end = 0
+    for cue in track.cues:
+        lines = [ln.strip() for ln in cue.lines if ln.strip()]
+        if not lines:
+            no_text += 1
+            continue
+        a = max(frame(Fraction(cue.start), False), last_end)
+        b = frame(Fraction(cue.end), True)
+        if b <= a:
+            trimmed += 1
+            continue
+        k = bisect.bisect_right(starts, a) - 1
+        pc = pieces[k]
+        local = (pc.grid.t0 + pc.in_f) * _frame_s(pc.grid.fd) + (a - pc.pos) * sd
+        written += 1
+        out.setdefault(k, []).append(_subtitle_lines(
+            use_title, track.lang, written, _ts(local), _tf(b - a, seq_fd), " ".join(lines), "\n".join(lines),
+            len(lines)))
+        last_end = b
+    if no_text:
+        warnings.append(ExportWarning(
+            "subtitles_without_text",
+            f"{no_text} of {len(track.cues)} subtitles have no text yet (not translated) and were left out"))
+    if trimmed:
+        warnings.append(ExportWarning(
+            "subtitles_on_trimmed_frames",
+            f"{trimmed} subtitle(s) lie entirely on frames that transitions trim away and were left out"))
+    return out
 
 
 def _clip_sound(pieces: list[_Piece], seam_after: dict[int, tuple[int, P.Seam]], trans: list[bool],

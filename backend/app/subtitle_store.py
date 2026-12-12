@@ -449,15 +449,6 @@ def track_counts(track: dict) -> dict:
     }
 
 
-def _claude_problem() -> str | None:
-    """Why Claude cannot be asked at all (without running anything), or None."""
-    if not llm.enabled():
-        return "Claude is turned off for kitcut (KITCUT_LLM=off)"
-    if llm.find_cli() is None:
-        return "Claude Code is not installed (no `claude` command found)"
-    return None
-
-
 # ---- build ---------------------------------------------------------------------------------------------
 
 
@@ -575,7 +566,7 @@ def build_reel_subtitles(
         unavailable: str | None = None  # why Claude could not be asked
         asked = False
         if reps and translate:
-            unavailable = _claude_problem()
+            unavailable = llm.problem()
             if unavailable is not None:
                 info["error"] = unavailable
             else:
@@ -803,21 +794,45 @@ def edit_cue(reel_id: str, lang: str, cue_id: str, text: str | None, reset: bool
 # ---- reading ----------------------------------------------------------------------------------------------
 
 
+def cue_words(cue: dict) -> list[list]:
+    """The words of a source cue in order, as [clip_id, seg_id, word_idx]: the
+    ids `PUT /api/projects/{clip_id}/word-text` takes, so the UI can correct a
+    word of the spoken subtitles in the transcript. Refs that cannot be read
+    are left out."""
+    out: list[list] = []
+    for ref in cue.get("refs") or []:
+        try:
+            cid, seg, idx = str(ref).rsplit(":", 2)
+            out.append([cid, int(seg), int(idx)])
+        except ValueError:
+            continue
+    return out
+
+
 def payload(reel_id: str, timeline_tag: str | None = None) -> dict:
-    """Everything the UI needs (no word refs or memory). `timeline_tag`: see
-    `out_of_date`."""
+    """Everything the UI needs (no memory). `timeline_tag`: see `out_of_date`.
+
+    Each cue of the spoken-language track names its words (`words`, see
+    `cue_words`). They come from the source cues' refs, which every build has
+    stored, so a sidecar written before cues carried `words` reads the same;
+    a cue without refs gets an empty list."""
     data = load(reel_id)
     clips = _load_clips(reel_id)
     spoken_now = spoken_language(clips, data.get("settings"))
     built_spoken = (data.get("source") or {}).get("lang")
     settings = effective_settings(data, built_spoken or spoken_now)
+    words = {c.get("id"): cue_words(c) for c in (data.get("source") or {}).get("cues") or []}
     tracks = {}
     for lang, t in (data.get("tracks") or {}).items():
+        cues = [{k: v for k, v in c.items() if k not in ("key",)} for c in t.get("cues") or []]
+        if t.get("kind") == "spoken":
+            for c in cues:
+                c["words"] = words.get(c.get("id"), [])
         tracks[lang] = {
             "lang": lang,
             "name": tr.lang_name(lang),
             "kind": t.get("kind"),
-            "cues": [{k: v for k, v in c.items() if k not in ("key",)} for c in t.get("cues") or []],
+            "cues": cues,
             "counts": track_counts(t),
         }
     counts = {
