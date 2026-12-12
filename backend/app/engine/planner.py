@@ -45,7 +45,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from ..cuts import project_kept
 from ..models import CutKind, CutSource, Project
 from . import plan as P
-from .breaths import Breath, find_breaths
+from .breaths import Breath, excess_db, find_breaths, loud_start, rise_foot, sound_edge
 from .features import Features, mask_runs, quiet_point
 from .plan import ClipPlan, EditPlan, Fd, Feel, PlanParams, Seam, SeamAdjust, Segment
 
@@ -96,18 +96,23 @@ _MAP_FIELDS = ("core_above_floor_db", "core_voiced_above_floor_db", "core_voicin
                "tail_floor_db", "tail_max_s", "stop_gap_max_s", "burst_max_s", "burst_above_floor_db",
                "transient_max_s", "transient_above_floor_db", "quiet_db", "cut_window_s", "near_speech_cost_db",
                "obstacle_join_s", "quiet_slope", "quiet_slope_min_db", "breathlike_voiced_frac",
-               "breathlike_below_speech_db", "breathlike_min_s", "breathlike_max_s")
+               "breathlike_below_speech_db", "breathlike_min_s", "breathlike_max_s", "ending_start_s",
+               "ending_start_db", "ending_peak_db", "ending_rise_db", "ending_max_s", "vad_pad_s", "vad_inside_frac",
+               "vad_touch_s", "vad_audible_db")
 
 
-def _acoustic(f: Features, prm: PlanParams) -> _Map:
-    key = tuple(getattr(prm, k) for k in _MAP_FIELDS)
+def _acoustic(f: Features, prm: PlanParams, voice: list[tuple[float, float]] | tuple = ()) -> _Map:
+    """The clip's acoustic map (memoised per ``Features``, parameters and
+    voice-detector regions)."""
+    voice = tuple((float(a), float(b)) for a, b in voice)
+    key = tuple(getattr(prm, k) for k in _MAP_FIELDS) + (voice,)
     d = _MEMO.get(f)
     if d is None:
         d = {}
         _MEMO[f] = d
     m = d.get(key)
     if m is None:
-        m = _build_map(f, prm)
+        m = _build_map(f, prm, voice)
         d[key] = m
     return m
 
@@ -132,6 +137,18 @@ def _median5(v: np.ndarray) -> np.ndarray:
     return np.median(sliding_window_view(np.pad(v, 2, mode="edge"), 5), axis=1)
 
 
+def _merge_overlaps(spans: list[list[int]]) -> list[list[int]]:
+    """Sorted spans with overlapping ones joined (touching ones stay apart: a gap
+    between two words stays a gap)."""
+    out: list[list[int]] = []
+    for s, e in sorted(spans):
+        if out and s < out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return out
+
+
 def _frames_of(f: Features, t0: float, t1: float) -> tuple[int, int]:
     """Frames whose centres lie in [t0, t1)."""
     a = int(math.ceil(t0 / f.hop_s - 1e-9))
@@ -139,7 +156,7 @@ def _frames_of(f: Features, t0: float, t1: float) -> tuple[int, int]:
     return max(a, 0), min(max(b, 0), f.n)
 
 
-def _build_map(f: Features, prm: PlanParams) -> _Map:
+def _build_map(f: Features, prm: PlanParams, voice: tuple = ()) -> _Map:
     n, hop = f.n, f.hop_s
     lv = f.level_db.astype(np.float64)
     exb = lv - f.floor_db.astype(np.float64)
@@ -201,11 +218,30 @@ def _build_map(f: Features, prm: PlanParams) -> _Map:
             en += 1
         spans.append([st, en])
 
-    # final stop bursts: a short strong run soon after the speech belongs to it
+    # What follows a word within a stop closure belongs to it: a short strong
+    # run (a final stop's burst), or a sound that starts loud (an ending: the
+    # aspiration after the burst, a devoiced or whispered final sound, a vowel
+    # decaying through breathy voice; a breath rises out of the floor instead).
+    # Endings chain (burst, then aspiration); a breath ends the chain.
+    ex_s = excess_db(f)
+    gap_max = fr(prm.stop_gap_max_s)
+
+    def loud(lo: int, a: int, b: int) -> bool:
+        """Does the sound in frames [a, b) start loud, measured at its edge or,
+        when it touches the word (a == lo, the end of the word), at the foot
+        of its first rise (as the breath finder measures endings)?"""
+        kw = dict(start_s=prm.ending_start_s, start_db=prm.ending_start_db)
+        if loud_start(ex, sound_edge(ex_s, a, lo, hop), b, hop, peak_db=prm.ending_peak_db, **kw):
+            return True
+        if a > lo:
+            return False
+        j = rise_foot(ex, lo, a, b, hop)
+        return j - lo <= gap_max and loud_start(ex, j, b, hop, peak_db=prm.ending_rise_db, **kw)
+
     if spans:
         sp = _paint(n, np.array([s for s, _ in spans]), np.array([e for _, e in spans]))
-        ns, ne = mask_runs(act & ~sp)
-        gap_max, b_max = fr(prm.stop_gap_max_s), fr(prm.burst_max_s)
+        ns, ne = mask_runs(act & ~sp & ~in_br)
+        b_max, end_max = fr(prm.burst_max_s), fr(prm.ending_max_s)
         starts = np.array([s for s, _ in spans])
         for k in range(len(spans)):
             e = spans[k][1]
@@ -213,18 +249,39 @@ def _build_map(f: Features, prm: PlanParams) -> _Map:
             j = int(np.searchsorted(ns, e))
             while j < ns.size and ns[j] - e <= gap_max and ne[j] <= nxt:
                 r0, r1 = int(ns[j]), int(ne[j])
-                if r1 - r0 > b_max or in_br[r0:r1].any():
-                    break  # a longer sound or a breath: not a release
-                if float(ex[r0:r1].max()) >= prm.burst_above_floor_db:
-                    spans[k][1] = r1
-                    e = r1
-                j += 1  # weak remnants of the decay are skipped
-    # an unvoiced stretch well below the speech level, standing on its own, is
-    # a breath the breath finder missed (inhales in loud rooms): not speech
+                if in_br[e:r0].any() or (r1 < n and in_br[r1] and r1 - r0 <= b_max):
+                    break  # a breath comes first, or the run is the start of one
+                if r1 - r0 <= b_max:
+                    if float(ex[r0:r1].max()) >= prm.burst_above_floor_db:
+                        spans[k][1] = e = r1
+                    j += 1  # weak remnants of the decay are skipped
+                    continue
+                if not loud(e, r0, r1):
+                    break  # a longer sound rising out of the floor: not the word's
+                if r1 - r0 > end_max:  # only the stretch still clearly above the floor
+                    r1 = r0 + 1
+                    while r1 < r0 + end_max and ex[r1] > prm.tail_floor_db:
+                        r1 += 1
+                spans[k][1] = e = r1
+                j += 1
+    # An unvoiced stretch right after a word (within a stop closure, nearer to
+    # it than to the next word) that starts loud is the word's ending, however
+    # loud (a final stop's aspiration can be nearly as loud as the vowel): one
+    # unit with the word, so no division falls in the closure before it.
+    # Otherwise an unvoiced stretch well below the speech level, standing on
+    # its own, is a breath the breath finder missed (inhales in loud rooms).
     brs = list(brs)
     keep_sp = []
-    for (r, c0, c1), (st, en) in zip(units, spans):
+    for k, ((r, c0, c1), (st, en)) in enumerate(zip(units, spans)):
         vf = float(np.mean(vs[c0:c1] >= prm.core_voicing)) if c1 > c0 else 0.0
+        if vf < prm.breathlike_voiced_frac and keep_sp:
+            pe = keep_sp[-1][1]
+            a0 = max(int(as_[r]), pe)  # where the sound starts
+            nxt = spans[k + 1][0] if k + 1 < len(spans) else n
+            if (a0 - pe <= gap_max and nxt - en > a0 - pe and not in_br[pe:st].any()
+                    and loud(pe, a0, en)):
+                keep_sp[-1][1] = max(pe, en)
+                continue
         if vf < prm.breathlike_voiced_frac and float(lv[st:en].max()) < f.speech_db - prm.breathlike_below_speech_db:
             in_br[st:en] = True
             brs.append(Breath(start=float(min(max((st - 0.5) * hop, 0.0), f.duration)),
@@ -255,6 +312,71 @@ def _build_map(f: Features, prm: PlanParams) -> _Map:
         if bl.any():
             brs.sort(key=lambda x: x.start)
             ns, ne = mask_runs(act & ~speech & ~in_br)
+    # The voice detector's regions (when the clip has them): a "breath" lying
+    # mostly inside its speech is part of the word it touches (within a stop
+    # closure; else a word of its own), so the pause is counted from its end.
+    # Its speech also reaches further than a word's level alone shows (a faint
+    # decay, a weak onset): inside it, a word's end and start move out to the
+    # last / first frame still vad_audible_db above the floor.
+    if voice:
+        vr = [(a + prm.vad_pad_s, b - prm.vad_pad_s) for a, b in voice if b - a > 2 * prm.vad_pad_s]
+        ends = np.array([(e - 0.5) * hop for e in u1]) if u1.size else np.zeros(0)
+        keep_b, heard = [], []
+        for b in brs:
+            d = b.end - b.start
+            inside = sum(max(0.0, min(b.end, y) - max(b.start, x)) for x, y in vr)
+            i0, i1 = _frames_of(f, b.start, b.end)
+            # (one that starts within a closure of a word and that it still hears
+            # the word in for vad_touch_s carries the word on: its ending)
+            j = int(np.searchsorted(ends, b.start + 1e-9)) - 1
+            after_word = j >= 0 and b.start - ends[j] <= prm.stop_gap_max_s
+            carried = max([min(b.end, y) - b.start for x, y in vr if x <= b.start + 1e-9 < y], default=0.0)
+            if d > 0 and i1 > i0 and (inside >= prm.vad_inside_frac * d or (after_word and carried >= prm.vad_touch_s)):
+                heard.append((i0, i1))
+            else:
+                keep_b.append(b)
+        spans = [list(s) for s in zip(u0.tolist(), u1.tolist())]
+        if heard:
+            brs = keep_b
+            in_br = np.zeros(n, dtype=bool)
+            for b in brs:
+                i0, i1 = _frames_of(f, b.start, b.end)
+                in_br[i0:i1] = True
+            for i0, i1 in sorted(heard):
+                k = int(np.searchsorted(np.array([s for s, _ in spans], dtype=np.int64), i0, side="right"))
+                if k and i0 - spans[k - 1][1] <= gap_max and not in_br[spans[k - 1][1]:i0].any():
+                    spans[k - 1][1] = max(spans[k - 1][1], i1)
+                elif k < len(spans) and spans[k][0] - i1 <= gap_max and not in_br[i1:spans[k][0]].any():
+                    spans[k][0] = min(spans[k][0], i0)
+                else:
+                    spans.insert(k, [i0, i1])
+            spans = _merge_overlaps(spans)
+        for x, y in vr:
+            ra, rb = _frames_of(f, x, y)
+            inside = [k for k, (s, e) in enumerate(spans) if s < rb and e > ra]
+            if not inside:
+                continue
+            k = inside[-1]
+            lim = min(rb, spans[k + 1][0] if k + 1 < len(spans) else n)
+            br_after = np.flatnonzero(in_br[spans[k][1]:lim])
+            if br_after.size:
+                lim = spans[k][1] + int(br_after[0])
+            aud = np.flatnonzero(ex[spans[k][1]:lim] >= prm.vad_audible_db)
+            if aud.size:
+                spans[k][1] += int(aud[-1]) + 1
+            k = inside[0]
+            lim = max(ra, spans[k - 1][1] if k else 0)
+            br_before = np.flatnonzero(in_br[lim:spans[k][0]])
+            if br_before.size:
+                lim += int(br_before[-1]) + 1
+            aud = np.flatnonzero(ex[lim:spans[k][0]] >= prm.vad_audible_db)
+            if aud.size:
+                spans[k][0] = lim + int(aud[0])
+        spans = _merge_overlaps(spans)
+        u0 = np.array([s for s, _ in spans], dtype=np.int64)
+        u1 = np.array([e for _, e in spans], dtype=np.int64)
+        speech = _paint(n, u0, u1) if u0.size else np.zeros(n, dtype=bool)
+        ns, ne = mask_runs(act & ~speech & ~in_br)
     near = speech | in_br
     touch = np.array([bool(near[max(0, a - 1):min(n, b + 1)].any()) for a, b in zip(ns, ne)], dtype=bool)
     peak = np.array([float(ex[a:b].max()) for a, b in zip(ns, ne)]) if ns.size else np.zeros(0)
@@ -381,7 +503,7 @@ class _Ctx:
             self.audio = a.mean(axis=1) if a.ndim == 2 else a
         self.sr = feats.sr
         self.explain = explain
-        self.m = _acoustic(feats, prm)
+        self.m = _acoustic(feats, prm, project.speech_regions)
         self.lo, self.hi = project.window()
         dur = float(project.duration or feats.duration)
         if n_frames is None:
@@ -541,6 +663,12 @@ def _find_gap(m: _Map, prm: PlanParams, h: float, radius: float, lo: float = -_I
     return best
 
 
+def _unit_at(m: _Map, t: float) -> int | None:
+    """Index of the speech unit with t strictly inside, or None."""
+    k = int(np.searchsorted(m.us, t, side="right")) - 1
+    return k if k >= 0 and m.us[k] < t < m.ue[k] else None
+
+
 def _valley(m: _Map, lo: float, hi: float) -> tuple[float, float]:
     """Deepest point of the 3-frame smoothed speech-band level in [lo, hi]:
     (time, depth below the lower of the highest points on either side, dB)."""
@@ -619,6 +747,16 @@ def _analyse(ctx: _Ctx, bd: _Bd, pieces: list[tuple[float, float]], targets: dic
     hi_lim = ctx.hi if not hasR else _INF
     gL = _find_gap(m, prm, hL, rad) if hasL else None
     gR = _find_gap(m, prm, hR, rad) if hasR else None
+    if not words:
+        # a silence cut that starts (ends) inside a speech unit: the voice
+        # detector heard speech up to there, so the unit is kept whole (a word
+        # ending it missed); its division is the gap after (before) the unit
+        if hasL and (k := _unit_at(m, hL)) is not None:
+            g = _find_gap(m, prm, hL, rad, lo=float(m.ue[k]))
+            gL = gL if g is None else g
+        if hasR and (k := _unit_at(m, hR)) is not None:
+            g = _find_gap(m, prm, hR, rad, hi=float(m.us[k]))
+            gR = gR if g is None else g
     # the two divisions may not cross: a gap found for one side that lies on
     # the far side of the other hint serves both
     if hasL and hasR:
@@ -1087,23 +1225,29 @@ def _lattice(pref: float, origin: float, step: float, lo: float, hi: float, extr
     return np.arange(k0, k1 + 1)
 
 
+def _feasible(ks: np.ndarray, lo: int, hi: int | None, pref: float) -> np.ndarray:
+    """The lattice ks within [lo, hi]; if none is, the feasible values nearest
+    the preference (never a value far from both)."""
+    out = ks[ks >= lo]
+    if hi is not None:
+        out = out[out <= hi]
+    if out.size:
+        return out
+    kc = int(round(pref))
+    kc = max(kc, lo) if hi is None else min(max(kc, lo), hi)
+    return np.arange(max(lo, kc - 20), (kc + 20 if hi is None else min(hi, kc + 20)) + 1)
+
+
 def _solve_seam(ctx: _Ctx, pin: Fraction, L: _Side, R: _Side, n_max: int | None,
                 v_lo: int, v_hi: int | None) -> tuple[int, int, float]:
     """Left piece length n (timeline frames from p_in=pin), right first frame v,
     delta (s), minimising both sides' costs."""
     pin_f = float(pin)
-    ns = _lattice(L.pref, pin_f, ctx.sq_s, L.lo - ctx.D, L.hi + ctx.D, 1)
-    ns = ns[ns >= 1]
-    if n_max is not None:
-        ns = ns[ns <= max(n_max, 1)]
-    if ns.size == 0:
-        ns = np.array([1 if n_max is None else max(1, min(1, n_max))])
-    vs = _lattice(R.pref, 0.0, ctx.fd_s, R.lo - ctx.D, R.hi + ctx.D, 1)
-    vs = vs[vs >= v_lo]
-    if v_hi is not None:
-        vs = vs[vs <= max(v_hi, v_lo)]
-    if vs.size == 0:
-        vs = np.array([v_lo])
+    n_hi = None if n_max is None else max(n_max, 1)
+    ns = _feasible(_lattice(L.pref, pin_f, ctx.sq_s, L.lo - ctx.D, L.hi + ctx.D, 1), 1, n_hi,
+                   (L.pref - pin_f) / ctx.sq_s)
+    vs = _feasible(_lattice(R.pref, 0.0, ctx.fd_s, R.lo - ctx.D, R.hi + ctx.D, 1), v_lo,
+                   None if v_hi is None else max(v_hi, v_lo), R.pref / ctx.fd_s)
     PL = pin_f + ns * ctx.sq_s
     PR = vs * ctx.fd_s
     if ctx.D > 0:
@@ -1355,6 +1499,17 @@ class _ClipResult:
     targets: dict
 
 
+def _hollow(bds: list[_Bd], j: int) -> bool:
+    """Do the divisions on both sides of piece j leave it no speech: the kept
+    speech it would start with (left boundary's sB) lies after the kept speech
+    it would end with (right boundary's eA)?"""
+    left = next((bd for bd in bds if bd.rp == j), None)
+    right = next((bd for bd in bds if bd.lp == j), None)
+    if left is None or right is None or left.sB is None or right.eA is None:
+        return False
+    return right.eA < left.sB - 1e-9
+
+
 def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd: Fd | None,
           n_frames: int | None, audio: np.ndarray | None, adjust: dict | None,
           head_adj: SeamAdjust | None = None, tail_adj: SeamAdjust | None = None,
@@ -1378,27 +1533,36 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
     # padding at the clip's start and end, a few frames of picture before the
     # jump to the first word (or after the last one).
     sp = [ctx.piece_has_speech(s, e) for s, e in raw]
-    drop = [(not sp[i]) and (e - s) < prm.merge_nonspeech_max_s
-            and not ctx.pinned(s) and not ctx.pinned(e) for i, (s, e) in enumerate(raw)]
-    if len(raw) == 1 or all(drop):
-        drop = [False] * len(raw)
-    pieces = [p for p, d in zip(raw, drop) if not d]
-    speech_pieces = [s for s, d in zip(sp, drop) if not d]
-    # boundaries
-    bds: list[_Bd] = []
-    if pieces[0][0] > ctx.lo + prm.manual_tol_s:
-        bds.append(_Bd("head", ctx.lo, pieces[0][0], None, 0, adj=head_adj))
-    for j in range(len(pieces) - 1):
-        a, b = pieces[j][1], pieces[j + 1][0]
-        key = P.cut_key(ctx.clip_id, a, b)
-        adj = adjust.get(key)
-        if adj is not None:
-            used.add(key)
-        bds.append(_Bd("seam", a, b, j, j + 1, key=key, adj=adj))
-    if pieces[-1][1] < ctx.hi - prm.manual_tol_s:
-        bds.append(_Bd("tail", pieces[-1][1], ctx.hi, len(pieces) - 1, None, adj=tail_adj))
-    for bd in bds:
-        _analyse(ctx, bd, pieces, targets, speech_pieces)
+    for _ in range(len(raw) + 1):
+        drop = [(not sp[i]) and (e - s) < prm.merge_nonspeech_max_s
+                and not ctx.pinned(s) and not ctx.pinned(e) for i, (s, e) in enumerate(raw)]
+        if len(raw) == 1 or all(drop):
+            drop = [False] * len(raw)
+        kept_i = [i for i, d in enumerate(drop) if not d]
+        pieces = [raw[i] for i in kept_i]
+        speech_pieces = [sp[i] for i in kept_i]
+        # boundaries
+        bds: list[_Bd] = []
+        if pieces[0][0] > ctx.lo + prm.manual_tol_s:
+            bds.append(_Bd("head", ctx.lo, pieces[0][0], None, 0, adj=head_adj))
+        for j in range(len(pieces) - 1):
+            a, b = pieces[j][1], pieces[j + 1][0]
+            key = P.cut_key(ctx.clip_id, a, b)
+            adj = adjust.get(key)
+            if adj is not None:
+                used.add(key)
+            bds.append(_Bd("seam", a, b, j, j + 1, key=key, adj=adj))
+        if pieces[-1][1] < ctx.hi - prm.manual_tol_s:
+            bds.append(_Bd("tail", pieces[-1][1], ctx.hi, len(pieces) - 1, None, adj=tail_adj))
+        for bd in bds:
+            _analyse(ctx, bd, pieces, targets, speech_pieces)
+        # a piece whose speech all belongs to what is cut on either side (the
+        # kept speech would end before it starts) holds nothing to keep
+        hollow = [j for j in range(len(pieces)) if speech_pieces[j] and _hollow(bds, j)]
+        if not hollow:
+            break
+        for j in hollow:
+            sp[kept_i[j]] = False
 
     # ---- frames, left to right ----
     seams_bd = [bd for bd in bds if bd.kind == "seam"]
@@ -1649,9 +1813,9 @@ def plan_reel(clips: list[ClipInput], params: PlanParams, *,
     crossfade where material allows)."""
     adjust = adjust or {}
     if not clips:
-        return EditPlan([], [], {}, (1, 30), params, {"kinds": {k: 0 for k in P.SEAM_KINDS}, "n_review": 0,
-                                                       "removed_s": 0.0, "output_s": 0.0, "unused_adjust":
-                                                           sorted(adjust)})
+        return EditPlan([], [], {}, (1, 30), params, {
+            "kinds": {k: 0 for k in P.SEAM_KINDS}, "n_review": 0, "removed_s": 0.0, "output_s": 0.0,
+            "input_s": 0.0, "flags": {}, "clips": {}, "unused_adjust": sorted(adjust)})
     seq_fd = tuple(clips[0].fd)
     used: set = set()
     ids = [c.project.id for c in clips]

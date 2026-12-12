@@ -230,6 +230,28 @@ class SceneBuilder:
         env[-1] = 0.0
         return self._add(t0, sig, env, level_db, "breath", exhale=exhale)
 
+    def voiceless(self, t0: float, dur: float, *, level_db: float, attack: float = 0.004,
+                  hold: float = 0.0, fall_db: float = 30.0, vowel: str | None = None) -> Event:
+        """Breathy noise that ends a word: the aspiration after a final stop's
+        release, a devoiced final consonant, or (``vowel``) a whispered final
+        syllable (noise shaped by the vowel's formants). Breath-like in
+        spectrum, but loudest at its start: a raised-cosine ``attack``, a
+        ``hold``, then a dB-linear fall of ``fall_db`` to the end. Kind "ending"."""
+        sr = self.sr
+        n = int(dur * sr)
+        if vowel is None:
+            sig = _shaped_noise(self.rng, n, sr, 400, min(6500, sr / 2 - 300), -1.0,
+                                peaks=((1500, 1.5, 6), (3200, 2, 3)))
+        else:
+            f1, f2, f3 = VOWELS[vowel]
+            sig = _shaped_noise(self.rng, n, sr, 300, min(6000, sr / 2 - 300), -3.0,
+                                peaks=((f1, 4, 12), (f2, 5, 10), (f3, 6, 6)))
+        na, nh = int(attack * sr), int(hold * sr)
+        nf = max(1, n - na - nh)
+        env = np.concatenate([_raised(na), np.ones(nh), 10 ** (-fall_db * (np.arange(nf) + 1) / nf / 20)])[:n]
+        env[-1] = 0.0
+        return self._add(t0, sig, env, level_db, "ending", vowel=vowel)
+
     def click(self, t0: float, *, level_db: float, style: str = "single") -> Event:
         """Short transient(s): 'single' (~5 ms), 'smack' (2-3 within ~30 ms),
         'mouse' (two clicks ~40 ms apart). level_db is the RMS of the click body."""

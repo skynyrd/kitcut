@@ -119,6 +119,21 @@ class PlanParams:
     stop_gap_max_s: float = 0.15    # a short strong run starting this soon after speech is its final
     burst_max_s: float = 0.08       # stop burst (closure + release: kitap, evet, yok): it belongs to the
     burst_above_floor_db: float = 12.0  # word. Bursts are at most burst_max_s long and this far above the floor
+    ending_start_s: float = 0.030   # a longer sound starting that soon after a word is its ending (aspiration,
+    ending_start_db: float = 7.0    # devoiced or whispered final sound, breathy decay) when its first
+    ending_peak_db: float = 25.0    # ending_start_s are this far above the floor and at most ending_peak_db
+    #                                 below its own peak (a breath rises out of the floor); see breaths.loud_start
+    ending_rise_db: float = 12.0    # (measured from the foot of its first rise, after a closure or the
+    #                                 word's decay: at most this far below its peak)
+    ending_max_s: float = 0.45      # an ending is at most this long (of a longer sound, the part still above
+    #                                 tail_floor_db)
+    vad_pad_s: float = 0.03         # the voice detector's regions (speech_regions) carry this much padding ...
+    vad_inside_frac: float = 0.5    # ... a "breath" this much inside them (padding taken off) is speech: part of
+    #                                 the word within stop_gap_max_s of it (else a word of its own)
+    vad_touch_s: float = 0.04       # ... and one starting within stop_gap_max_s of a word's end that they still
+    #                                 cover for this long from its start (the word carries on into it)
+    vad_audible_db: float = 3.0     # inside them a word's end / start reaches out to the last / first frame
+    #                                 this far above the floor (a faint decay or onset the levels alone miss)
     transient_max_s: float = 0.06   # a non-speech, non-breath sound this short is a click / lip smack
     transient_above_floor_db: float = 9.0  # ... if it is this loud and does not touch speech or a breath
     # Where a cut may land

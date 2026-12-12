@@ -15,6 +15,15 @@ on a word through a shallow dip while being nearly as loud as speech (a coda
 ş, ç) is never a breath. "Speech" needs ≥ 30 ms of voicing (or speech-level
 loudness): noise alone reads as voiced in isolated frames.
 
+Nor is the end of a word: a sound that starts where a word ends (touching it,
+or after a stop closure of up to ``ENDING_CLOSURE_S``) and is loud from its
+first moment (``loud_start``) carries on from the word: the release and
+aspiration of a final k/t, a devoiced final consonant, a whispered final
+syllable, a vowel decaying through breathy voice. A breath rises out of the
+floor instead (an exhale after a word starts faint). Endings found this way
+count as part of the word for the next sound, so a chain of them (release,
+then aspiration) stays with the word.
+
 Times are seconds. ``Breath.start``/``end`` are generous on free sides (a cut
 outside them does not clip the breath); on a side that touches speech they mark
 the transition: the last moment before the speech rises (or the first after it
@@ -77,6 +86,28 @@ ATTACHED_PLATEAU_S = 0.08   # ... and only if it holds within 3 dB of its own
 EDGE_DB = 1.0               # free sides extend while excess ≥ this ...
 EDGE_PAD_S = 0.010          # ... plus this pad
 
+# Word endings (never breaths): a sound starting within a stop closure of word
+# material that starts loud. Where it starts is measured at its edge (where it
+# leaves the word, or rises out of the floor) and, when it touches the word,
+# also at the foot of its first rise (after a closure, or a valley in the word's
+# decay), where it must then reach its peak quickly. Of the 320 breaths found in
+# 338 recordings of read speech without this rule, it calls 72 of the 82 lying
+# mostly inside the voice detector's speech endings, and 16 of the other 238
+# (half of them partly inside its speech; the rest clicks and decays right after
+# a word); synthetic breaths: 0 of 299 (and all 48 faint exhales 20-120 ms after
+# a word are still found); synthetic aspirated final stops, devoiced final
+# consonants and whispered final syllables called breaths without it: 68 of 144,
+# with it: 0.
+ENDING_CLOSURE_S = 0.15     # a sound starting this soon after word material ...
+ENDING_REACH_S = 0.50       # (word material: speech, or audible frames leading back to
+ENDING_AUDIBLE_DB = 4.0     #  speech within this, at least this far above the floor) ...
+ENDING_START_S = 0.030      # ... whose first this long is, in the median, ...
+ENDING_START_DB = 7.0       # ... at least this far above the floor ...
+ENDING_PEAK_DB = 25.0       # ... and at most this far below its own peak (a breath
+#                             starting this far below its peak has a rise of its own)
+ENDING_RISE_DB = 12.0       # ... (from the foot of the first rise: at most this far)
+RISE_TOL_DB = 6.0           # level noise tolerated walking back down a sound's rise
+
 _FREE, _VALLEY, _SPEECH = 0, 1, 2  # what lies beyond a side of a candidate
 
 
@@ -99,8 +130,57 @@ def _median_smooth(v: np.ndarray, k: int) -> np.ndarray:
 
 def excess_db(f: Features) -> np.ndarray:
     """Per frame: max(level - floor, hf - hf_floor), median-smoothed (dB)."""
-    e = np.maximum(f.level_db - f.floor_db, f.hf_db - f.hf_floor_db).astype(np.float64)
-    return _median_smooth(e, EXCESS_SMOOTH_FRAMES)
+    return _median_smooth(_raw_excess(f), EXCESS_SMOOTH_FRAMES)
+
+
+def _raw_excess(f: Features) -> np.ndarray:
+    return np.maximum(f.level_db - f.floor_db, f.hf_db - f.hf_floor_db).astype(np.float64)
+
+
+def loud_start(ex: np.ndarray, i0: int, i1: int, hop: float, *, start_s: float = ENDING_START_S,
+               start_db: float = ENDING_START_DB, peak_db: float = ENDING_PEAK_DB) -> bool:
+    """Does the sound in frames [i0, i1) start loud? ``ex``: per-frame dB above
+    the floor (louder band, not smoothed). Its first ``start_s`` must be, in the
+    median, at least ``start_db`` above the floor and at most ``peak_db`` below
+    the sound's own peak: it carries on at the level it starts with instead of
+    rising out of the floor like a breath."""
+    i0, i1 = max(i0, 0), min(i1, ex.size)
+    if i1 - i0 < 1:
+        return False
+    k = max(1, int(round(start_s / hop)))
+    first = float(np.median(ex[i0:min(i0 + k, i1)]))
+    return first >= start_db and float(ex[i0:i1].max()) - first <= peak_db
+
+
+def sound_edge(ex: np.ndarray, i: int, lo: int, hop: float) -> int:
+    """Where the sound around frame i leaves the floor, as a breath's free
+    side: walking back while ``ex`` (smoothed excess) ≥ EDGE_DB, then
+    EDGE_PAD_S earlier; never before frame ``lo``."""
+    lo = max(lo, 0)
+    j = min(i, ex.size)
+    while j > lo and ex[j - 1] >= EDGE_DB:
+        j -= 1
+    return max(lo, j - int(round(EDGE_PAD_S / hop)))
+
+
+def rise_foot(ex: np.ndarray, lo: int, i0: int, i1: int, hop: float) -> int:
+    """The foot of the first rise of the sound in frames [i0, i1): the lowest
+    point passed walking back from its loudest frame within a stop closure and
+    ENDING_START_S of i0, while ``ex`` stays ≥ EDGE_DB and within RISE_TOL_DB
+    of that lowest point (the walk ends on the floor, or climbing back up the
+    word's decay); never before frame ``lo``. ``ex``: excess per frame, not
+    smoothed (smoothing fills the short valley before a whispered syllable)."""
+    lo = max(lo, 0)
+    i1 = min(i1, ex.size)
+    if i1 <= i0:
+        return max(lo, min(i0, ex.size))
+    k = min(i1, i0 + int(round((ENDING_CLOSURE_S + ENDING_START_S) / hop)))
+    j = foot = i0 + int(np.argmax(ex[i0:k]))
+    while j > lo and ex[j - 1] >= EDGE_DB and ex[j - 1] <= ex[foot] + RISE_TOL_DB:
+        j -= 1
+        if ex[j] < ex[foot]:
+            foot = j
+    return foot
 
 
 def _soft(x: float, lo: float, hi: float) -> float:
@@ -147,6 +227,61 @@ class _Ctx:
             if s1 - s0 < keep:
                 voiced[s0:s1] = False
         self.speech = voiced | (self.lv >= f.speech_db - SPEECH_NEAR_DB)
+        self.raw = _raw_excess(f)
+        self.word = self.speech.copy()            # speech plus the word endings found so far
+        self.taken = np.zeros(f.n, dtype=bool)    # breaths found so far
+
+    def after_word(self, k: int) -> bool:
+        """Does frame k follow word material: walking back, word material is
+        reached through audible frames and quiet stretches (a stop closure) no
+        longer than ENDING_CLOSURE_S, within ENDING_REACH_S, without passing a
+        breath?"""
+        hop = self.f.hop_s
+        closure = int(round(ENDING_CLOSURE_S / hop))
+        quiet = 0
+        for i in range(k - 1, max(-1, k - 1 - int(round(ENDING_REACH_S / hop))), -1):
+            if self.word[i]:
+                return True
+            if self.taken[i]:
+                return False
+            if self.ex[i] >= ENDING_AUDIBLE_DB:
+                quiet = 0
+            else:
+                quiet += 1
+                if quiet > closure:
+                    return False
+        return False
+
+    def ending(self, br: Breath) -> bool:
+        """Is the would-be breath the end of the word before it?"""
+        f = self.f
+        i0, i1 = f.index(br.start), max(f.index(br.end), f.index(br.start) + 1)
+        if self.after_word(i0) and loud_start(self.raw, i0, i1, f.hop_s):
+            return True  # (a breath's start is its edge already)
+        if not br.touches_speech_before:
+            return False
+        # it starts where the word ends: the sound itself may start after a
+        # closure, or after a valley in the word's decay
+        j = rise_foot(self.raw, i0, i0, i1, f.hop_s)
+        return self.after_word(j) and loud_start(self.raw, j, i1, f.hop_s, peak_db=ENDING_RISE_DB)
+
+    def settle(self, br: Breath | None) -> Breath | None:
+        """Record a would-be breath as a breath or (returning None) as a word ending."""
+        if br is None:
+            return None
+        i0, i1 = _frames_in(self.f, br.start, br.end)
+        if self.ending(br):
+            self.word[i0:i1] = True
+            return None
+        self.taken[i0:i1] = True
+        return br
+
+
+def _frames_in(f: Features, t0: float, t1: float) -> tuple[int, int]:
+    """Frames whose centres lie in [t0, t1)."""
+    a = int(np.ceil(t0 / f.hop_s - 1e-9))
+    b = int(np.ceil(t1 / f.hop_s - 1e-9))
+    return max(a, 0), min(max(b, 0), f.n)
 
 
 def find_breaths(f: Features, t0: float | None = None, t1: float | None = None) -> list[Breath]:
@@ -164,11 +299,13 @@ def find_breaths(f: Features, t0: float | None = None, t1: float | None = None) 
     on = _fill_gaps(c.ex[a:b] >= CAND_ON_DB, int(round(CAND_BRIDGE_S / f.hop_s)))
     cand = _hysteresis(on, c.ex[a:b] >= CAND_TRIGGER_DB)
     rs, re_ = mask_runs(cand)
-    lo_i, hi_i = f.index(t0), f.index(t1)
+    hi_i = f.index(t1)
     out: list[Breath] = []
     for r0, r1 in zip(rs + a, re_ + a):
-        if r1 <= lo_i or r0 > hi_i:
-            continue
+        if r0 > hi_i:
+            break
+        # regions before the window are examined too: an ending found there
+        # makes the next sound an ending as well
         for br in _region(c, int(r0), int(r1)):
             if br.end > t0 and br.start < t1:
                 out.append(br)
@@ -190,7 +327,7 @@ def _region(c: _Ctx, r0: int, r1: int) -> list[Breath]:
                 continue
             b0 = _after_valley(c, lval) if lval >= 0 else u0
             b1 = _before_rise(c, rval, u1) if rval >= 0 else u1
-            found.append(_judge(c, u0, u1, b0, b1, left, right))
+            found.append(c.settle(_judge(c, u0, u1, b0, b1, left, right)))
             continue
         # A speech bump: an unvoiced lead-in / tail with no valley may still be
         # a breath glued to the speech; cut it at the knee of its plateau.
@@ -203,7 +340,7 @@ def _region(c: _Ctx, r0: int, r1: int) -> list[Breath]:
             while b1 - 1 > u0 and c.ratio[b1 - 1] >= SIBILANT_RATIO_DB:
                 b1 -= 1  # a sibilant onset belongs to the word
             b0 = _after_valley(c, lval) if lval >= 0 else u0
-            found.append(_judge(c, u0, b1, b0, b1, left, _SPEECH, knee=True))
+            found.append(c.settle(_judge(c, u0, b1, b0, b1, left, _SPEECH, knee=True)))
         if (u1 - 1 - last) * c.f.hop_s >= ATTACHED_MIN_S:
             plat = float(np.median(c.ex[last + 1:u1]))
             low = np.flatnonzero(c.ex[last + 1:u1] <= plat + KNEE_DB)
@@ -211,7 +348,7 @@ def _region(c: _Ctx, r0: int, r1: int) -> list[Breath]:
             while b0 + 1 < u1 and c.ratio[b0] >= SIBILANT_RATIO_DB:
                 b0 += 1  # a sibilant word ending belongs to the word
             b1 = _before_rise(c, rval, u1) if rval >= 0 else u1
-            found.append(_judge(c, b0, u1, b0, b1, _SPEECH, right, knee=True))
+            found.append(c.settle(_judge(c, b0, u1, b0, b1, _SPEECH, right, knee=True)))
     return [br for br in found if br is not None]
 
 

@@ -193,3 +193,6 @@ def test_reel_of_one_and_of_none():
     assert all(m.kind != "junction" for m in plan.seams)
     empty = PL.plan_reel([], P.PlanParams())
     assert empty.segments == [] and empty.seams == []
+    # an empty plan's statistics carry the keys of any other plan
+    assert set(empty.stats) == set(plan.stats)
+    assert empty.stats["input_s"] == empty.stats["output_s"] == 0.0 and empty.stats["clips"] == {}
