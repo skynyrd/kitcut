@@ -339,6 +339,18 @@ class TestSeamAdjust:
         assert body["stats"]["adjusted"] == 1 and body["tag"] != plan["tag"]
         assert storage.load_reel(REEL).seam_adjust == {seam["key"]: now["adjust"]}
 
+    @pytest.mark.parametrize("bad", ["NaN", "Infinity"])
+    def test_a_pause_must_be_a_number(self, world, bad):
+        c = world.client
+        plan = world.plan()
+        key = self.seam(plan)["key"]
+        r = c.put(f"/api/reels/{REEL}/plan/seams", content='{"key": "%s", "pause": %s}' % (key, bad),
+                  headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and "number of seconds" in r.json()["detail"]
+        with pytest.raises(planning.PlanError, match="number of seconds"):
+            planning.adjust_seam(REEL, key, {"pause": float(bad.replace("Infinity", "inf"))})
+        assert storage.load_reel(REEL).seam_adjust == {} and world.plan()["tag"] == plan["tag"]
+
     def test_changes_add_up_and_can_be_taken_back(self, world):
         c = world.client
         plan = world.plan()
@@ -567,6 +579,22 @@ class TestUnplugged:
         assert world.plan()["sound"]["quality"] == "full"
         r = world.client.get(draft["sound"]["url"], headers={"Range": "bytes=1000-1999"})
         assert r.status_code == 206 and r.content == body[1000:2000]
+
+
+class TestSoundLeftovers:
+    def test_startup_clears_half_written_and_unused_sound_only(self, world):
+        world.plan()
+        settle(world)  # both clips decoded
+        folder = planning.sound_dir()
+        kept = sorted(f.name for f in folder.iterdir())
+        assert len(kept) == 2
+        (folder / ".0123456789abcdef0123.wav.4242.part").write_bytes(b"half")
+        (folder / "0123456789abcdef0123.wav").write_bytes(b"of a clip that is gone")
+        world.unplug()  # originals that are away are still in use
+        planning.clear_leftovers()
+        assert sorted(f.name for f in folder.iterdir()) == kept
+        world.replug()
+        assert world.plan()["sound"]["quality"] == "full"
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import threading
@@ -198,7 +199,9 @@ def asset_thumb_path(asset_id: str) -> Path:
 
 def save_asset(asset: LibraryAsset) -> None:
     ensure_asset_dir(asset.id)
-    asset_json_path(asset.id).write_text(asset.model_dump_json(indent=2))
+    # atomic: the drop-folder scan and use counts write assets while the
+    # library is being listed
+    _write_atomic(asset_json_path(asset.id), asset.model_dump_json(indent=2))
 
 
 def load_asset(asset_id: str) -> LibraryAsset | None:
@@ -230,6 +233,40 @@ def delete_asset(asset_id: str) -> None:
     d = asset_dir(asset_id)
     if d.exists():
         shutil.rmtree(d)
+
+
+# The library's own settings and drop-folder bookkeeping are files (not
+# folders) in LIBRARY_DIR, so `list_library` never takes them for assets.
+
+
+def library_settings_path() -> Path:
+    """The library's settings (the chosen drop folder)."""
+    return LIBRARY_DIR / "settings.json"
+
+
+def dropfolder_state_path() -> Path:
+    """What the drop-folder scans have seen: file sizes and times, results."""
+    return LIBRARY_DIR / "dropfolder.json"
+
+
+def library_incoming_dir() -> Path:
+    """Where downloads are written before they join the library (a hidden
+    folder, so it is never listed as an asset)."""
+    return LIBRARY_DIR / ".incoming"
+
+
+def save_library_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def load_library_json(path: Path) -> dict:
+    """The stored dict, or {} when the file is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def delete_reel(reel_id: str) -> None:

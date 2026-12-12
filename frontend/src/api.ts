@@ -438,7 +438,9 @@ export function reelFcpxmlUrl(id: string): string {
 
 // ---- Library: named reusable snippets (upload once, drop into any reel) ----
 
-export type AssetKind = 'video' | 'audio'
+// image: a still picture; gif: an animated picture without sound that loops
+// (`duration` is one pass)
+export type AssetKind = 'video' | 'audio' | 'image' | 'gif'
 
 export interface LibraryAsset {
   id: string
@@ -451,6 +453,15 @@ export interface LibraryAsset {
   audio_rate: number | null
   source_filename: string
   created_at: number
+  has_audio?: boolean
+  tags?: string[]
+  favorite?: boolean
+  use_count?: number
+  last_used?: number | null
+  origin?: AssetOrigin
+  trim_in?: number // default trim, seconds of the file
+  trim_out?: number | null // null: to the end
+  fingerprint?: string | null
 }
 
 export async function listLibrary(): Promise<LibraryAsset[]> {
@@ -538,6 +549,231 @@ export function libraryThumbUrl(id: string): string {
 
 export function libraryMediaUrl(id: string): string {
   return `/api/library/${id}/media`
+}
+
+export interface AssetOrigin {
+  type: 'upload' | 'folder' | 'link'
+  path: string | null // folder: the file it was copied from
+  url: string | null // link: the address it was downloaded from
+  title: string | null // link: the page's title
+}
+
+export type LibrarySort = 'recent' | 'used' | 'name' | 'added'
+
+export interface LibraryQuery {
+  q?: string // words in the name or tags (case, Turkish i forms and accents ignored)
+  kind?: AssetKind
+  tag?: string // several: comma-separated, all must be there
+  favorite?: boolean
+  sort?: LibrarySort
+}
+
+/** Detail of a failed request: the server's own message when it sent one. */
+async function failure(res: Response, what: string): Promise<Error> {
+  let detail = `${what} failed: ${res.status}`
+  try {
+    const d = (await res.json()).detail
+    if (d != null) detail = typeof d === 'string' ? d : JSON.stringify(d)
+  } catch {
+    /* keep the status */
+  }
+  return new Error(detail)
+}
+
+/** The library, searched / filtered / sorted on the server. */
+export async function queryLibrary(query: LibraryQuery = {}): Promise<LibraryAsset[]> {
+  const params = new URLSearchParams()
+  if (query.q?.trim()) params.set('q', query.q.trim())
+  if (query.kind) params.set('kind', query.kind)
+  if (query.tag) params.set('tag', query.tag)
+  if (query.favorite != null) params.set('favorite', String(query.favorite))
+  if (query.sort) params.set('sort', query.sort)
+  const qs = params.toString()
+  const res = await fetch(`/api/library${qs ? `?${qs}` : ''}`)
+  if (!res.ok) throw await failure(res, 'list library')
+  return res.json()
+}
+
+export interface AssetChanges {
+  name?: string
+  tags?: string[]
+  favorite?: boolean
+  trim_in?: number | null // null: the start of the file
+  trim_out?: number | null // null: the end of the file
+}
+
+/** Change an asset's name, tags, favourite or default trim (only what is sent). */
+export async function updateLibraryAsset(id: string, changes: AssetChanges): Promise<LibraryAsset> {
+  const res = await fetch(`/api/library/${id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })
+  if (!res.ok) throw await failure(res, 'change asset')
+  return res.json()
+}
+
+export interface TagCount {
+  tag: string
+  count: number
+}
+
+export async function getLibraryTags(): Promise<TagCount[]> {
+  const res = await fetch('/api/library/tags')
+  if (!res.ok) throw await failure(res, 'list tags')
+  return res.json()
+}
+
+export interface DropScan {
+  at: number
+  imported: { path: string; id: string; name: string }[]
+  duplicates: { path: string; id: string }[] // already in the library
+  failed: { path: string; reason: string }[]
+  pending: string[] // still being written
+  more: boolean // stopped early: scan again for the rest
+  error: string | null
+}
+
+export interface DropFolder {
+  path: string
+  default_path: string
+  is_default: boolean
+  exists: boolean
+  files: number // files of the folder that are in the library
+  pending: string[]
+  unreadable: { path: string; reason: string }[]
+  last_scan: DropScan | null
+  last_change: DropScan | null // the last scan that found something
+  revision: number // goes up whenever a scan imported something
+  scanning: boolean
+  scan?: DropScan // the answer to "scan now"
+}
+
+/** The drop folder (the default one is created the first time it is asked for). */
+export async function getDropFolder(): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder')
+  if (!res.ok) throw await failure(res, 'drop folder')
+  return res.json()
+}
+
+/** Choose the drop folder; null goes back to the default. */
+export async function setDropFolder(path: string | null): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  })
+  if (!res.ok) throw await failure(res, 'choose drop folder')
+  return res.json()
+}
+
+export async function scanDropFolder(): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder/scan', { method: 'POST' })
+  if (!res.ok) throw await failure(res, 'scan drop folder')
+  return res.json()
+}
+
+export interface LinkImportRequest {
+  url: string
+  name?: string
+  tags?: string[]
+  start?: number | null // seconds; with `end`, only that part is taken
+  end?: number | null
+}
+
+/** Start downloading a link into the library: a job (watch it with
+ *  `watchJob`; its final event's `detail.asset` is the new asset). */
+export async function importLink(req: LinkImportRequest): Promise<{ job_id: string }> {
+  const res = await fetch('/api/library/import-link', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  })
+  if (!res.ok) throw await failure(res, 'import link')
+  return res.json()
+}
+
+export interface JobSnapshot<D = unknown> extends JobEvent {
+  detail?: D
+}
+
+export async function getJob<D = unknown>(jobId: string): Promise<JobSnapshot<D>> {
+  const res = await fetch(`/api/jobs/${jobId}`)
+  if (!res.ok) throw await failure(res, 'job')
+  return res.json()
+}
+
+// ---- Overlays: library assets shown over a clip of a reel ----
+
+export interface ReelOverlay {
+  id: string
+  asset_id: string
+  clip_id: string // the clip it is attached to
+  at: number // source seconds of that clip where it starts
+  duration: number | null // null: the asset's own trimmed length (still images: 3 s)
+  asset_in: number | null // where in the asset it starts; null: the asset's trim_in
+  mode: 'over' | 'full' // in a box over the picture | covering the whole picture
+  x: number // centre of the box, fractions of the frame
+  y: number
+  w: number // box width, fraction of the frame width
+  volume: number // the asset's own sound; 0 = silent
+  duck_db: number // lower the speaker by this much while it plays
+  loop: boolean
+}
+
+// the reel detail carries its overlays
+export interface Reel {
+  overlays?: ReelOverlay[]
+}
+
+export interface ListedOverlay extends ReelOverlay {
+  asset_name: string | null
+  asset_kind: AssetKind | null
+  resolved: { asset_in: number; duration: number } // defaults filled in
+}
+
+export interface OverlaysAnswer {
+  overlays: ListedOverlay[]
+  overlay?: ReelOverlay
+}
+
+export async function listOverlays(reelId: string): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays`)
+  if (!res.ok) throw await failure(res, 'list overlays')
+  return res.json()
+}
+
+export async function createOverlay(
+  reelId: string,
+  overlay: Pick<ReelOverlay, 'asset_id' | 'clip_id' | 'at'> & Partial<Omit<ReelOverlay, 'id'>>,
+): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(overlay),
+  })
+  if (!res.ok) throw await failure(res, 'add overlay')
+  return res.json()
+}
+
+export async function updateOverlay(
+  reelId: string,
+  overlayId: string,
+  changes: Partial<Omit<ReelOverlay, 'id'>>,
+): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays/${overlayId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })
+  if (!res.ok) throw await failure(res, 'change overlay')
+  return res.json()
+}
+
+export async function deleteOverlay(reelId: string, overlayId: string): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays/${overlayId}`, { method: 'DELETE' })
+  if (!res.ok) throw await failure(res, 'delete overlay')
+  return res.json()
 }
 
 /** Concatenated audio of the reel (one continuous WAV). `v` is a cache-busting

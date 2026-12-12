@@ -9,3 +9,4 @@ mlx-whisper  # Apple-GPU ASR (phase 10); app falls back to faster-whisper withou
 certifi
 pytest
 httpx
+yt-dlp  # library: import from video-site links (direct media links need nothing)

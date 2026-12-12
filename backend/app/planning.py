@@ -24,6 +24,7 @@ frame), "output" seconds are the finished video's.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import struct
@@ -357,6 +358,8 @@ def adjust_seam(reel_id: str, key: str, changes: dict | None) -> Reel:
         merged = {**reel.seam_adjust.get(key, {}), **changes}
         ad = P.SeamAdjust.from_dict(merged)
         if ad.pause is not None:
+            if not math.isfinite(float(ad.pause)):
+                raise PlanError("the pause must be a number of seconds")
             ad.pause = min(max(0.0, float(ad.pause)), MAX_ADJUST_PAUSE_S)
         ad.left_frames = max(-MAX_ADJUST_FRAMES, min(MAX_ADJUST_FRAMES, ad.left_frames))
         ad.right_frames = max(-MAX_ADJUST_FRAMES, min(MAX_ADJUST_FRAMES, ad.right_frames))
@@ -383,6 +386,26 @@ def render_wav_path(source: Path) -> Path:
     share it, and it is still found when the original's drive is unplugged."""
     real = os.path.realpath(source)
     return sound_dir() / (hashlib.sha1(real.encode("utf-8", "surrogateescape")).hexdigest()[:20] + ".wav")
+
+
+def clear_leftovers() -> None:
+    """Remove decoded sound that was left half-written, and decoded sound no
+    clip uses any more (called at startup, when nothing is being decoded)."""
+    folder = sound_dir()
+    if not folder.is_dir():
+        return
+    wanted = set()
+    for p in storage.list_projects():
+        src = storage.find_source(p.id)
+        if src is not None:
+            wanted.add(render_wav_path(src).name)
+    for f in folder.iterdir():
+        half_written = f.name.startswith(".") and f.name.endswith(".part")
+        if half_written or (f.suffix == ".wav" and f.name not in wanted):
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 _decode_locks: dict[str, threading.Lock] = {}

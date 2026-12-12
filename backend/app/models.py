@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from pydantic import model_validator
 
 
 class Word(BaseModel):
@@ -86,6 +87,20 @@ class ProjectStatus(str, Enum):
 class AssetKind(str, Enum):
     video = "video"
     audio = "audio"
+    # a still picture (PNG, JPEG, WebP, a one-frame GIF): no length, no sound
+    image = "image"
+    # an animated picture (GIF, animated PNG or WebP): no sound, `duration` is
+    # one pass through its frames, and it plays on repeat unless told otherwise
+    gif = "gif"
+
+
+class AssetOrigin(BaseModel):
+    """Where a library asset came from."""
+
+    type: Literal["upload", "folder", "link"] = "upload"
+    path: str | None = None  # folder: the file in the drop folder it was copied from
+    url: str | None = None  # link: the address it was downloaded from
+    title: str | None = None  # link: the title of the page (when the site gives one)
 
 
 class LibraryAsset(BaseModel):
@@ -103,6 +118,25 @@ class LibraryAsset(BaseModel):
     audio_rate: int | None = None
     source_filename: str
     created_at: float = 0.0
+    has_audio: bool = False  # older assets: whether they have an audio rate
+    tags: list[str] = Field(default_factory=list)
+    favorite: bool = False
+    use_count: int = 0  # times inserted as a clip or put over a video
+    last_used: float | None = None  # epoch seconds of the last use
+    origin: AssetOrigin = Field(default_factory=AssetOrigin)
+    # default trim in seconds of the file: every use starts from this part
+    trim_in: float = 0.0
+    trim_out: float | None = None  # None = to the end
+    # recognises the same file when it comes in again (see library.fingerprint)
+    fingerprint: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _older_asset_files(cls, data):
+        # assets stored before `has_audio` existed: an audio rate means sound
+        if isinstance(data, dict) and "has_audio" not in data:
+            data = {**data, "has_audio": data.get("audio_rate") is not None}
+        return data
 
 
 class Project(BaseModel):
@@ -185,6 +219,24 @@ class PlanSettings(BaseModel):
     breaths: Literal["remove", "keep"] = "remove"  # breaths in the pauses at cuts
 
 
+class ReelOverlay(BaseModel):
+    """A library asset shown over a clip of a reel (see `overlays.py`)."""
+
+    id: str
+    asset_id: str
+    clip_id: str                  # the clip it is attached to
+    at: float                     # source seconds of that clip where it starts (so it moves with the cut)
+    duration: float | None = None # seconds shown; None: the asset's own trimmed length (still images: 3 s)
+    asset_in: float | None = None # where in the asset it starts; None: the asset's trim_in
+    mode: Literal["over", "full"] = "over"   # in a box over the picture | covering the whole picture
+    x: float = 0.5                # centre of the box, fractions of the frame (0..1)
+    y: float = 0.5
+    w: float = 0.4                # width of the box as a fraction of the frame width
+    volume: float = 1.0           # the asset's own sound; 0 = silent
+    duck_db: float = 0.0          # lower the speaker's sound by this much while it plays
+    loop: bool = False
+
+
 class Reel(BaseModel):
     """An ordered collection of clips (Projects) edited and exported together.
 
@@ -207,3 +259,6 @@ class Reel(BaseModel):
     # what the user changed about single cuts after hearing them, by the cut's
     # key (`engine.plan.Seam.key`): `engine.plan.SeamAdjust` fields
     seam_adjust: dict[str, dict] = Field(default_factory=dict)
+    # library assets shown over the clips (kept in step with splits, merges
+    # and removed clips by `overlays.py`)
+    overlays: list[ReelOverlay] = Field(default_factory=list)

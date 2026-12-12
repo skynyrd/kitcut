@@ -32,6 +32,7 @@
   padding: 14px;
   border: 1px solid #8884;
   border-radius: 10px;
+  box-sizing: border-box; /* the padding counts: the whole panel fits the window */
   max-height: calc(100vh - 24px);
 }
 

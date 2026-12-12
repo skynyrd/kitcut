@@ -7,7 +7,6 @@ import re
 import shutil
 import subprocess
 import threading
-import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -30,6 +29,8 @@ from . import autoclean, llm
 from . import cuts as cutlib
 from . import downloads, fcpxml, ffmpeg_utils, peaks, storage, vad
 from . import ingest, localonly, pipeline, sources, webui
+from . import dropfolder, library, library_api, linkimport, overlays
+from . import plan_api, planning, proofread_api, subtitles_api
 from .jobs import jobs
 from .models import (
     AssetKind,
@@ -51,13 +52,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(localonly.LocalOnly)  # outermost: other sites' requests end here
-app.include_router(__import__(f"{__package__}.subtitles_api", fromlist=["router"]).router)  # /api/reels/{id}/subtitles...
+app.include_router(subtitles_api.router)  # /api/reels/{id}/subtitles...
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     jobs.bind_loop()
     pipeline.recover_interrupted()  # clips a crash left mid-transcription
+    linkimport.clear_leftovers()  # downloads a stopped server left half-done
+    planning.clear_leftovers()  # half-written and no longer used decoded sound
 
 
 def _ffmpeg_version() -> str | None:
@@ -436,6 +439,7 @@ def remove_reel_video(reel_id: str, clip_id: str, delete_media: bool = False) ->
     if clip_id not in reel.clip_ids:
         raise HTTPException(status_code=404, detail="clip not in reel")
     reel.clip_ids = [c for c in reel.clip_ids if c != clip_id]
+    overlays.on_clip_removed(reel, clip_id)  # its overlays go with it
     storage.save_reel(reel)
     if delete_media:
         storage.delete_project(clip_id, keep_uploads=_source_shared(clip_id))
@@ -580,6 +584,7 @@ def split_clip(project_id: str, body: SplitRequest) -> dict:
     storage.save_project(twin)
 
     reel.clip_ids.insert(reel.clip_ids.index(project.id) + 1, twin.id)
+    overlays.on_split(reel, project.id, twin.id, body.t)  # overlays from t on: second half
     storage.save_reel(reel)
     return _reel_detail(reel)
 
@@ -631,12 +636,16 @@ def merge_clips(reel_id: str, body: MergeRequest) -> dict:
     storage.save_project(left)
 
     reel.clip_ids.remove(right.id)
+    overlays.on_merge(reel, left.id, right.id)  # the right half's overlays come back
     storage.save_reel(reel)
     storage.delete_project(right.id)  # rmtree only unlinks the twin's symlinks
     return _reel_detail(reel)
 
 
 # ---- Library: named reusable snippets (upload once, drop into any reel) ----
+
+# kinds, search and edits (library.py), the drop folder (dropfolder.py), link
+# imports and the overlays on reels (overlays.py, library_api.py)
 
 
 def _require_asset(asset_id: str) -> LibraryAsset:
@@ -648,43 +657,18 @@ def _require_asset(asset_id: str) -> LibraryAsset:
 
 def _create_library_asset(file: UploadFile) -> LibraryAsset:
     """Copy an upload into the library (a library must survive the original
-    moving — unlike reel uploads, which symlink), probe it, thumb it."""
-    asset_id = "asset_" + uuid.uuid4().hex[:10]
+    moving — unlike reel uploads, which symlink), probe it, thumb it. The
+    kind (video, audio, image, gif) comes from the content, see library.py."""
+    asset_id = library.new_asset_id()
     storage.ensure_asset_dir(asset_id)
     suffix = Path(file.filename or "").suffix or ".mp4"
     dst = storage.asset_source_path(asset_id, suffix)
     with dst.open("wb") as out:
         shutil.copyfileobj(file.file, out)
-
     try:
-        meta = ffmpeg_utils.probe(dst)
-    except ffmpeg_utils.FFmpegError as exc:
-        storage.delete_asset(asset_id)
+        return library.register(asset_id, dst, name=Path(file.filename or asset_id).stem or asset_id)
+    except library.MediaError as exc:  # the asset's folder is already removed
         raise HTTPException(status_code=400, detail=f"could not read media: {exc}")
-
-    kind = AssetKind.video if meta["width"] is not None else AssetKind.audio
-    asset = LibraryAsset(
-        id=asset_id,
-        name=Path(file.filename or asset_id).stem or asset_id,
-        kind=kind,
-        duration=meta["duration"],
-        width=meta["width"],
-        height=meta["height"],
-        fps=meta["fps"],
-        audio_rate=meta.get("audio_rate"),
-        source_filename=dst.name,
-        created_at=time.time(),
-    )
-    storage.save_asset(asset)
-
-    if kind == AssetKind.video:
-        try:
-            ffmpeg_utils.extract_thumb(
-                dst, storage.asset_thumb_path(asset_id), (meta["duration"] or 0.0) * 0.25
-            )
-        except Exception:  # noqa: BLE001 - thumbnail is cosmetic, never fatal
-            pass
-    return asset
 
 
 def _asset_reel_refs(asset_id: str) -> list[str]:
@@ -701,8 +685,20 @@ def _asset_reel_refs(asset_id: str) -> list[str]:
 
 
 @app.get("/api/library")
-def list_library() -> list[LibraryAsset]:
-    return storage.list_library()
+def list_library(
+    q: str | None = None,
+    kind: AssetKind | None = None,
+    tag: str | None = None,
+    favorite: bool | None = None,
+    sort: Literal["recent", "used", "name", "added"] | None = None,
+) -> list[LibraryAsset]:
+    """Every asset, oldest first; or those matching `q` (words in the name or
+    tags; case, Turkish i forms and accents ignored), `kind`, `tag` (several:
+    comma-separated, all must be there) and `favorite`, in `sort` order (see
+    `library.query`). New files in the drop folder are picked up first (at
+    most every few seconds)."""
+    dropfolder.scan_if_due()
+    return library.query(q=q, kind=kind, tag=tag, favorite=favorite, sort=sort)
 
 
 @app.post("/api/library")
@@ -716,21 +712,25 @@ class AssetRename(BaseModel):
 
 @app.put("/api/library/{asset_id}/name")
 def rename_library_asset(asset_id: str, body: AssetRename) -> LibraryAsset:
-    asset = _require_asset(asset_id)
-    asset.name = body.name.strip() or asset.name
-    storage.save_asset(asset)
+    asset = library.update(asset_id, {"name": body.name})  # PUT /api/library/{id} changes more
+    if asset is None:
+        raise HTTPException(status_code=404, detail="asset not found")
     return asset
 
 
 @app.delete("/api/library/{asset_id}")
 def delete_library_asset(asset_id: str) -> dict:
     """Refused while any reel still uses the asset (its clips symlink the
-    library copy) — the error lists those reels so the user can unpick them."""
+    library copy, or an overlay shows it) — the error lists those reels and
+    how they use it, so the user can unpick them."""
     _require_asset(asset_id)
     refs = _asset_reel_refs(asset_id)
-    if refs:
+    over = overlays.reels_using(asset_id)
+    if refs or over:
+        uses = [f"{n} (as a clip{' and over the video' if n in over else ''})" for n in refs]
+        uses += [f"{n} (over the video)" for n in over if n not in refs]
         raise HTTPException(
-            status_code=409, detail=f"asset is in use by: {', '.join(refs)}"
+            status_code=409, detail=f"asset is in use by: {', '.join(uses)}"
         )
     storage.delete_asset(asset_id)
     return {"ok": True}
@@ -763,7 +763,8 @@ class InsertAsset(BaseModel):
 async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     """Insert a video asset into the reel as a normal clip (source symlinks the
     library copy). No transcription: status `transcribed` with zero segments, so
-    the timeline/export flow treats it as ready immediately."""
+    the timeline/export flow treats it as ready immediately. The clip starts
+    as the asset's default trim, and the asset counts one more use."""
     reel = _require_reel(reel_id)
     asset = _require_asset(body.asset_id)
     if asset.kind != AssetKind.video:
@@ -778,6 +779,7 @@ async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     clip.name = asset.name
     clip.asset_id = asset.id
     clip.status = ProjectStatus.transcribed
+    clip.src_in, clip.src_out = asset.trim_in, asset.trim_out
     storage.save_project(clip)
 
     # Eager audio extraction (it's a tiny file): the reel-audio concat stats every
@@ -792,7 +794,11 @@ async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     reel.clip_ids.insert(idx, clip.id)
     storage.save_reel(reel)
     _enqueue_proxy(clip.id)
+    library.mark_used(asset.id)
     return _reel_detail(reel)
+
+
+app.include_router(library_api.router)  # tags, drop folder, link import, asset edits, overlays
 
 
 @app.get("/api/projects/{project_id}")
@@ -1100,9 +1106,7 @@ def reject_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
     return {"result": autoclean.load_result(reel_id), "autoclean": outcome}
 
 
-from .proofread_api import router as proofread_router  # noqa: E402 - proofreading + glossary
-
-app.include_router(proofread_router)
+app.include_router(proofread_api.router)  # proofreading + glossary
 
 
 class TranscribeRequest(BaseModel):
@@ -1318,5 +1322,5 @@ async def ws_job(ws: WebSocket, job_id: str) -> None:
 # ---- folder ingest, reel processing pipeline, and the built web UI ----
 app.include_router(ingest.router)
 app.include_router(pipeline.router)
-app.include_router(__import__(f"{__package__}.plan_api", fromlist=["router"]).router)  # the edit plan, its sound, exports
+app.include_router(plan_api.router)  # the edit plan, its sound, exports
 webui.install(app)  # serves frontend/dist when built (one-server mode)
