@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { libraryMediaUrl, type AssetChanges, type LibraryAsset } from '../api'
+import { useMediaRef } from '../media'
 import { fmtClock, fmtDuration, KIND_LABEL, originText } from './libraryFormat'
 import { TagEditor } from './TagEditor'
 import { TrimBar } from './TrimBar'
@@ -25,6 +26,7 @@ export function LibraryInspector({ asset: a, knownTags, onChange, onInsert, onOv
   const [trim, setTrim] = useState<[number, number]>([a.trim_in ?? 0, a.trim_out ?? duration])
   const [now, setNow] = useState<number | null>(null)
   const media = useRef<HTMLVideoElement & HTMLAudioElement>(null)
+  const setMedia = useMediaRef(media) // a preview that is closed lets go of its download
   const trimRef = useRef(trim)
   trimRef.current = trim
   const stored = useRef(a) // the asset as the library last gave it
@@ -131,9 +133,9 @@ export function LibraryInspector({ asset: a, knownTags, onChange, onInsert, onOv
 
       <div className="lib-preview">
         {a.kind === 'video' && (
-          <video key={a.id} ref={media} src={mediaUrl} controls autoPlay playsInline {...loopTrim} />
+          <video key={a.id} ref={setMedia} src={mediaUrl} controls autoPlay playsInline {...loopTrim} />
         )}
-        {a.kind === 'audio' && <audio key={a.id} ref={media} src={mediaUrl} controls autoPlay {...loopTrim} />}
+        {a.kind === 'audio' && <audio key={a.id} ref={setMedia} src={mediaUrl} controls autoPlay {...loopTrim} />}
         {(a.kind === 'gif' || a.kind === 'image') && <img src={mediaUrl} alt={a.name} />}
       </div>
 

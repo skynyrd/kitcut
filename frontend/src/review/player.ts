@@ -25,6 +25,7 @@
  *
  *  No React here: the screen subscribes for the time (every animation frame,
  *  for direct DOM writes) and gets callbacks for the few changes it shows. */
+import { releaseMedia } from '../media'
 import type { ClipPicture, Plan } from './planApi'
 import { PlanTiming } from './timing'
 
@@ -136,8 +137,10 @@ export class ReviewPlayer {
     cancelAnimationFrame(this.raf)
     this.stopVfc()
     for (const f of this.off) f()
-    this.audio.pause()
-    for (const s of this.slots) s.el.pause()
+    // stopping is not enough: the sound and the pictures would keep their
+    // downloads (and the browser's few connections) long after the screen is left
+    releaseMedia(this.audio)
+    for (const s of this.slots) releaseMedia(s.el)
     this.listeners.clear()
   }
 

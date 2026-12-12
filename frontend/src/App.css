@@ -1307,16 +1307,6 @@ header {
   background: #5dff8f;
 }
 
-/* off-screen video preloaders (warm the cache for the current part) */
-.clip-preloaders {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-}
-
 /* sidebar page-group divider */
 .clip-section {
   list-style: none;

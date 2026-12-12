@@ -62,6 +62,7 @@ import { ReelTimeline } from './components/ReelTimeline'
 import { ReelTranscript } from './components/ReelTranscript'
 import { SilenceControls } from './components/SilenceControls'
 import { EditHistory, historyAction, isTypingTarget } from './editHistory'
+import { useMediaRef } from './media'
 import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
 import { busyClipIds, isRunning, stageTextById } from './processing'
 import { startReel } from './startReel'
@@ -187,6 +188,8 @@ function App() {
   const editLoadTimer = useRef<number | null>(null)
   const pendingScrubTimeRef = useRef<number | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  // a player that leaves the page (another clip, another screen) lets go of its download
+  const setVideo = useMediaRef(videoRef)
   const removesRef = useRef<[number, number][]>([])
   const previewRef = useRef(preview)
   previewRef.current = preview
@@ -1561,7 +1564,7 @@ function App() {
                   <section className="panel pane video-pane">
                     <div className="video-wrap">
                       <video
-                        ref={videoRef}
+                        ref={setVideo}
                         className="video"
                         controls
                         src={proxyUrl(activeId ?? project.id)}
@@ -1572,16 +1575,6 @@ function App() {
                         onEnded={onVideoEnded}
                       />
                       {activeSub && <div className="subtitle-overlay">{activeSub}</div>}
-                    </div>
-                    {/* Preload the rest of this part's clips so switching doesn't wait on
-                        the network — the main player gets them from cache on swap. Other
-                        parts cost nothing until you open them. */}
-                    <div className="clip-preloaders" aria-hidden="true">
-                      {pageClips
-                        .filter((c) => c.id !== activeId)
-                        .map((c) => (
-                          <video key={c.id} src={proxyUrl(c.id)} preload="auto" muted tabIndex={-1} />
-                        ))}
                     </div>
                     <label className="check inline cc-toggle">
                       <input

@@ -5,6 +5,7 @@
  *  picture. Elements exist only for overlays near the playhead; their time
  *  and visibility follow the player every frame by direct DOM writes. */
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { releaseWhenGone } from '../media'
 import type { PlanOverlay } from './planApi'
 import type { ReviewPlayer } from './player'
 import { assetTime, clampCentre, clampWidth, isShown, nearby, onFrame, overlayBox, speakerGain } from './overlayMath'
@@ -93,6 +94,16 @@ export function OverlayLayer({ player, overlays, selectedId, frameAspect, onSele
       }
     })
   }, [player])
+
+  // a video or sound whose overlay is no longer near the playhead (or the
+  // whole layer, when the screen is left) lets go of its download
+  const held = useMemo(() => ({ els: new Set<HTMLMediaElement>() }), [])
+  useEffect(() => {
+    const now = new Set(Array.from(layer.current?.querySelectorAll<HTMLMediaElement>('video, audio') ?? []))
+    for (const el of held.els) if (!now.has(el)) releaseWhenGone(el)
+    held.els = now
+  })
+  useEffect(() => () => held.els.forEach((el) => releaseWhenGone(el)), [held])
 
   // moving and resizing, in fractions of the frame. A press selects the
   // overlay, and the same press can go on to move it.

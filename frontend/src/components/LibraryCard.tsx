@@ -1,5 +1,6 @@
 import { memo, useState } from 'react'
 import { libraryMediaUrl, libraryThumbUrl, type LibraryAsset } from '../api'
+import { releaseOnUnmount } from '../media'
 import { fmtDuration, KIND_ICON, KIND_LABEL, trimmedLength } from './libraryFormat'
 
 /** MIME type prefix carrying an asset's kind while it is dragged
@@ -51,6 +52,7 @@ export const LibraryCard = memo(function LibraryCard({
   if (hovered && a.kind === 'video') {
     picture = (
       <video
+        ref={releaseOnUnmount}
         className="lib-thumb-media"
         src={`${libraryMediaUrl(a.id)}#t=${start},${end}`}
         autoPlay
