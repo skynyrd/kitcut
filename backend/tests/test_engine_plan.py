@@ -127,3 +127,27 @@ def test_plan_serialises_to_plain_data():
     assert d["segments"][1]["v_in"] == 90 and d["seams"][0]["kind"] == "pause"
     import json
     json.dumps(d)
+
+
+def test_cut_keys_identify_the_removal_not_the_settings():
+    assert P.cut_key("clipA", 12.3449, 13.0001) == "clipA:12345-13000"
+    assert P.cut_key("clipA", 12.3451, 13.0004) == P.cut_key("clipA", 12.345, 13.0)
+    assert P.cut_key("clipA", 12.345, 13.0) != P.cut_key("clipB", 12.345, 13.0)
+    assert P.cut_key("clipA", 12.345, 13.0) != P.cut_key("clipA", 12.345, 13.1)
+    assert P.junction_key("clipA", "clipB") == "clipA|clipB"
+    assert P.junction_key("clipA", "clipB") != P.junction_key("clipB", "clipA")
+
+
+def test_seam_adjust_round_trips_and_knows_when_it_is_empty():
+    assert P.SeamAdjust().is_empty()
+    adj = P.SeamAdjust(pause=0.25, left_frames=-2, right_frames=1, breaths="keep")
+    assert not adj.is_empty()
+    assert P.SeamAdjust.from_dict(adj.to_dict()) == adj
+    assert P.SeamAdjust.from_dict({}) == P.SeamAdjust()
+    assert not P.SeamAdjust(pause=0.0).is_empty()   # a pause of zero is a choice, not "nothing"
+
+
+def test_seam_key_is_part_of_the_serialised_plan():
+    seam = P.Seam(left=0, kind="pause", key=P.cut_key("c", 1.0, 2.0))
+    assert seam.to_dict()["key"] == "c:1000-2000"
+    assert P.Seam(left=0, kind="pause").key == ""

@@ -109,9 +109,34 @@ class Seam:
     left_text: str | None = None     # a few words of context for the review list
     right_text: str | None = None
     removed_text: str | None = None
+    key: str = ""                    # which cut this is (``cut_key`` / ``junction_key``): stable while the cut itself is unchanged
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass
+class SeamAdjust:
+    """What the user changed about one seam after hearing it (stored by ``Seam.key``).
+
+    The planner still places the seam itself and then applies these on top, so
+    an adjustment survives a change of feel or of any other planner setting."""
+
+    pause: float | None = None   # seconds: use this pause instead of the one derived from the speaker's rhythm
+    left_frames: int = 0         # move the end of the left piece by this many timeline frames (+ later, - earlier)
+    right_frames: int = 0        # move the start of the right piece by this many timeline frames (+ later, - earlier)
+    breaths: str | None = None   # "keep" | "remove": overrides PlanParams.breaths for this seam
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SeamAdjust":
+        return cls(pause=d.get("pause"), left_frames=int(d.get("left_frames", 0)),
+                   right_frames=int(d.get("right_frames", 0)), breaths=d.get("breaths"))
+
+    def is_empty(self) -> bool:
+        return self.pause is None and not self.left_frames and not self.right_frames and self.breaths is None
 
 
 @dataclass
@@ -158,6 +183,18 @@ def frame_s(fd: Fd) -> float:
 def frames_s(k: int, fd: Fd) -> float:
     """``k`` frames in seconds (exact to float precision)."""
     return float(Fraction(k * fd[0], fd[1]))
+
+
+def cut_key(clip_id: str, start: float, end: float) -> str:
+    """Identity of the cut that removed source seconds [start, end] of a clip, as
+    given to the planner (to the millisecond). The same removal gets the same
+    key whatever the planner's settings are."""
+    return f"{clip_id}:{int(round(start * 1000))}-{int(round(end * 1000))}"
+
+
+def junction_key(left_clip_id: str, right_clip_id: str) -> str:
+    """Identity of the join between two clips of a reel."""
+    return f"{left_clip_id}|{right_clip_id}"
 
 
 def p_in(seg: Segment, fd: Fd) -> float:
