@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import random
 import shutil
@@ -20,6 +21,7 @@ import threading
 import time
 import wave
 from collections import OrderedDict
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote, unquote, urlparse
@@ -28,7 +30,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ffmpeg_utils, plan_api, planning, sources, storage
+from app import ffmpeg_utils, plan_api, planning, sources, storage, subtitle_store
 from app import main as main_mod
 from app.engine import plan as P
 from app.engine import render
@@ -1231,6 +1233,226 @@ class TestRenderVideo:
         planning.clear_export_leftovers()
         assert sorted(f.name for f in folder.iterdir()) == sorted(kept)
         assert (world.exports / "a file, not a folder").exists()
+
+
+# ---------------------------------------------------------------------------
+# Subtitles: timed on the plan, written next to the exports, burned into the video
+# ---------------------------------------------------------------------------
+def speak_turkish(world, *more: str) -> None:
+    for cid in world.ids:
+        p = storage.load_project(cid)
+        p.language = "tr"
+        storage.save_project(p)
+    if more:
+        r = world.client.put(f"/api/reels/{REEL}/subtitles/settings", json={"languages": ["tr", *more]})
+        assert r.status_code == 200, r.text
+
+
+def build_subtitles(world) -> dict:
+    c = world.client
+    r = c.post(f"/api/reels/{REEL}/subtitles/build", json={"translate": False})
+    assert r.status_code == 200, r.text
+    t0 = time.time()
+    while time.time() - t0 < 30:
+        body = c.get(f"/api/reels/{REEL}/subtitles").json()
+        if body["job"] and body["job"]["id"] == r.json()["job_id"] and body["job"]["state"] in ("done", "error"):
+            assert body["job"]["state"] == "done", body["job"]
+            return body
+        time.sleep(0.02)
+    raise AssertionError("the subtitles were not built")
+
+
+def shown_from(plan: dict, clip_id: str, a: float, b: float) -> float | None:
+    """Where the first kept moment of source seconds [a, b) of a clip is in
+    the finished video (None: all of it is cut)."""
+    for piece in plan["pieces"]:
+        lo, hi = max(a, piece["src_start"]), min(b, piece["src_end"])
+        if piece["clip_id"] == clip_id and lo < hi:
+            return piece["out_start"] + (lo - piece["src_start"])
+    return None
+
+
+class TestSubtitlesOnThePlan:
+    FOLDER = TestRenderVideo.FOLDER
+
+    def first_words(self, plan: dict) -> list[tuple[dict, float]]:
+        """Every stored cue with the moment its first word starts in the finished video."""
+        out = []
+        for cue in subtitle_store.load(REEL)["source"]["cues"]:
+            cid, seg, idx = cue["refs"][0].split(":")
+            w = storage.load_project(cid).segments[int(seg)].words[int(idx)]
+            at = shown_from(plan, cid, w.start, w.end)
+            assert at is not None
+            out.append((cue, at))
+        return out
+
+    def test_cues_appear_with_their_words_in_the_finished_video(self, world):
+        speak_turkish(world)
+        subs = build_subtitles(world)
+        plan = world.plan()
+        assert subs["out_of_date"] == {"stale": False, "reasons": []}
+        assert subs["frame"] == plan["frame"]
+        tag = planning.subtitle_tag(REEL)
+        assert tag is not None and subtitle_store.load(REEL)["built_from"]["timeline"] == tag
+        fd = plan["frame"][0] / plan["frame"][1]
+        pairs = self.first_words(plan)
+        assert len(pairs) >= 6 and {c["refs"][0].split(":")[0] for c, _ in pairs} == set(world.ids)
+        prev_end, on_time = -1.0, 0
+        for cue, at in pairs:
+            assert 0 <= cue["start"] < cue["end"] <= plan["duration"] + 1e-6
+            if cue["start"] > prev_end + 2 * fd + 1e-6:  # not held back by the cue before it
+                # the first frame at or after 80 ms before its first word
+                assert cue["start"] == pytest.approx(math.ceil(max(0.0, at - 0.08) / fd - 1e-6) * fd, abs=fd + 1e-4)
+                on_time += 1
+            prev_end = cue["end"]
+        assert on_time >= 4
+        # the cut list's own layout would put the later cues somewhere else
+        subtitle_store.build_reel_subtitles(REEL, translate=False)
+        late = [abs(cue["start"] - at) for cue, at in self.first_words(plan)][-3:]
+        assert min(late) > 3 * fd
+
+    def test_a_changed_edit_marks_them_out_of_date_and_an_export_times_them_again(self, world):
+        c = world.client
+        speak_turkish(world)
+        build_subtitles(world)
+        before = c.get(f"/api/reels/{REEL}/subtitles/tr.srt")
+        assert "x-subtitles-out-of-date" not in before.headers
+        r = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"})
+        assert r.status_code == 200, r.text
+        assert c.get(f"/api/reels/{REEL}/subtitles").json()["out_of_date"] == {
+            "stale": True, "reasons": ["the edit changed"]}
+        assert c.get(f"/api/reels/{REEL}/subtitles/tr.srt").headers["x-subtitles-out-of-date"] == "1"
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={}).json())
+        assert job["state"] == "done", job["error"]
+        folder = world.exports / self.FOLDER
+        srt = folder / f"{self.FOLDER}.tr.srt"
+        assert job["result"]["subtitles"] == [{"lang": "tr", "name": "Turkish", "path": str(srt)}]
+        assert sorted(f.suffix for f in folder.iterdir()) == [".fcpxml", ".srt", ".wav"]
+        # timed again, on the edit as it is now, and kept
+        now = c.get(f"/api/reels/{REEL}/subtitles").json()
+        assert now["out_of_date"] == {"stale": False, "reasons": []}
+        after = c.get(f"/api/reels/{REEL}/subtitles/tr.srt")
+        assert "x-subtitles-out-of-date" not in after.headers
+        assert srt.read_text(encoding="utf-8") == after.text != before.text
+        assert after.text.count(" --> ") == len(now["tracks"]["tr"]["cues"]) > 0
+        plan = world.plan()
+        fd = plan["frame"][0] / plan["frame"][1]
+        cue, at = self.first_words(plan)[0]
+        assert cue["start"] == pytest.approx(math.ceil(max(0.0, at - 0.08) / fd - 1e-6) * fd, abs=fd + 1e-4)
+
+    def test_an_export_laid_out_differently_gets_its_own_timing(self, world):
+        c = world.client
+        speak_turkish(world)
+        build_subtitles(world)
+        stored = c.get(f"/api/reels/{REEL}/subtitles/tr.srt").text
+        # the clips' own sound in Final Cut: every cut on a whole frame, so pieces start and end elsewhere
+        own = planning.build(REEL, subframe_audio=False)
+        assert planning.subtitle_timeline(own).tag != planning.subtitle_tag(REEL)
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips"}).json())
+        assert job["state"] == "done", job["error"]
+        written = Path(job["result"]["subtitles"][0]["path"]).read_text(encoding="utf-8")
+        assert written != stored and written.count(" --> ") == stored.count(" --> ")
+        # its cues are timed on its own pieces
+        pieces = planning.payload(own)["pieces"]
+        cue = subtitle_store.load(REEL)["source"]["cues"][-1]
+        cid, seg, idx = cue["refs"][0].split(":")
+        w = storage.load_project(cid).segments[int(seg)].words[int(idx)]
+        at = shown_from({"pieces": pieces}, cid, w.start, w.end)
+        h, m, rest = written.strip().split("\n\n")[-1].split("\n")[1].split(" --> ")[0].split(":")
+        start = int(h) * 3600 + int(m) * 60 + float(rest.replace(",", "."))
+        assert start == pytest.approx(max(0.0, at - 0.08), abs=2.5 / FPS)
+        # what is stored (and shown in the app) stays as it was: timed on the preview's plan
+        assert c.get(f"/api/reels/{REEL}/subtitles").json()["out_of_date"] == {"stale": False, "reasons": []}
+        assert c.get(f"/api/reels/{REEL}/subtitles/tr.srt").text == stored
+
+    def test_only_a_change_of_the_picture_layout_counts(self, world):
+        speak_turkish(world)
+        build_subtitles(world)
+        tag, layout = world.plan()["tag"], planning.subtitle_tag(REEL)
+        audio = storage.audio_path("clip1")
+        os.utime(audio, ns=(audio.stat().st_atime_ns, audio.stat().st_mtime_ns + 5_000_000_000))
+        assert world.plan()["tag"] != tag  # the sound may have changed: the preview loads it again
+        assert planning.subtitle_tag(REEL) == layout  # the pieces lie where they lay
+        assert world.client.get(f"/api/reels/{REEL}/subtitles").json()["out_of_date"]["stale"] is False
+
+    def test_without_subtitles_an_export_writes_none(self, world):
+        c = world.client
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips"}).json())
+        assert job["state"] == "done" and job["result"]["subtitles"] == []
+        assert [f.suffix for f in (world.exports / self.FOLDER).iterdir()] == [".fcpxml"]
+        assert c.get(f"/api/reels/{REEL}/subtitles").json()["built"] is False  # and none were built on the side
+
+    def fake_renderer(self, monkeypatch) -> dict:
+        seen: dict = {}
+
+        def fake(plan_, originals, soundtrack, out, **kw):
+            seen.update(kw)
+            Path(out).write_bytes(b"a video")
+            return planning.video_render.RenderReport(
+                path=Path(out), frames=7, duration_s=7 / 30, width=64, height=36, fps="30/1", encoder="fake",
+                elapsed_s=0.1, has_audio=True)
+
+        monkeypatch.setattr(planning.video_render, "render_video", fake)
+        return seen
+
+    def test_cues_are_burned_in_on_their_frames_and_written_as_srt(self, world, monkeypatch):
+        speak_turkish(world)
+        subs = build_subtitles(world)
+        seen = self.fake_renderer(monkeypatch)
+        res = planning.export_video(REEL, burn_subtitles="tr")
+        cues = subs["tracks"]["tr"]["cues"]
+        burned = seen["subtitles"]
+        assert [b.lines for b in burned] == [tuple(c["lines"]) for c in cues] and len(burned) >= 6
+        fd = Fraction(100, 3000)
+        for b, c in zip(burned, cues):
+            for got, stored in ((b.start_s, c["start"]), (b.end_s, c["end"])):
+                frames = Fraction(got) / fd
+                assert abs(frames - round(frames)) < Fraction(1, 10**9)  # on a frame, not a rounded time near it
+                assert got == pytest.approx(stored, abs=1e-4)
+        folder = world.exports / self.FOLDER
+        srt = folder / f"{self.FOLDER}.tr.srt"
+        assert res["burned_subtitles"] == "tr" and res["warnings"] == []
+        assert res["subtitles"] == [{"lang": "tr", "name": "Turkish", "path": str(srt)}]
+        assert srt.read_text(encoding="utf-8") == world.client.get(f"/api/reels/{REEL}/subtitles/tr.srt").text
+        assert sorted(f.name for f in folder.iterdir()) == sorted([srt.name, f"{self.FOLDER}.mp4"])
+        # without burning in: the file is still written, nothing is drawn
+        res = planning.export_video(REEL)
+        assert seen["subtitles"] == [] and res["burned_subtitles"] is None and len(res["subtitles"]) == 1
+
+    def test_a_language_without_subtitles_cannot_be_burned_in(self, world, monkeypatch):
+        seen = self.fake_renderer(monkeypatch)
+        with pytest.raises(planning.PlanError, match="there are no Turkish subtitles"):
+            planning.export_video(REEL, burn_subtitles="tr")  # never built
+        speak_turkish(world)
+        build_subtitles(world)
+        with pytest.raises(planning.PlanError, match="there are no English subtitles"):
+            planning.export_video(REEL, burn_subtitles="en")  # built, but not in that language
+        assert seen == {} and not world.exports.exists()
+        c = world.client
+        job = wait_video(c, c.post(f"/api/reels/{REEL}/export/video", json={"burn_subtitles": "en"}).json())
+        assert job["state"] == "error" and job["error"].startswith("there are no English subtitles")
+
+    def test_cues_without_a_translation_are_reported(self, world, monkeypatch):
+        speak_turkish(world, "en")
+        subs = build_subtitles(world)  # Claude is off: nothing is translated
+        n = len(subs["tracks"]["tr"]["cues"])
+        assert subs["tracks"]["en"]["counts"]["untranslated"] == n
+        seen = self.fake_renderer(monkeypatch)
+        res = planning.export_video(REEL, burn_subtitles="en")
+        assert seen["subtitles"] == []
+        assert res["warnings"] == [{
+            "code": "subtitles_untranslated",
+            "message": f"{n} of {n} English subtitles are not translated yet and are missing in the video"}]
+        assert [f["lang"] for f in res["subtitles"]] == ["tr"]  # no empty file for the other language
+
+    def test_clips_that_cannot_be_planned_keep_the_cut_lists_layout(self, world):
+        speak_turkish(world)
+        for cid in world.ids:
+            storage.audio_path(cid).unlink()  # (as stored by a version that did not keep the analysis sound)
+        assert planning.reel_subtitle_timeline(REEL) is None and planning.subtitle_tag(REEL) is None
+        subs = build_subtitles(world)
+        assert len(subs["tracks"]["tr"]["cues"]) >= 6 and subs["out_of_date"]["stale"] is False
+        assert subtitle_store.load(REEL)["built_from"]["timeline"] is None
 
 
 class TestStoppingTheServer:

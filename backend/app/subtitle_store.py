@@ -467,6 +467,7 @@ def build_reel_subtitles(
     translate: bool = True,
     retranslate: bool = False,
     timeline: Timeline | None = None,
+    keep: bool = True,
     progress: ProgressFn | None = None,
     is_cancelled: Callable[[], bool] | None = None,
 ) -> dict:
@@ -475,6 +476,10 @@ def build_reel_subtitles(
     does not have), and store them. Works without Claude for the spoken
     language; a wanted translation Claude cannot make is reported in the
     warnings (cues from the memory are still used). Returns a summary.
+
+    `keep=False` stores nothing: the summary then carries what would have
+    been stored as "built" ({"source", "tracks"}), for a finished video laid
+    out differently from the one the stored subtitles are for.
 
     `retranslate` asks Claude again for every cue: machine translations in
     the memory are not used (except for a cue Claude then fails on, which
@@ -687,7 +692,8 @@ def build_reel_subtitles(
             warnings=warnings,
             translation=translation,
         )
-        save(reel_id, current)
+        if keep:
+            save(reel_id, current)
     summary = {
         "spoken": spoken,
         "languages": languages,
@@ -697,6 +703,8 @@ def build_reel_subtitles(
                         for lang, i in translation.items()},
         "warnings": warnings,
     }
+    if not keep:
+        summary["built"] = {"source": current["source"], "tracks": current["tracks"]}
     progress(1.0, f"{len(source)} cues" + (f"; {len(warnings)} warning(s)" if warnings else ""))
     return summary
 

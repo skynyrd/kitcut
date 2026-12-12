@@ -9,8 +9,9 @@
                                                  one was placed or changed the cut itself is the same)
     GET  /api/reels/{id}/plan/audio?v=<tag>&q=   the finished sound (16-bit WAV; byte ranges)
     POST /api/reels/{id}/export/final-cut        {sound?, transitions?} -> background job
-    POST /api/reels/{id}/export/video            {quality?, codec?} -> background job that renders the
-                                                 finished video file (POST /api/jobs/{job}/cancel stops it)
+    POST /api/reels/{id}/export/video            {quality?, codec?, burn_subtitles?} -> background job that
+                                                 renders the finished video file (POST /api/jobs/{job}/cancel
+                                                 stops it)
     GET  /api/reels/{id}/export                  the latest Final Cut export and the latest video render,
                                                  each with its result
     POST /api/reveal                             {path}: show an exported file in the file manager
@@ -252,6 +253,7 @@ async def export_final_cut(reel_id: str, body: FinalCutExport | None = None) -> 
 class VideoExport(BaseModel):
     quality: Literal["draft", "good", "high"] = "high"
     codec: Literal["h264", "hevc"] = "h264"
+    burn_subtitles: str | None = None  # a subtitle language of the reel to draw into the picture
 
 
 def _video_job(reel_id: str):
@@ -276,6 +278,7 @@ async def export_video(reel_id: str, body: VideoExport | None = None) -> dict:
     def work(progress, is_cancelled):
         try:
             return planning.export_video(reel_id, quality=opts.quality, codec=opts.codec,
+                                         burn_subtitles=opts.burn_subtitles,
                                          progress=progress, is_cancelled=is_cancelled)
         except HTTPException as exc:  # (a missing original: its message is for the user, its status is not)
             raise planning.PlanError(str(exc.detail)) from None

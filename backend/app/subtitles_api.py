@@ -6,6 +6,10 @@
     POST /api/reels/{id}/subtitles/build            {translate?, retranslate?} -> background job
     PUT  /api/reels/{id}/subtitles/{lang}/cues/{cue_id}   {text} or {reset: true}
     GET  /api/reels/{id}/subtitles/{lang}.srt | .vtt      file download
+
+The cues are timed on the reel's edit plan (`planning`), which is what the
+preview plays and every export is made from; when the edit changes they are
+marked out of date ("the edit changed") and an export times them again.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-from . import downloads, llm, storage
+from . import downloads, llm, planning, storage
 from . import subtitle_store as store
 from .jobs import jobs
 from .subtitle_translate import lang_name
@@ -53,7 +57,7 @@ def get_subtitles(reel_id: str, refresh: bool = False) -> dict:
     subtitles are out of date, the latest build job, and Claude's status when
     a translation is configured."""
     _require_reel(reel_id)
-    return _with_job(reel_id, store.payload(reel_id), refresh)
+    return _with_job(reel_id, store.payload(reel_id, planning.subtitle_tag(reel_id)), refresh)
 
 
 class SettingsBody(BaseModel):
@@ -70,7 +74,7 @@ def put_settings(reel_id: str, body: SettingsBody) -> dict:
         store.update_settings(reel_id, body.languages, body.rules, body.reset_rules, body.auto_languages)
     except store.SubtitleError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
-    return _with_job(reel_id, store.payload(reel_id))
+    return _with_job(reel_id, store.payload(reel_id, planning.subtitle_tag(reel_id)))
 
 
 class BuildBody(BaseModel):
@@ -104,8 +108,17 @@ async def build_subtitles(reel_id: str, body: BuildBody | None = None) -> dict:
             )
     job = jobs.create("subtitles")
     _build_jobs[reel_id] = job.id
-    asyncio.create_task(jobs.run(job, store.make_work(reel_id, translate=opts.translate,
-                                                      retranslate=opts.retranslate)))
+
+    def work(progress, is_cancelled):
+        # timed on the edit plan: that is what the finished video is made from
+        try:
+            timeline = planning.reel_subtitle_timeline(reel_id)
+        except planning.PlanError as exc:
+            raise store.SubtitleError(f"the cuts of this video cannot be planned: {exc}") from None
+        return store.build_reel_subtitles(reel_id, translate=opts.translate, retranslate=opts.retranslate,
+                                          timeline=timeline, progress=progress, is_cancelled=is_cancelled)
+
+    asyncio.create_task(jobs.run(job, work))
     out["job_id"] = job.id
     return out
 
@@ -140,7 +153,7 @@ def _download(reel_id: str, lang: str, fmt: str) -> Response:
         raise HTTPException(status_code=404, detail=f"{exc.args[0]}; build the subtitles first") from None
     filename = f"{reel.name.strip() or 'subtitles'}.{lang}.{fmt}"
     headers = downloads.attachment(filename, "subtitles")
-    stale = store.out_of_date(reel_id)
+    stale = store.out_of_date(reel_id, timeline_tag=planning.subtitle_tag(reel_id))
     if stale and stale.get("stale"):
         headers["X-Subtitles-Out-Of-Date"] = "1"
     media = "application/x-subrip" if fmt == "srt" else "text/vtt"

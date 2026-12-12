@@ -21,7 +21,10 @@ from the reel as it is stored and hands the results on:
   the whole soundtrack.
 * `export_final_cut(...)`, `export_video(...)`: the reel as a Final Cut
   project, or as a finished video file (`engine/video_render.py`), in the
-  reel's export folder.
+  reel's export folder, with its subtitles as .srt files next to it.
+* `subtitle_timeline(...)`, `timed_subtitles(...)`: the reel's subtitles
+  (`subtitle_store`) are timed on the plan, since the plan is what the
+  finished video is made from.
 
 Times are seconds; "source" seconds are a clip's own time (0 = its first video
 frame), "output" seconds are the finished video's.
@@ -47,13 +50,14 @@ from typing import Iterator
 
 import numpy as np
 
-from . import fcpxml, ffmpeg_utils, overlays, sources, storage
+from . import fcpxml, ffmpeg_utils, overlays, sources, storage, subtitle_store, subtitles
 from .engine import audio_io, render, video_render
 from .engine import cache as feature_cache
 from .engine import plan as P
 from .engine import planner
 from .engine.features import Features
 from .models import PlanSettings, Project, Reel
+from .subtitle_translate import lang_name
 
 SOUND_SR = 48000  # Hz: the finished sound
 DRAFT_SR = 16000  # Hz: the analysis sound, used when an original cannot be read
@@ -468,6 +472,110 @@ def overlay_rows(rp: ReelPlan) -> list[dict]:
         })
     rows.sort(key=lambda r: (r["out_start"] is None, r["out_start"] or 0.0))
     return rows
+
+
+# ---- subtitles on the plan ------------------------------------------------------------
+
+
+def subtitle_timeline(rp: ReelPlan) -> subtitles.Timeline:
+    """Where the plan's pieces lie in the finished video, for timing the
+    subtitles (`subtitle_store.build_reel_subtitles`). Its tag names the
+    picture's layout only: changing how the sound is joined at a cut leaves
+    the subtitles as they are."""
+    h = hashlib.sha1()
+    for s in rp.plan.segments:
+        h.update(repr((s.clip_id, s.v_in, s.n)).encode())
+    h.update(repr((tuple(rp.plan.seq_fd), sorted((k, tuple(v)) for k, v in rp.plan.fds.items()))).encode())
+    return subtitles.Timeline(subtitles.pieces_from_plan(rp.plan), tuple(rp.plan.seq_fd), h.hexdigest()[:16])
+
+
+def reel_subtitle_timeline(reel_id: str) -> subtitles.Timeline | None:
+    """The timeline the reel's subtitles are timed on: its edit plan's. None
+    when the plan holds none of the reel's clips (their sound was never
+    extracted): the cut list's own layout is used then, as before there was a
+    plan. `PlanError` when the reel cannot be planned."""
+    try:
+        rp = build(reel_id)
+    except KeyError:
+        return None
+    return subtitle_timeline(rp) if rp.plan.segments else None
+
+
+def subtitle_tag(reel_id: str) -> str | None:
+    """The tag of the timeline the reel's subtitles have to be timed on now
+    (`subtitle_store.out_of_date`); None when there is none to compare with."""
+    try:
+        timeline = reel_subtitle_timeline(reel_id)
+    except PlanError:
+        return None
+    return None if timeline is None else timeline.tag
+
+
+def timed_subtitles(rp: ReelPlan) -> dict | None:
+    """The reel's subtitles timed on this plan ({"source", "tracks"}, as
+    `subtitle_store.load` gives them). None when no subtitles were ever built
+    for the reel.
+
+    When the stored ones were built for another edit, or anything else they
+    depend on has changed since, they are built again: the spoken language and
+    what was translated before; Claude is not asked for anything. The result is
+    stored when this is the plan the preview plays. An export that lays the
+    picture out a little differently (the clips' own sound in Final Cut: every
+    cut on a whole frame) gets its own timing and leaves the stored subtitles
+    as they are."""
+    timeline = subtitle_timeline(rp)
+    stale = subtitle_store.out_of_date(rp.reel.id, timeline_tag=timeline.tag)
+    if stale is None:
+        return None
+    if not stale["stale"]:
+        return subtitle_store.load(rp.reel.id)
+    keep = bool(rp.plan.params.subframe_audio)
+    summary = subtitle_store.build_reel_subtitles(rp.reel.id, translate=False, timeline=timeline, keep=keep)
+    return subtitle_store.load(rp.reel.id) if keep else summary["built"]
+
+
+def _on_frame(t: float, sd: Fraction) -> float:
+    """`t` seconds, put back on the frame time it was rounded from (stored
+    cue times keep four decimals) when it lies that close to one."""
+    k = round(Fraction(t) / sd)
+    return float(k * sd) if abs(Fraction(t) - k * sd) < Fraction(2, 10000) else t
+
+
+def burn_cues(rp: ReelPlan, subs: dict | None, lang: str) -> tuple[list[video_render.BurnCue], list[str]]:
+    """The cues of one subtitle language for drawing into the video, and a
+    sentence about cues that cannot be drawn. `PlanError` when there are no
+    subtitles in that language."""
+    track = ((subs or {}).get("tracks") or {}).get(lang)
+    if track is None:
+        raise PlanError(f"there are no {lang_name(lang)} subtitles to put into the video: build them first")
+    sd = Fraction(*rp.plan.seq_fd)
+    cues = [video_render.BurnCue(_on_frame(c["start"], sd), _on_frame(c["end"], sd), tuple(c["lines"]))
+            for c in track.get("cues") or [] if c.get("lines") and c["end"] > c["start"]]
+    notes = []
+    missing = sum(1 for c in track.get("cues") or [] if "untranslated" in (c.get("flags") or []))
+    if missing:
+        notes.append(f"{missing} of {len(track['cues'])} {lang_name(lang)} subtitles are not translated yet "
+                     "and are missing in the video")
+    return cues, notes
+
+
+def write_subtitle_files(folder: Path, base: str, subs: dict | None) -> list[dict]:
+    """The reel's subtitles as .srt files in `folder`, one per language that
+    has any text: [{"lang", "name", "path"}]."""
+    written = []
+    for lang, track in sorted(((subs or {}).get("tracks") or {}).items()):
+        if not any(c.get("text") for c in track.get("cues") or []):
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{base}.{lang}.srt"
+        tmp = path.with_name(f".{path.name}.part")
+        try:
+            tmp.write_text(subtitles.to_srt(track["cues"]), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        written.append({"lang": lang, "name": lang_name(lang), "path": str(path)})
+    return written
 
 
 # ---- what the interface needs --------------------------------------------------------
@@ -1008,10 +1116,12 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
         os.replace(tmp, xml_path)
     finally:
         tmp.unlink(missing_ok=True)
+    subtitle_files = write_subtitle_files(folder, base, timed_subtitles(rp))
     step(1.0, "done")
     return {
         "folder": str(folder),
         "fcpxml": str(xml_path),
+        "subtitles": subtitle_files,
         "soundtrack": str(soundtrack) if soundtrack is not None else None,
         "sound": sound,
         "transitions": transitions,
@@ -1059,12 +1169,16 @@ def render_overlays(rp: ReelPlan) -> tuple[list[video_render.Overlay], list[str]
     return shown, left_out
 
 
-def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
+def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264", burn_subtitles: str | None = None,
                  progress=None, is_cancelled=None) -> dict:
     """Render the reel as a finished video file into its export folder: the
     planned cuts frame by frame, the finished soundtrack (exactly what the
     preview plays) and the reel's overlays, at the first clip's size and
     rate. Every original has to be reachable.
+
+    The reel's subtitles, when it has any, are written next to the video as
+    .srt files, one per language; `burn_subtitles` names the language that is
+    also drawn into the picture (None: none).
 
     `is_cancelled()` is asked all the while; once it says yes the work stops,
     nothing is left behind and `ExportStopped` is raised. An earlier video of
@@ -1098,6 +1212,8 @@ def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
                 status_code=409, detail=f"{sources.MISSING} to render “{p.name}” ({sources.link_target(src)})")
         originals[p.id] = src
     shown, left_out = render_overlays(rp)
+    subs = timed_subtitles(rp)
+    cues, untranslated = burn_cues(rp, subs, burn_subtitles) if burn_subtitles is not None else ([], [])
 
     folder = export_folder(rp.reel)
     base = safe_filename(rp.reel.name, rp.reel.id)
@@ -1119,6 +1235,7 @@ def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
             report = video_render.render_video(
                 rp.plan, originals, soundtrack, out,
                 options=video_render.VideoOptions(codec=codec, quality=quality),
+                subtitles=cues,
                 overlays=shown,
                 # (the renderer asks `is_cancelled` itself, and stops its programs when it says yes)
                 progress=lambda f, m: tell(0.15 + 0.85 * f, m[:1].lower() + m[1:]),
@@ -1135,6 +1252,8 @@ def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
     return {
         "folder": str(folder),
         "video": str(report.path),
+        "subtitles": write_subtitle_files(folder, base, subs),
+        "burned_subtitles": burn_subtitles,
         "quality": quality,
         "codec": codec,
         "duration": _f(report.duration_s),
@@ -1150,6 +1269,7 @@ def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
         "peak_db": None if sound_info["peak_db"] == float("-inf") else round(sound_info["peak_db"], 1),
         "clipped": sound_info["clipped"],
         "warnings": ([{"code": "overlay_left_out", "message": m} for m in left_out]
+                     + [{"code": "subtitles_untranslated", "message": m} for m in untranslated]
                      + [{"code": "render", "message": m} for m in report.warnings]),
         "tag": rp.tag,
     }
