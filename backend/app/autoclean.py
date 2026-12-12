@@ -14,8 +14,11 @@ Pipeline (`analyze_reel`):
   4. The model's answer is validated strictly, merged with the deterministic
      hits, split at clip boundaries and turned into suggestions that map back
      to (segment_id, word_index) pairs.
-  5. The result is stored as a sidecar `media/reels/<reel_id>.autoclean.json`.
-     Nothing in the clips changes until `apply_suggestions`.
+  5. The result is stored as a sidecar `media/reels/<reel_id>.autoclean.json`,
+     together with still-valid applied suggestions of the previous run.
+     Nothing in the clips changes until `apply_suggestions`; each applied
+     suggestion records the words it flipped, so `revert_suggestions` can undo
+     exactly that.
 """
 
 from __future__ import annotations
@@ -33,12 +36,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import llm, storage
-from .models import Project
+from .models import Project, Word
 
 log = logging.getLogger("kitcut.autoclean")
 
 PAUSE_S = 0.3  # gaps at least this long are shown to the model as pauses
-MAX_CHUNK_WORDS = 5000  # live words per model request (split at clip boundaries)
+MAX_CHUNK_WORDS = 2500  # live words per model request (split at clip boundaries)
 CONTEXT_WORDS = 60  # read-only words shown from each neighbouring chunk
 OVER_REMOVAL_FRACTION = 0.6  # flag suggestions that would remove more of a clip
 DEFAULT_MIN_CONFIDENCE = 0.7  # threshold for "apply all"
@@ -399,32 +402,56 @@ def validate_removals(data: Any, lo: int, hi: int) -> tuple[list[Range], list[st
     return ok, bad
 
 
+def _sources(rs: list[Range]) -> str:
+    return "+".join(sorted({part for r in rs for part in r.source.split("+")}))
+
+
 def merge_ranges(ranges: list[Range]) -> list[Range]:
-    """Merge overlapping ranges into disjoint ones. The largest member decides
-    kind, note and confidence; members with exactly the same span (e.g. the
-    model and the lexicon agreeing on a filler) raise it to their maximum."""
-    items = sorted(ranges, key=lambda r: (r.start, -r.end))
-    groups: list[list[Range]] = []
-    gend = -1
-    for r in items:
-        if groups and r.start <= gend:
-            groups[-1].append(r)
-            gend = max(gend, r.end)
-        else:
-            groups.append([r])
-            gend = r.end
-    out: list[Range] = []
-    for g in groups:
-        start, end = min(r.start for r in g), max(r.end for r in g)
-        dom = max(g, key=lambda r: (r.end - r.start, r.source == "claude", r.confidence))
-        conf = max(
-            r.confidence for r in g if (r.start, r.end) == (dom.start, dom.end)
-        )
-        sources = sorted({part for r in g for part in r.source.split("+")})
-        out.append(
-            Range(start, end, dom.kind, conf, dom.note, "+".join(sources), dom.strong)
-        )
-    return out
+    """Combine overlapping ranges without letting an uncertain range swallow a
+    more certain one, so the result may contain ranges that share words:
+    - identical spans merge (kind and note from the model's range if there is
+      one; the highest confidence wins, e.g. model and lexicon agreeing);
+    - a range inside a larger one of the same kind and at least the same
+      confidence is absorbed (applying the larger one removes it anyway);
+    - overlapping ranges of the same kind and confidence are joined;
+    - everything else stays separate: a sure "ııı" inside an uncertain retake
+      keeps its own suggestion, so neither "apply all" nor rejecting the
+      retake loses it."""
+    by_span: dict[tuple[int, int], list[Range]] = {}
+    for r in ranges:
+        by_span.setdefault((r.start, r.end), []).append(r)
+    items: list[Range] = []
+    for (start, end), group in by_span.items():
+        best = max(group, key=lambda r: (r.source == "claude", r.confidence))
+        conf = max(r.confidence for r in group)
+        items.append(Range(start, end, best.kind, conf, best.note, _sources(group), best.strong))
+
+    def size(r: Range) -> int:
+        return r.end - r.start
+
+    changed = True
+    while changed:
+        changed = False
+        items.sort(key=lambda r: (r.start, -r.end, r.kind))
+        for a in items:
+            for b in items:
+                if a is b or a.kind != b.kind or b.start > a.end or a.start > b.end:
+                    continue
+                if a.start <= b.start and b.end <= a.end and a.confidence >= b.confidence:
+                    a.source = _sources([a, b])  # b lies inside a: absorbed
+                elif abs(a.confidence - b.confidence) < 1e-9:
+                    big = a if size(a) >= size(b) else b
+                    a.start, a.end = min(a.start, b.start), max(a.end, b.end)
+                    a.note, a.source = big.note, _sources([a, b])
+                else:
+                    continue
+                items.remove(b)
+                changed = True
+                break
+            if changed:
+                break
+    items.sort(key=lambda r: (r.start, -r.end, r.kind))
+    return items
 
 
 # ---- deterministic pre-pass ---------------------------------------------------------
@@ -583,12 +610,13 @@ def flag_over_removal(
     suggestions: list[dict], t: Transcript, limit: float = OVER_REMOVAL_FRACTION
 ) -> list[dict]:
     """Per-clip removal fractions; suggestions in a clip that would lose more
-    than `limit` of its live words are flagged (excluded from "apply all")."""
+    than `limit` of its live words are flagged (excluded from "apply all").
+    Suggestions may share words, so distinct words are counted."""
     stats: list[dict] = []
     for c in t.clips:
         n_live = len(c.live)
         mine = [s for s in suggestions if s["clip_id"] == c.clip_id and s["clip_index"] == c.pos]
-        n_cut = sum(len(s["words"]) for s in mine)
+        n_cut = len({tuple(ref) for s in mine for ref in s["words"]})
         frac = n_cut / n_live if n_live else 0.0
         flagged = n_live > 0 and frac > limit
         if flagged:
@@ -632,11 +660,29 @@ def load_result(reel_id: str) -> dict | None:
         data = json.loads(path.read_text())
     except Exception:  # noqa: BLE001 - unreadable sidecar = no result
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    data["counts"] = status_counts(data)
+    return data
+
+
+def status_counts(result: dict) -> dict:
+    """Per-status counts for the UI ("23 removed, 4 to check"); `flagged`
+    counts the still-suggested ones that are flagged."""
+    counts = {"suggested": 0, "applied": 0, "rejected": 0, "flagged": 0}
+    for s in result.get("suggestions", []):
+        st = s.get("status")
+        if st in counts:
+            counts[st] += 1
+        if st == "suggested" and s.get("flagged"):
+            counts["flagged"] += 1
+    counts["total"] = len(result.get("suggestions", []))
+    return counts
 
 
 def save_result(reel_id: str, result: dict) -> None:
     result.pop("name", None)
+    result["counts"] = status_counts(result)
     path = result_path(reel_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -797,14 +843,6 @@ def analyze_reel(
     suggestions = to_suggestions(merged, t)
     clip_stats = flag_over_removal(suggestions, t)
 
-    previous = load_result(reel_id) or {}
-    rejected = {
-        s.get("id") for s in previous.get("suggestions", []) if s.get("status") == "rejected"
-    }
-    for s in suggestions:
-        if s["id"] in rejected:
-            s["status"] = "rejected"
-
     warnings: list[str] = []
     if not t.live:
         warnings.append("No transcribed words to analyse. Transcribe the clips first.")
@@ -842,27 +880,92 @@ def analyze_reel(
     }
     check()
     with _LOCK:
+        previous = load_result(reel_id) or {}
+        rejected = {
+            s.get("id") for s in previous.get("suggestions", []) if s.get("status") == "rejected"
+        }
+        for s in suggestions:
+            if s["id"] in rejected:
+                s["status"] = "rejected"
+        carried = _carry_applied(previous, clips)
+        carried_ids = {s["id"] for s in carried}
+        result["suggestions"] = sorted(
+            carried + [s for s in suggestions if s["id"] not in carried_ids],
+            key=lambda s: (s["clip_index"], s["start"], -s["end"]),
+        )
         save_result(reel_id, result)
     progress(1.0, f"{len(suggestions)} suggestions")
     return {
         "suggestions": len(suggestions),
+        "applied_before": len(carried),
         "engine": result["engine"],
         "warnings": warnings,
     }
 
 
-def make_work(reel_id: str, use_llm: bool = True):
-    """A `jobs.run` work function: (progress, is_cancelled) -> summary."""
+def _carry_applied(previous: dict, clips: list[Project]) -> list[dict]:
+    """Applied suggestions of the previous result stay listed (and revertable)
+    while all their words still exist unchanged and are still removed; the
+    others are dropped silently."""
+    projects = {p.id: p for p in clips}
+    order = {p.id: i for i, p in enumerate(clips)}
+    out: list[dict] = []
+    for s in previous.get("suggestions", []):
+        if s.get("status") != "applied" or s.get("clip_id") not in projects:
+            continue
+        words = _resolve_words(projects[s["clip_id"]], s)
+        if words is None or not all(w.removed for w in words):
+            continue
+        s["clip_index"] = order[s["clip_id"]]
+        out.append(s)
+    return out
+
+
+def make_work(
+    reel_id: str,
+    use_llm: bool = True,
+    auto_apply: bool = False,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+):
+    """A `jobs.run` work function: (progress, is_cancelled) -> summary. With
+    `auto_apply`, every unflagged suggestion at or above `min_confidence` is
+    applied right after the analysis (the rules of apply "all")."""
 
     def work(progress: ProgressFn, is_cancelled: Callable[[], bool]) -> dict:
-        return analyze_reel(
+        summary = analyze_reel(
             reel_id, use_llm=use_llm, progress=progress, is_cancelled=is_cancelled
         )
+        if auto_apply:
+            out = apply_suggestions(reel_id, "all", min_confidence)
+            summary["applied"] = len(out["applied"])
+            progress(
+                1.0, f"{summary['suggestions']} suggestions, {summary['applied']} applied"
+            )
+        return summary
 
     return work
 
 
-# ---- apply / reject ------------------------------------------------------------------------
+# ---- apply / reject / revert ------------------------------------------------------------------------
+
+
+_STALE = "transcript changed since the analysis"
+
+
+def _resolve_words(project: Project, s: dict) -> list[Word] | None:
+    """The suggestion's words in the clip, or None when any of them no longer
+    exists or no longer has the text it had at analysis time."""
+    segs = {seg.id: seg for seg in project.segments}
+    texts = s.get("word_texts") or [None] * len(s["words"])
+    out: list[Word] = []
+    for (seg_id, wi), txt in zip(s["words"], texts):
+        seg = segs.get(seg_id)
+        if seg is None or not (0 <= wi < len(seg.words)):
+            return None
+        if txt is not None and seg.words[wi].text != txt:
+            return None
+        out.append(seg.words[wi])
+    return out if len(out) == len(s["words"]) else None
 
 
 def _select(suggestions: list[dict], ids: list[str] | str, min_confidence: float) -> tuple[list[dict], list[str]]:
@@ -908,34 +1011,93 @@ def apply_suggestions(
             if project is None or (reel is not None and clip_id not in reel.clip_ids):
                 skipped += [{"id": s["id"], "reason": "clip is no longer in the reel"} for s in group]
                 continue
-            segs = {seg.id: seg for seg in project.segments}
             changed = False
             for s in group:
-                texts = s.get("word_texts") or [None] * len(s["words"])
-                targets = []
-                for (seg_id, wi), txt in zip(s["words"], texts):
-                    seg = segs.get(seg_id)
-                    if seg is None or not (0 <= wi < len(seg.words)):
-                        break
-                    if txt is not None and seg.words[wi].text != txt:
-                        break
-                    targets.append(seg.words[wi])
-                if len(targets) != len(s["words"]):
-                    skipped.append(
-                        {"id": s["id"], "reason": "transcript changed since the analysis"}
-                    )
+                targets = _resolve_words(project, s)
+                if targets is None:
+                    skipped.append({"id": s["id"], "reason": _STALE})
                     continue
-                for w in targets:
+                # record exactly the words this suggestion flipped, for revert
+                flipped: list[list[int]] = []
+                for ref, w in zip(s["words"], targets):
                     if not w.removed:
                         w.removed = True
-                        changed = True
+                        flipped.append(list(ref))
+                changed |= bool(flipped)
                 s["status"] = "applied"
                 s["applied_at"] = time.time()
+                s["changed_words"] = flipped
                 applied.append(s["id"])
             if changed:
                 storage.save_project(project)
         save_result(reel_id, result)
         return {"applied": applied, "skipped": skipped, "unknown": unknown}
+
+
+def revert_suggestions(reel_id: str, ids: list[str] | str) -> dict:
+    """Undo applied suggestions (`"all"`: every applied one): restore exactly
+    the words each one flipped, except words another applied suggestion
+    still removes (that one takes them over, so reverting it later restores
+    them), and set the status back to "suggested"."""
+    with _LOCK:
+        result = load_result(reel_id)
+        if result is None:
+            raise KeyError("no autoclean result for this reel")
+        reel = storage.load_reel(reel_id)
+        suggestions = result.get("suggestions", [])
+        if ids == "all":
+            chosen = [s for s in suggestions if s.get("status") == "applied"]
+            unknown: list[str] = []
+        else:
+            chosen, unknown = _select(suggestions, ids, 0.0)
+        skipped = [
+            {"id": s["id"], "reason": "not applied"}
+            for s in chosen
+            if s.get("status") != "applied"
+        ]
+        chosen = [s for s in chosen if s.get("status") == "applied"]
+        reverting = {s["id"] for s in chosen}
+        keepers = [
+            s for s in suggestions
+            if s.get("status") == "applied" and s["id"] not in reverting
+        ]
+        reverted: list[str] = []
+        by_clip: dict[str, list[dict]] = {}
+        for s in chosen:
+            by_clip.setdefault(s["clip_id"], []).append(s)
+        for clip_id, group in by_clip.items():
+            project = storage.load_project(clip_id)
+            if project is None or (reel is not None and clip_id not in reel.clip_ids):
+                skipped += [{"id": s["id"], "reason": "clip is no longer in the reel"} for s in group]
+                continue
+            changed = False
+            for s in group:
+                words = _resolve_words(project, s)
+                if words is None:
+                    skipped.append({"id": s["id"], "reason": _STALE})
+                    continue
+                by_ref = {tuple(ref): w for ref, w in zip(s["words"], words)}
+                for ref in s.get("changed_words", []):
+                    w = by_ref.get(tuple(ref))
+                    if w is None:
+                        continue
+                    holder = next(
+                        (k for k in keepers if k["clip_id"] == clip_id and list(ref) in k["words"]),
+                        None,
+                    )
+                    if holder is not None:
+                        holder.setdefault("changed_words", []).append(list(ref))
+                    elif w.removed:
+                        w.removed = False
+                        changed = True
+                s["status"] = "suggested"
+                s.pop("changed_words", None)
+                s.pop("applied_at", None)
+                reverted.append(s["id"])
+            if changed:
+                storage.save_project(project)
+        save_result(reel_id, result)
+        return {"reverted": reverted, "skipped": skipped, "unknown": unknown}
 
 
 def reject_suggestions(reel_id: str, ids: list[str] | str) -> dict:

@@ -10,6 +10,11 @@ no saved session, and it runs in a fresh empty temp directory. The prompt goes
 in on stdin; the answer comes back as one JSON envelope whose
 `structured_output` field holds the result validated against a JSON Schema.
 
+Only `-p`, `--output-format json`, `--json-schema` and `--tools ""` are
+required. The other (hardening) flags are dropped, once per process, when the
+installed CLI version does not know them; a CLI that refuses a required flag
+must be updated (`claude update`).
+
 Configuration (environment variables):
 
     KITCUT_CLAUDE_BIN          Path to the `claude` executable. Default: `claude`
@@ -168,28 +173,102 @@ def _require_cli() -> str:
     return exe
 
 
+# Flags a request cannot do without. A CLI that refuses one is too old (or too
+# new) for kitcut and must be updated.
+REQUIRED_FLAGS = ("-p", "--output-format", "--json-schema", "--tools")
+
+# Hardening flags, as (flag, value). A CLI version that refuses one is retried
+# without it; the refusal is remembered for the life of the process.
+OPTIONAL_FLAGS: tuple[tuple[str, str | None], ...] = (
+    ("--strict-mcp-config", None),  # no MCP servers (none given via --mcp-config)
+    ("--setting-sources", "user"),  # skip project/local settings, keep the user's model
+    ("--safe-mode", None),  # no CLAUDE.md, hooks, skills, plugins, agents, styles
+    ("--disable-slash-commands", None),  # prompt text can never trigger a command
+    ("--permission-prompts", "none"),  # nothing can wait on a permission prompt
+    ("--no-session-persistence", None),  # nothing saved to resume
+)
+_OPTIONAL_NAMES = frozenset(f for f, _ in OPTIONAL_FLAGS)
+
+# Flags this CLI refused (optional ones, and --system-prompt, whose text then
+# goes in on stdin instead). Process-wide, so each refusal costs one retry.
+_UNSUPPORTED: set[str] = set()
+_UNSUPPORTED_LOCK = threading.Lock()
+
+
 def build_command(
-    exe: str, schema: dict, *, system: str | None, model: str | None
+    exe: str,
+    schema: dict,
+    *,
+    system: str | None,
+    model: str | None,
+    skip: frozenset[str] | set[str] = frozenset(),
 ) -> list[str]:
-    """The CLI invocation for one pure text-in / JSON-out request."""
+    """The CLI invocation for one pure text-in / JSON-out request, minus the
+    optional flags in `skip`."""
     cmd = [
         exe,
         "-p",  # non-interactive print mode; the prompt is read from stdin
         "--output-format", "json",  # one JSON envelope on stdout
         "--json-schema", json.dumps(schema, ensure_ascii=False),
         "--tools", "",  # no built-in tools
-        "--strict-mcp-config",  # no MCP servers (none given via --mcp-config)
-        "--setting-sources", "user",  # skip project/local settings
-        "--safe-mode",  # no CLAUDE.md, hooks, skills, plugins, agents, styles
-        "--disable-slash-commands",  # prompt text can never trigger a command
-        "--permission-prompts", "none",  # nothing can wait on a prompt
-        "--no-session-persistence",  # nothing saved to resume
     ]
-    if system:
+    for flag, value in OPTIONAL_FLAGS:
+        if flag not in skip:
+            cmd += [flag] if value is None else [flag, value]
+    if system and "--system-prompt" not in skip:
         cmd += ["--system-prompt", system]
     if model:
         cmd += ["--model", model]
     return cmd
+
+
+def unsupported_flags() -> list[str]:
+    with _UNSUPPORTED_LOCK:
+        return sorted(_UNSUPPORTED)
+
+
+def _remember_unsupported(flag: str, message: str) -> None:
+    with _UNSUPPORTED_LOCK:
+        if flag in _UNSUPPORTED:
+            return
+        _UNSUPPORTED.add(flag)
+    log.warning(
+        "this Claude Code version refuses %s (%s); kitcut continues without it",
+        flag,
+        _short(message, 160),
+    )
+
+
+# ---- argument-parse refusals ---------------------------------------------------
+
+# The CLI's option parser prints one "error: ..." line and exits non-zero
+# before any request is made.
+_ARG_ERROR_LINE = re.compile(r"^error: (?P<msg>.+)$", re.MULTILINE)
+_ARG_ERROR_KIND = re.compile(
+    r"^(unknown option|option '[^']*' argument|missing required argument|"
+    r"too many arguments|unknown command)",
+    re.IGNORECASE,
+)
+_ARG_ERROR_FLAG = re.compile(r"option '(?P<flag>--?[A-Za-z][\w-]*)")
+
+
+class _ArgRejected(Exception):
+    """Internal: the CLI refused its command line (never escapes run_json)."""
+
+    def __init__(self, flag: str | None, message: str) -> None:
+        super().__init__(message)
+        self.flag = flag
+        self.message = message
+
+
+def _arg_rejection(code: int, stdout: str, stderr: str) -> _ArgRejected | None:
+    if code == 0 or _parse_envelope(stdout) is not None:
+        return None
+    m = _ARG_ERROR_LINE.search(stderr or "")
+    if m is None or not _ARG_ERROR_KIND.search(m.group("msg")):
+        return None
+    f = _ARG_ERROR_FLAG.search(m.group("msg"))
+    return _ArgRejected(f.group("flag") if f else None, m.group(0).strip())
 
 
 # ---- envelope classification -------------------------------------------------
@@ -354,23 +433,49 @@ def run_json(
     """
     exe = _require_cli()
     model = model or configured_model()
+    requested = model
+    fallback = False
     stdin_text = prompt if not input_text else f"{prompt.rstrip()}\n\n{input_text}"
 
     if is_cancelled is not None and is_cancelled():
         raise LLMCancelled("Claude call cancelled.")
     _acquire(is_cancelled, timeout_s)
     try:
-        result = _run_once(exe, schema, system, model, stdin_text, timeout_s, is_cancelled)
-        if isinstance(result, LLMResult):
+        skip = set(unsupported_flags())
+        for _ in range(len(OPTIONAL_FLAGS) + 3):
+            text = stdin_text
+            if system and "--system-prompt" in skip:  # this CLI lacks the flag
+                text = f"{system.rstrip()}\n\n{stdin_text}"
+            try:
+                result = _run_once(
+                    exe, schema, system, model, text, timeout_s, is_cancelled, skip
+                )
+            except _ArgRejected as rej:
+                flag = rej.flag
+                if flag is not None and flag not in skip and (
+                    flag in _OPTIONAL_NAMES or flag == "--system-prompt"
+                ):
+                    skip.add(flag)
+                    _remember_unsupported(flag, rej.message)
+                    continue
+                if flag == "--model" and model:
+                    log.warning("claude refused --model (%s); retrying without it", rej.message)
+                    model, fallback = None, True
+                    continue
+                raise LLMUnavailable(
+                    "This version of Claude Code does not accept an option kitcut "
+                    f"needs ({_short(rej.message, 160)}). Update it with "
+                    "`claude update` and try again."
+                ) from None
+            if isinstance(result, str):
+                # the configured model was rejected: retry once with the user's default
+                log.warning("claude rejected model %r; retrying without --model", model)
+                model, fallback = None, True
+                continue
+            result.model_requested = requested
+            result.model_fallback = fallback
             return result
-        # the configured model was rejected: retry once with the user's default
-        log.warning("claude rejected model %r; retrying without --model", model)
-        retry = _run_once(exe, schema, system, None, stdin_text, timeout_s, is_cancelled)
-        if not isinstance(retry, LLMResult):  # defensive: no --model, nothing to reject
-            raise LLMFailed(f"Claude rejected the request: {retry}")
-        retry.model_requested = model
-        retry.model_fallback = True
-        return retry
+        raise LLMFailed("Claude Code kept refusing kitcut's command line.")
     finally:
         _SEM.release()
 
@@ -383,16 +488,22 @@ def _run_once(
     stdin_text: str,
     timeout_s: float,
     is_cancelled: Callable[[], bool] | None,
+    skip: set[str],
 ) -> LLMResult | str:
     """One CLI run. Returns the result, or (only when `model` was given and
-    rejected) the rejection message so the caller can retry without it."""
-    cmd = build_command(exe, schema, system=system, model=model)
+    rejected) the rejection message so the caller can retry without it.
+    Raises _ArgRejected when the CLI refused its command line."""
+    cmd = build_command(exe, schema, system=system, model=model, skip=skip)
     log.info(
         "claude call: %d chars in%s", len(stdin_text), f", model={model}" if model else ""
     )
     code, out, err, secs = _run_process(
         cmd, stdin_text, timeout_s=timeout_s, is_cancelled=is_cancelled
     )
+    # checked first: a refused option must never read as a model or login problem
+    rejected = _arg_rejection(code, out, err)
+    if rejected is not None:
+        raise rejected
     env = _parse_envelope(out)
 
     if env is None:
@@ -487,6 +598,7 @@ def _probe_status() -> dict:
         "api_provider": None,
         "billing": "api_key" if api_key_billing else "subscription",
         "model": configured_model(),
+        "unsupported_flags": unsupported_flags(),
         "available": False,
         "message": None,
     }

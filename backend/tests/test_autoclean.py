@@ -132,6 +132,11 @@ class TestTranscript:
 
 
 class TestChunking:
+    def test_default_chunk_size(self):
+        assert autoclean.MAX_CHUNK_WORDS == 2500
+        t = self._reel([1500, 1500])
+        assert len(autoclean.make_chunks(t)) == 2
+
     def _reel(self, sizes):
         clips = [
             Project(id=f"c{i}", name="c", source_filename="s", duration=999,
@@ -202,20 +207,37 @@ class TestValidation:
         R = autoclean.Range
         merged = autoclean.merge_ranges([
             R(10, 20, "retake", 0.8, "take", "claude"),
-            R(15, 15, "filler", 0.95, "ııı", "lexicon"),
+            R(15, 15, "filler", 0.95, "ııı", "lexicon"),  # other kind: stays its own
             R(30, 30, "filler", 0.7, "ee", "claude"),
-            R(30, 30, "filler", 0.9, "ee", "lexicon"),
-            R(31, 32, "false_start", 0.6, "x", "claude"),
+            R(30, 30, "filler", 0.9, "ee", "lexicon"),  # same span: agreement → max
+            R(31, 32, "false_start", 0.6, "x", "claude"),  # adjacent, not overlapping
             R(40, 44, "retake", 0.7, "a", "claude"),
-            R(43, 50, "retake", 0.9, "b", "claude"),
+            R(43, 50, "retake", 0.9, "b", "claude"),  # different confidence: separate
+            R(60, 64, "retake", 0.8, "c", "claude"),
+            R(63, 70, "retake", 0.8, "d", "claude"),  # same kind and confidence: joined
+            R(80, 85, "false_start", 0.8, "e", "claude"),
+            R(81, 81, "false_start", 0.55, "repeat", "lexicon"),  # inside, less sure: absorbed
         ])
         got = [(r.start, r.end, r.kind, r.confidence, r.source) for r in merged]
         assert got == [
-            (10, 20, "retake", 0.8, "claude+lexicon"),  # container decides
-            (30, 30, "filler", 0.9, "claude+lexicon"),  # same span: agreement → max
-            (31, 32, "false_start", 0.6, "claude"),  # adjacent, not overlapping
-            (40, 50, "retake", 0.9, "claude"),  # partial overlap → union
+            (10, 20, "retake", 0.8, "claude"),
+            (15, 15, "filler", 0.95, "lexicon"),
+            (30, 30, "filler", 0.9, "claude+lexicon"),
+            (31, 32, "false_start", 0.6, "claude"),
+            (40, 44, "retake", 0.7, "claude"),
+            (43, 50, "retake", 0.9, "claude"),
+            (60, 70, "retake", 0.8, "claude"),
+            (80, 85, "false_start", 0.8, "claude+lexicon"),
         ]
+
+    def test_sure_range_is_not_swallowed_by_an_unsure_one(self):
+        R = autoclean.Range
+        for kind in ("filler", "retake"):
+            merged = autoclean.merge_ranges([
+                R(0, 9, "retake", 0.6, "take", "claude"),
+                R(3, 4, kind, 0.95, "ııı", "claude"),
+            ])
+            assert [(r.start, r.end, r.confidence) for r in merged] == [(0, 9, 0.6), (3, 4, 0.95)]
 
     def test_suggestions_split_at_clip_boundary_and_map_back(self):
         a = Project(id="a", name="a", source_filename="s", duration=20,
@@ -237,6 +259,18 @@ class TestValidation:
             [autoclean.Range(2, 5, "retake", 0.5, "other note", "claude")], t
         )
         assert [s["id"] for s in again] == [s["id"] for s in sugg]  # stable ids
+
+    def test_over_removal_counts_distinct_words(self):
+        a = Project(id="a", name="a", source_filename="s", duration=20,
+                    segments=[flow("bir iki üç dört beş")])
+        t = autoclean.build_transcript([a])
+        R = autoclean.Range
+        # 3 distinct words (60%) although the two suggestions list 4
+        sugg = autoclean.to_suggestions(
+            [R(0, 2, "retake", 0.6, "", "claude"), R(1, 1, "filler", 0.9, "", "lexicon")], t
+        )
+        stats = autoclean.flag_over_removal(sugg, t)
+        assert stats[0]["suggested_words"] == 3 and stats[0]["flagged"] is False
 
     def test_over_removal_is_flagged(self):
         a = Project(id="a", name="a", source_filename="s", duration=20,
@@ -451,6 +485,122 @@ class TestApply:
         assert len(out["rejected"]) == 1
 
 
+def _words(project_id, seg_id=0):
+    return [w.removed for w in storage.load_project(project_id).segments[seg_id].words]
+
+
+class TestRevert:
+    """Undo of applied suggestions, including suggestions that share words."""
+
+    OVERLAP = json.dumps({"removals": [
+        {"start": 0, "end": 3, "kind": "retake", "confidence": 0.6, "note": "take"},
+    ]})
+
+    def _overlapping(self, monkeypatch):
+        a, _ = _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_OUTPUT", self.OVERLAP)
+        autoclean.analyze_reel("r1")
+        sugg = {s["kind"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        assert set(sugg) == {"retake", "filler"}  # the sure "ııı" kept its own suggestion
+        assert sugg["retake"]["text"] == "Merhaba tekrar ııı bugün"
+        assert sugg["filler"]["text"] == "ııı" and sugg["filler"]["confidence"] == 0.9
+        return a, sugg["retake"]["id"], sugg["filler"]["id"]
+
+    # seg 0 words: Merhaba, arkadaşlar (cut before the analysis), tekrar, ııı, bugün, kamera
+    BEFORE = [False, True, False, False, False, False]
+    ALL_CUT = [True, True, True, True, True, False]
+
+    def test_apply_records_changed_words_and_revert_restores_them(self, media, stub, monkeypatch):
+        a, retake, filler = self._overlapping(monkeypatch)
+        autoclean.apply_suggestions("r1", [filler])
+        autoclean.apply_suggestions("r1", [retake])
+        res = {s["id"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        assert res[filler]["changed_words"] == [[0, 3]]
+        assert res[retake]["changed_words"] == [[0, 0], [0, 2], [0, 4]]  # ııı was already cut
+        assert _words(a.id) == self.ALL_CUT
+
+        # the retake still removes "ııı": reverting the filler keeps it cut
+        out = autoclean.revert_suggestions("r1", [filler])
+        assert out == {"reverted": [filler], "skipped": [], "unknown": []}
+        assert _words(a.id) == self.ALL_CUT
+        res = {s["id"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        assert res[filler]["status"] == "suggested" and "changed_words" not in res[filler]
+        # ...and reverting the retake now restores everything autoclean cut
+        autoclean.revert_suggestions("r1", [retake])
+        assert _words(a.id) == self.BEFORE  # the word cut before stays cut
+
+    def test_revert_in_the_other_order(self, media, stub, monkeypatch):
+        a, retake, filler = self._overlapping(monkeypatch)
+        autoclean.apply_suggestions("r1", [retake])
+        autoclean.apply_suggestions("r1", [filler])
+        autoclean.revert_suggestions("r1", [retake])
+        assert _words(a.id) == [False, True, False, True, False, False]  # filler holds ııı
+        autoclean.revert_suggestions("r1", [filler])
+        assert _words(a.id) == self.BEFORE
+
+    def test_apply_all_then_revert_all(self, media, stub, monkeypatch):
+        a, retake, filler = self._overlapping(monkeypatch)
+        applied = autoclean.apply_suggestions("r1", "all", min_confidence=0.5)["applied"]
+        assert set(applied) == {retake, filler}
+        assert autoclean.load_result("r1")["counts"]["applied"] == 2
+        out = autoclean.revert_suggestions("r1", "all")
+        assert set(out["reverted"]) == {retake, filler}
+        assert _words(a.id) == self.BEFORE
+        counts = autoclean.load_result("r1")["counts"]
+        assert counts["applied"] == 0 and counts["suggested"] == 2
+
+    def test_revert_skips(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        ids = {s["text"]: s["id"] for s in autoclean.load_result("r1")["suggestions"]}
+        autoclean.apply_suggestions("r1", [ids["ııı"]])
+        p = storage.load_project(a.id)
+        p.segments[0].words[3].text = " eğer"
+        storage.save_project(p)
+        out = autoclean.revert_suggestions("r1", [ids["ııı"], ids["ben"], "ac_nope"])
+        assert out["reverted"] == [] and out["unknown"] == ["ac_nope"]
+        assert {(x["id"], x["reason"]) for x in out["skipped"]} == {
+            (ids["ııı"], "transcript changed since the analysis"),
+            (ids["ben"], "not applied"),
+        }
+        assert storage.load_project(a.id).segments[0].words[3].removed is True
+
+
+class TestReanalysis:
+    def test_applied_suggestions_are_carried_forward(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        ids = {s["text"]: s["id"] for s in autoclean.load_result("r1")["suggestions"]}
+        autoclean.apply_suggestions("r1", [ids["ııı"]])
+        summary = autoclean.analyze_reel("r1")
+        assert summary["applied_before"] == 1
+        res = autoclean.load_result("r1")
+        by_id = {s["id"]: s for s in res["suggestions"]}
+        assert by_id[ids["ııı"]]["status"] == "applied"
+        assert by_id[ids["ııı"]]["changed_words"] == [[0, 3]]
+        assert by_id[ids["ben"]]["status"] == "suggested"
+        assert res["counts"] == {
+            "suggested": 1, "applied": 1, "rejected": 0, "flagged": 0, "total": 2,
+        }
+        # still revertable after the re-analysis
+        autoclean.revert_suggestions("r1", [ids["ııı"]])
+        assert storage.load_project(a.id).segments[0].words[3].removed is False
+
+    def test_carried_only_while_still_removed_and_unchanged(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        ids = {s["text"]: s["id"] for s in autoclean.load_result("r1")["suggestions"]}
+        autoclean.apply_suggestions("r1", "all", min_confidence=0.5)
+        p = storage.load_project(a.id)
+        p.segments[0].words[3].removed = False  # the user put "ııı" back by hand
+        p.segments[1].words[1].text = " sen"  # and re-typed the cut "ben"
+        storage.save_project(p)
+        autoclean.analyze_reel("r1")
+        res = autoclean.load_result("r1")["suggestions"]
+        assert [(s["text"], s["status"]) for s in res] == [("ııı", "suggested")]
+        assert ids["ben"] not in {s["id"] for s in res}
+
+
 # ---- endpoints ----------------------------------------------------------------------------------
 
 
@@ -511,6 +661,36 @@ class TestEndpoints:
             assert storage.load_project(a.id).segments[0].words[2].removed is True
             assert storage.load_project(a.id).segments[0].words[3].removed is False  # rejected
 
+    def test_auto_apply_and_revert_endpoint(self, media, no_llm):
+        a, _ = _demo_reel()
+        with TestClient(app) as client:
+            r = client.post("/api/reels/r1/autoclean", json={
+                "use_llm": False, "auto_apply": True, "min_confidence": 0.8,
+            })
+            snap = _wait_job(client, r.json()["job_id"])
+            assert snap["state"] == "done" and "1 applied" in snap["message"]
+            assert _words(a.id) == [False, True, False, True, False, False]  # ııı cut
+            res = client.get("/api/reels/r1/autoclean").json()["result"]
+            assert res["counts"]["applied"] == 1 and res["counts"]["suggested"] == 1
+            applied = [s["id"] for s in res["suggestions"] if s["status"] == "applied"]
+
+            r = client.post("/api/reels/r1/autoclean/revert", json={"ids": applied + ["x"]})
+            assert r.status_code == 200
+            body = r.json()
+            assert body["reel"]["id"] == "r1" and len(body["clips"]) == 2
+            assert body["autoclean"] == {"reverted": applied, "skipped": [], "unknown": ["x"]}
+            assert _words(a.id) == [False, True, False, False, False, False]
+            r = client.post("/api/reels/r1/autoclean/revert", json={"ids": "all"})
+            assert r.json()["autoclean"]["reverted"] == []
+
+    def test_default_start_does_not_apply(self, media, no_llm):
+        a, _ = _demo_reel()
+        with TestClient(app) as client:
+            job = client.post("/api/reels/r1/autoclean").json()
+            snap = _wait_job(client, job["job_id"])
+            assert snap["state"] == "done" and "applied" not in snap["message"]
+        assert _words(a.id) == [False, True, False, False, False, False]
+
     def test_lexicon_only_request(self, media, stub):
         _demo_reel()
         with TestClient(app) as client:
@@ -528,6 +708,8 @@ class TestEndpoints:
             r = client.post("/api/reels/r1/autoclean/apply", json={"ids": "all"})
             assert r.status_code == 404
             r = client.post("/api/reels/r1/autoclean/reject", json={"ids": ["x"]})
+            assert r.status_code == 404
+            r = client.post("/api/reels/r1/autoclean/revert", json={"ids": "all"})
             assert r.status_code == 404
             r = client.post("/api/reels/r1/autoclean/apply", json={"ids": "some"})
             assert r.status_code == 422

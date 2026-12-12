@@ -1021,6 +1021,8 @@ _autoclean_jobs: dict[str, str] = {}  # reel_id -> latest analysis job id
 
 class AutocleanStart(BaseModel):
     use_llm: bool = True  # False: only the filler/repeat lexicon, no Claude call
+    auto_apply: bool = False  # apply "all" (unflagged, ≥ min_confidence) right after
+    min_confidence: float = autoclean.DEFAULT_MIN_CONFIDENCE
 
 
 class AutocleanSelection(BaseModel):
@@ -1031,22 +1033,30 @@ class AutocleanSelection(BaseModel):
 @app.post("/api/reels/{reel_id}/autoclean")
 async def start_autoclean(reel_id: str, body: AutocleanStart | None = None) -> dict:
     """Analyse the reel in a background job and store suggestions. Clips are
-    not changed. A second request while one runs returns the running job."""
+    not changed unless `auto_apply` is set (then the job applies every
+    unflagged suggestion ≥ min_confidence, like apply "all"). A second
+    request while one runs returns the running job."""
     _require_reel(reel_id)
     running = jobs.get(_autoclean_jobs.get(reel_id, ""))
     if running is not None and running.state.value in ("pending", "running"):
         return {"job_id": running.id, "already_running": True}
+    opts = body or AutocleanStart()
     job = jobs.create("autoclean")
     _autoclean_jobs[reel_id] = job.id
-    use_llm = body.use_llm if body is not None else True
-    asyncio.create_task(jobs.run(job, autoclean.make_work(reel_id, use_llm=use_llm)))
+    work = autoclean.make_work(
+        reel_id,
+        use_llm=opts.use_llm,
+        auto_apply=opts.auto_apply,
+        min_confidence=opts.min_confidence,
+    )
+    asyncio.create_task(jobs.run(job, work))
     return {"job_id": job.id}
 
 
 @app.get("/api/reels/{reel_id}/autoclean")
 def get_autoclean(reel_id: str, refresh: bool = False) -> dict:
-    """Stored suggestions (None before the first analysis), Claude's status
-    and the latest analysis job, if any."""
+    """Stored suggestions (None before the first analysis; `result.counts`
+    has per-status counts), Claude's status and the latest analysis job."""
     _require_reel(reel_id)
     job = jobs.get(_autoclean_jobs.get(reel_id, ""))
     return {
@@ -1063,6 +1073,19 @@ def apply_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
     reel = _require_reel(reel_id)
     try:
         outcome = autoclean.apply_suggestions(reel_id, body.ids, body.min_confidence)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {**_reel_detail(reel), "autoclean": outcome}
+
+
+@app.post("/api/reels/{reel_id}/autoclean/revert")
+def revert_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Undo applied suggestions ("all": every applied one): restore the words
+    each one removed (unless another applied suggestion still removes them)
+    and set them back to "suggested". Returns the updated reel detail."""
+    reel = _require_reel(reel_id)
+    try:
+        outcome = autoclean.revert_suggestions(reel_id, body.ids)
     except KeyError:
         raise HTTPException(status_code=404, detail="no autoclean result for this reel")
     return {**_reel_detail(reel), "autoclean": outcome}

@@ -13,6 +13,11 @@ app passes through to the child:
     KITCUT_STUB_REMOVE   comma-separated words: return a removal for every
                          numbered word "[N]word" on stdin with that text
     KITCUT_STUB_AUTH     JSON printed by `auth status`
+    KITCUT_STUB_UNKNOWN_FLAGS  comma-separated flags this "version" does not
+                         know: refused like the real option parser does
+                         ("error: unknown option '--x'", exit 1, no stdout)
+    KITCUT_STUB_BAD_VALUE_FLAGS  flags whose given value is refused
+                         ("error: option '--x <v>' argument 'y' is invalid")
 """
 
 from __future__ import annotations
@@ -47,6 +52,20 @@ if rec:
             "cwd_files": os.listdir("."), "pid": os.getpid(),
             "anthropic_env": sorted(k for k in os.environ if k.startswith("ANTHROPIC_")),
         }) + "\n")
+
+
+# like the real option parser: refuse before any request, first offender wins
+unknown = {f for f in os.environ.get("KITCUT_STUB_UNKNOWN_FLAGS", "").split(",") if f}
+bad_value = {f for f in os.environ.get("KITCUT_STUB_BAD_VALUE_FLAGS", "").split(",") if f}
+for k, a in enumerate(args):
+    if a in unknown:
+        sys.stderr.write(f"error: unknown option '{a}'\n")
+        sys.exit(1)
+    if a in bad_value:
+        value = args[k + 1] if k + 1 < len(args) else ""
+        sys.stderr.write(f"error: option '{a} <value>' argument '{value}' is invalid. "
+                         "Allowed choices are a, b.\n")
+        sys.exit(1)
 
 
 def envelope(**kw):

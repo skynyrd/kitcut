@@ -28,6 +28,7 @@ def stub(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-must-not-leak")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok-test-must-not-leak")
     monkeypatch.setattr(llm, "_status_cache", None)
+    monkeypatch.setattr(llm, "_UNSUPPORTED", set())
 
     class Stub:
         path = exe
@@ -198,6 +199,67 @@ class TestRunJson:
             peak = max(peak, level)
         assert len(timeline) == 10
         assert peak <= llm.MAX_CONCURRENT
+
+
+class TestCliVersions:
+    """Older/newer CLIs: optional flags are dropped, required ones mean update."""
+
+    def test_unknown_optional_flags_are_dropped_and_remembered(
+        self, stub, monkeypatch, caplog
+    ):
+        stub.mode("ok")
+        monkeypatch.setenv("KITCUT_STUB_UNKNOWN_FLAGS", "--safe-mode,--disable-slash-commands")
+        monkeypatch.setenv("KITCUT_STUB_BAD_VALUE_FLAGS", "--permission-prompts")
+        monkeypatch.setenv("KITCUT_STUB_OUTPUT", json.dumps({"removals": []}))
+        with caplog.at_level("WARNING", logger="kitcut.llm"):
+            res = llm.run_json("p", SCHEMA, system="SYS")
+            assert res.data == {"removals": []}
+            calls = stub.calls()
+            assert len(calls) == 4  # three refusals, then success
+            final = calls[-1]["args"]
+            for gone in ("--safe-mode", "--disable-slash-commands", "--permission-prompts"):
+                assert gone not in final
+            for kept in ("--strict-mcp-config", "--setting-sources", "--no-session-persistence",
+                         "--tools", "--json-schema", "--system-prompt"):
+                assert kept in final
+            # remembered for the life of the process: the next call goes straight through
+            llm.run_json("p", SCHEMA, system="SYS")
+            assert len(stub.calls()) == 5
+        warned = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warned) == 3  # once per flag
+        assert sorted(llm.unsupported_flags()) == [
+            "--disable-slash-commands", "--permission-prompts", "--safe-mode",
+        ]
+        assert llm.status(refresh=True)["unsupported_flags"] == llm.unsupported_flags()
+
+    def test_missing_system_prompt_flag_moves_instructions_to_stdin(self, stub, monkeypatch):
+        stub.mode("ok")
+        monkeypatch.setenv("KITCUT_STUB_UNKNOWN_FLAGS", "--system-prompt")
+        llm.run_json("Task.", SCHEMA, system="RULES", input_text="DATA")
+        last = stub.calls()[-1]
+        assert "--system-prompt" not in last["args"]
+        assert last["stdin"] == "RULES\n\nTask.\n\nDATA"
+
+    @pytest.mark.parametrize("flag", ["--tools", "--json-schema", "--output-format", "-p"])
+    def test_refused_required_flag_asks_for_an_update(self, stub, monkeypatch, flag):
+        stub.mode("ok")
+        monkeypatch.setenv("KITCUT_STUB_UNKNOWN_FLAGS", flag)
+        # a configured model must not turn the refusal into a model fallback
+        monkeypatch.setenv("KITCUT_CLAUDE_MODEL", "some-model")
+        with pytest.raises(llm.LLMUnavailable, match="claude update") as ei:
+            llm.run_json("p", SCHEMA)
+        assert "not signed in" not in str(ei.value)
+        assert len(stub.calls()) == 1  # no retry, with or without --model
+        assert llm.unsupported_flags() == []
+
+    def test_refused_model_option_value_is_not_a_login_problem(self, stub, monkeypatch):
+        stub.mode("ok")
+        monkeypatch.setenv("KITCUT_CLAUDE_MODEL", "some-model")
+        monkeypatch.setenv("KITCUT_STUB_BAD_VALUE_FLAGS", "--model")
+        res = llm.run_json("p", SCHEMA)
+        first, second = stub.calls()
+        assert "--model" in first["args"] and "--model" not in second["args"]
+        assert res.model_fallback is True and res.model_requested == "some-model"
 
 
 class TestStatus:
