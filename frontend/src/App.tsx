@@ -24,7 +24,6 @@ import {
   insertReelAsset,
   listReels,
   mergeClips,
-  prepareAudio,
   reelFcpxmlUrl,
   removeReelVideo,
   renameReel,
@@ -51,10 +50,13 @@ import {
   type Project,
   type Reel,
   type ReelDetail,
+  type ReelFromFolderResult,
   type ReelTimeline as ReelTimelineData,
   type ReelTranscript as ReelTranscriptData,
 } from './api'
+import { FolderImportDialog } from './components/FolderImportDialog'
 import { LibraryPanel } from './components/LibraryPanel'
+import { ProcessingPanel } from './components/ProcessingPanel'
 import { ReelSidebar } from './components/ReelSidebar'
 import { ReelSwitcher } from './components/ReelSwitcher'
 import { ReelTimeline } from './components/ReelTimeline'
@@ -62,10 +64,23 @@ import { ReelTranscript } from './components/ReelTranscript'
 import { SilenceControls } from './components/SilenceControls'
 import { EditHistory, historyAction, isTypingTarget } from './editHistory'
 import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
+import { busyClipIds, isRunning, stageTextById } from './processing'
+import { useReelProcessing, type ReelProcessing } from './useReelProcessing'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
 const REEL_KEY = 'kitcut.reelId'
+const LANGUAGE_KEY = 'kitcut.language'
+const LANGUAGES = ['auto', 'tr', 'en']
+
+function storedLanguage(): string {
+  try {
+    const value = localStorage.getItem(LANGUAGE_KEY)
+    return value && LANGUAGES.includes(value) ? value : 'auto'
+  } catch {
+    return 'auto'
+  }
+}
 const PAGE_SIZE = 5 // clips per timeline page
 
 function App() {
@@ -85,7 +100,18 @@ function App() {
   // active-clip editing state
   const [project, setProject] = useState<Project | null>(null)
   const [model, setModel] = useState('large-v3-turbo')
-  const [language, setLanguage] = useState('auto')
+  // the recognition language is remembered across visits: one person's videos
+  // are mostly in one language, and guessing it per clip can go wrong on a
+  // clip that starts with silence or music
+  const [language, setLanguageState] = useState(() => storedLanguage())
+  const setLanguage = useCallback((value: string) => {
+    setLanguageState(value)
+    try {
+      localStorage.setItem(LANGUAGE_KEY, value)
+    } catch {
+      /* private mode: just not remembered */
+    }
+  }, [])
   const [progress, setProgress] = useState(0)
   const [progressMsg, setProgressMsg] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -314,7 +340,12 @@ function App() {
 
   // bootstrap: health + open or create a reel
   useEffect(() => {
-    getHealth().then(setHealth).catch(() => setHealth(null))
+    getHealth()
+      .then((h) => {
+        setHealth(h)
+        if (MODELS.includes(h.default_model)) setModel(h.default_model) // server's pick for this machine
+      })
+      .catch(() => setHealth(null))
     ;(async () => {
       try {
         const stored = localStorage.getItem(REEL_KEY)
@@ -807,23 +838,18 @@ function App() {
   }
 
   const onTranscribeAll = useCallback(async function onTranscribeAll() {
-    transcribeAllAbortRef.current = false
-    // library-asset clips are "transcribed with zero segments" by design — skip them
-    const targets = clipsRef.current
-      .filter((c) => !c.transcribed && !c.asset_id && !busyIdsRef.current.includes(c.id))
-      .map((c) => c.id)
-    for (let i = 0; i < targets.length; i++) {
-      if (transcribeAllAbortRef.current) break
-      // overlap: extract clip N+1's audio while clip N runs ASR (the extraction
-      // is ffmpeg-cheap; ASR stays sequential to bound Whisper memory/GPU)
-      if (targets[i + 1]) void prepareAudio(targets[i + 1]).catch(() => {})
-      await transcribeClip(targets[i])
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // the server runs the whole reel (audio → transcript → cuts → clean-up),
+    // skipping finished and library clips, and keeps going if this tab closes;
+    // useReelProcessing below follows it
+    await processingRef.current?.start({
+      model_size: modelRef.current,
+      language: languageRef.current === 'auto' ? null : languageRef.current,
+    })
   }, [])
 
   const onStopTranscribe = useCallback(async function onStopTranscribe() {
     transcribeAllAbortRef.current = true
+    if (isRunning(processingRef.current?.status)) await processingRef.current?.cancel()
     if (currentJobIdRef.current) {
       try {
         await cancelJob(currentJobIdRef.current)
@@ -1229,18 +1255,88 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playerKey])
 
+  // ---- server-side processing of the whole reel ("New video from folder…",
+  // "Transcribe all"). The server owns the run; this follows it and reloads
+  // clips as they become ready, so they are usable while the rest process. ----
+  const [folderOpen, setFolderOpen] = useState(false)
+  const processing = useReelProcessing(reel?.id ?? null, onProcessedClips, setError)
+  const processingRef = useRef<ReelProcessing | null>(null)
+  processingRef.current = processing
+
+  async function onProcessedClips(ids: string[], finished: boolean) {
+    const r = reelRef.current
+    if (!r) return
+    try {
+      const detail = await getReel(r.id)
+      if (detail.reel.id !== reelRef.current?.id) return
+      setReel(detail.reel)
+      setClips(detail.clips)
+      await refreshTimeline() // also reloads the reel transcript
+      const active = activeIdRef.current
+      if (!active && detail.clips.length) goToClip(detail.clips[0].id, 0)
+      else if (active && (finished || ids.includes(active))) await loadEditingState(active)
+    } catch {
+      /* best-effort: the next update reloads again */
+    }
+  }
+
+  async function onFolderCreated(result: ReelFromFolderResult) {
+    setFolderOpen(false)
+    try {
+      await openReel(await getReel(result.reel.id))
+      await refreshReels()
+    } catch (e) {
+      setError(String(e))
+    }
+  }
+
+  const openFolderDialog = useCallback(() => setFolderOpen(true), [])
+  const closeFolderDialog = useCallback(() => setFolderOpen(false), [])
+
+  const onProcessingCancel = useCallback(() => void processingRef.current?.cancel(), [])
+  const onProcessingRetry = useCallback(() => {
+    const p = processingRef.current
+    const opts = p?.status?.options
+    void p?.start(opts ? { model_size: opts.model_size, autoclean: opts.autoclean } : {})
+  }, [])
+
+  // the run's unfinished clips count as busy (Stop button, no re-transcribe)
+  const runBusyIds = useMemo(() => busyClipIds(processing.status), [processing.status])
+  const sidebarBusyIds = useMemo(
+    () => (runBusyIds.length ? [...new Set([...busyIds, ...runBusyIds])] : busyIds),
+    [busyIds, runBusyIds],
+  )
+  const stageText = useMemo(() => stageTextById(processing.status), [processing.status])
+
   function onModel(e: ChangeEvent<HTMLSelectElement>) {
     setModel(e.target.value)
   }
 
   const transcribed = project?.status === 'transcribed'
-  const activeBusy = activeId ? busyIds.includes(activeId) : false
+  const activeBusy = activeId ? sidebarBusyIds.includes(activeId) : false
   const totals = timeline?.totals
 
   // stable element so ReelSidebar's `children` prop doesn't defeat its memo
   const libraryPanel = useMemo(
     () => <LibraryPanel onInsert={onInsertAssetAtPlayhead} />,
     [onInsertAssetAtPlayhead],
+  )
+
+  // processing panel + library panel, one stable element for the same reason
+  const sidebarExtras = useMemo(
+    () => (
+      <>
+        <ProcessingPanel
+          status={processing.status}
+          cleanup={processing.cleanup}
+          onCancel={onProcessingCancel}
+          onRetry={onProcessingRetry}
+        />
+        {libraryPanel}
+      </>
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [processing.status, processing.cleanup, libraryPanel],
   )
 
   const activeSub =
@@ -1272,6 +1368,7 @@ function App() {
           onCreate={newProject}
           onRename={renameProject}
           onDelete={removeProject}
+          onNewFromFolder={openFolderDialog}
         />
         <span className={`badge ${health?.ffmpeg ? 'good' : 'bad'}`}>
           {health?.ffmpeg ? 'backend ok' : 'backend down'}
@@ -1285,7 +1382,8 @@ function App() {
         <ReelSidebar
           clips={clips}
           activeId={activeId}
-          busyIds={busyIds}
+          busyIds={sidebarBusyIds}
+          stageText={stageText}
           progressMsg={progressMsg}
           pageSize={PAGE_SIZE}
           model={model}
@@ -1296,13 +1394,18 @@ function App() {
           onTranscribeAll={onTranscribeAll}
           onStopTranscribe={onStopTranscribe}
         >
-          {libraryPanel}
+          {sidebarExtras}
         </ReelSidebar>
 
         <div className="editor">
           {!project && (
             <section className="panel muted">
               Add videos with “+ Add videos”, then select one to start editing.
+              {!clips.length && (
+                <div className="start-folder">
+                  <button onClick={openFolderDialog}>New video from folder…</button>
+                </div>
+              )}
             </section>
           )}
 
@@ -1339,7 +1442,7 @@ function App() {
                     <button onClick={onTranscribeActive} disabled={activeBusy}>
                       {activeBusy ? 'working…' : transcribed ? 'Re-transcribe' : 'Transcribe'}
                     </button>
-                    {activeBusy && (
+                    {activeBusy && busyIds.includes(activeId ?? '') && (
                       <div className="progress">
                         <div className="bar" style={{ width: `${Math.round(progress * 100)}%` }} />
                         <span className="progress-label">{progressMsg} · {model}</span>
@@ -1501,6 +1604,15 @@ function App() {
           )}
         </div>
       </div>
+      {folderOpen && (
+        <FolderImportDialog
+          model={model}
+          language={language}
+          onLanguage={setLanguage}
+          onClose={closeFolderDialog}
+          onCreated={onFolderCreated}
+        />
+      )}
     </main>
   )
 }

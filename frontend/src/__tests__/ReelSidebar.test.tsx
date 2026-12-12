@@ -90,4 +90,23 @@ describe("ReelSidebar Component", () => {
     render(<ReelSidebar {...busyProps} />);
     expect(screen.getByText("Stop transcribing")).toBeInTheDocument();
   });
+
+  it("shows the processing stage and a missing source per clip", () => {
+    const clips = [
+      { ...mockClips[0], source_missing: true },
+      mockClips[1],
+    ];
+    render(
+      <ReelSidebar
+        {...mockProps}
+        model="small"
+        clips={clips}
+        busyIds={["clip-2"]}
+        stageText={{ "clip-2": "transcribing 40%" }}
+      />,
+    );
+    expect(screen.getByText(/source missing: reconnect the drive/)).toBeInTheDocument();
+    expect(screen.getByText(/transcribing 40%/)).toBeInTheDocument();
+    expect(screen.getByText("Stop transcribing")).toBeInTheDocument();
+  });
 });

@@ -99,6 +99,7 @@ export interface ClipSummary {
   transcribed: boolean
   proxy_ready: boolean
   asset_id?: string | null // set when the clip is an inserted library asset
+  source_missing?: boolean // the original's drive is unplugged (or the file moved)
 }
 
 export interface Reel {
@@ -592,10 +593,12 @@ export function fcpxmlUrl(id: string): string {
   return `/api/projects/${id}/export/fcpxml`
 }
 
-/** Open a WebSocket to stream job progress. Returns a close function. */
-export function watchJob(
+/** Open a WebSocket to stream job progress. Returns a close function.
+ *  `onClose` (optional) runs when the socket closes for any reason. */
+export function watchJob<D = unknown>(
   jobId: string,
-  onEvent: (e: JobEvent) => void,
+  onEvent: (e: JobEvent & { detail?: D }) => void,
+  onClose?: () => void,
 ): () => void {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   const ws = new WebSocket(`${proto}://${location.host}/ws/jobs/${jobId}`)
@@ -606,5 +609,192 @@ export function watchJob(
       /* ignore malformed frames */
     }
   }
-  return () => ws.close()
+  if (onClose) ws.onclose = () => onClose()
+  return () => {
+    ws.onclose = null
+    ws.close()
+  }
+}
+
+// ---- Folder ingest + server-side processing (backend: ingest.py, pipeline.py) ----
+
+async function postJson<T>(url: string, body?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let detail = `${res.status}`
+    try {
+      const d = (await res.json()).detail
+      // FastAPI sends a string for our own errors, a list for validation ones
+      if (d != null) detail = typeof d === 'string' ? d : JSON.stringify(d)
+    } catch {
+      /* keep the status */
+    }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+/** The native folder chooser (macOS). `{path: null}` = cancelled;
+ *  'unsupported' = no chooser on this system (ask for a path instead). */
+export async function pickFolder(): Promise<{ path: string | null } | 'unsupported'> {
+  const res = await fetch('/api/pick-folder', { method: 'POST' })
+  if (res.status === 501) return 'unsupported'
+  if (!res.ok) throw new Error(`folder chooser failed: ${res.status}`)
+  return res.json()
+}
+
+export interface ScannedFile {
+  path: string
+  name: string // relative to the scanned folder
+  size: number
+  duration: number | null
+  width: number | null
+  height: number | null
+  fps: number | null
+  recorded_at: number // epoch seconds
+  recorded_at_source: 'tag' | 'mtime' // camera's recording time, or the file date
+  in_reel: boolean
+}
+
+export interface SkippedFile {
+  path: string
+  name: string
+  reason: string
+}
+
+export interface FolderScan {
+  path: string
+  name: string // suggested video name (the folder's)
+  recursive: boolean
+  count: number
+  total_duration: number
+  files: ScannedFile[] // in recording order
+  skipped: SkippedFile[] // video files that cannot be used, with the reason
+  ignored: number // other files (sidecars, photos…)
+}
+
+export function scanFolder(
+  path: string,
+  opts: { recursive?: boolean; reelId?: string } = {},
+): Promise<FolderScan> {
+  return postJson('/api/folders/scan', {
+    path,
+    recursive: opts.recursive ?? false,
+    reel_id: opts.reelId ?? null,
+  })
+}
+
+export type ClipStage =
+  | 'queued'
+  | 'audio'
+  | 'transcribing'
+  | 'cutting'
+  | 'done'
+  | 'error'
+  | 'skipped'
+
+export interface ProcessClip {
+  id: string
+  name: string
+  duration: number
+  stage: ClipStage
+  progress: number // within the stage, 0..1
+  message: string
+  error: string | null
+  note: string | null // why it was skipped / what is left
+  proxy: 'ready' | 'building' | 'none'
+}
+
+export interface ProcessStep {
+  name: string
+  label: string
+  state: 'pending' | 'running' | 'done' | 'skipped' | 'error' | 'cancelled'
+  progress: number
+  message: string
+  summary: string | null
+  note: string | null
+  error: string | null
+}
+
+export interface ProcessStatus {
+  reel_id: string
+  job_id: string | null
+  state: 'idle' | 'running' | 'done' | 'cancelled' | 'error'
+  cancel_requested: boolean
+  progress: number
+  message: string
+  error: string | null
+  options: { model_size: string; language: string | null; autoclean: boolean } | null
+  started_at: number | null
+  finished_at: number | null
+  counts: Record<ClipStage | 'total', number>
+  clips: ProcessClip[]
+  reel_steps: ProcessStep[]
+  already_running?: boolean
+}
+
+export interface ProcessOptions {
+  model_size?: string
+  language?: string | null // null = auto-detect; leave out = the reel's last one
+  autoclean?: boolean
+}
+
+export function startProcessing(reelId: string, opts: ProcessOptions = {}): Promise<ProcessStatus> {
+  return postJson(`/api/reels/${reelId}/process`, opts)
+}
+
+export async function getProcessing(reelId: string): Promise<ProcessStatus> {
+  const res = await fetch(`/api/reels/${reelId}/process`)
+  if (!res.ok) throw new Error(`get processing failed: ${res.status}`)
+  return res.json()
+}
+
+export function cancelProcessing(reelId: string): Promise<ProcessStatus> {
+  return postJson(`/api/reels/${reelId}/process/cancel`)
+}
+
+export interface ReelFromFolderResult extends ReelDetail {
+  added: number
+  skipped: SkippedFile[]
+  process: ProcessStatus | null
+}
+
+export function createReelFromFolder(
+  path: string,
+  opts: {
+    name?: string
+    recursive?: boolean
+    autoclean?: boolean
+    model_size?: string // left out: the server's default for this machine
+    language?: string | null // null or left out: detected per clip
+  } = {},
+): Promise<ReelFromFolderResult> {
+  return postJson('/api/reels/from-folder', {
+    path,
+    name: opts.name || null,
+    recursive: opts.recursive ?? false,
+    autoclean: opts.autoclean ?? true,
+    model_size: opts.model_size ?? null,
+    language: opts.language ?? null,
+  })
+}
+
+export interface AutocleanCounts {
+  suggested: number
+  applied: number
+  rejected: number
+  flagged: number
+  total: number
+}
+
+/** The reel's stored clean-up result counts (null before the first clean-up). */
+export async function getAutocleanCounts(reelId: string): Promise<AutocleanCounts | null> {
+  const res = await fetch(`/api/reels/${reelId}/autoclean`)
+  if (!res.ok) throw new Error(`get clean-up failed: ${res.status}`)
+  const data = await res.json()
+  return data?.result?.counts ?? null
 }

@@ -14,6 +14,7 @@ interface Props {
   onAddVideos: (files: File[]) => void
   onTranscribeAll: () => void
   onStopTranscribe: () => void
+  stageText?: Record<string, string> // clip id → stage of the reel's processing run
   children?: ReactNode // extra sidebar sections (the library panel)
 }
 
@@ -38,6 +39,7 @@ export const ReelSidebar = memo(function ReelSidebar({
   onAddVideos,
   onTranscribeAll,
   onStopTranscribe,
+  stageText,
   children,
 }: Props) {
   const [dragId, setDragId] = useState<string | null>(null)
@@ -58,6 +60,7 @@ export const ReelSidebar = memo(function ReelSidebar({
   const allTranscribed = clips.length > 0 && clips.every((c) => c.transcribed)
   const transcribedCount = clips.filter((c) => c.transcribed).length
   const isTranscribingAny = busyIds.length > 0
+  const hasStages = !!stageText && Object.keys(stageText).length > 0
 
   useEffect(() => {
     if (!menu) return
@@ -67,6 +70,8 @@ export const ReelSidebar = memo(function ReelSidebar({
   }, [menu])
 
   function statusText(c: ClipSummary): string {
+    if (c.source_missing) return 'source missing: reconnect the drive'
+    if (stageText?.[c.id]) return stageText[c.id]
     if (busyIds.includes(c.id)) return 'transcribing…'
     if (c.asset_id) return 'library'
     if (c.transcribed) return c.language ?? 'transcribed'
@@ -188,7 +193,8 @@ export const ReelSidebar = memo(function ReelSidebar({
             <span className="loading-dot">●</span>
             <span className="muted">
               Transcribing {transcribedCount}/{clips.length}
-              {busyIds.length > 0 && ` · ${busyIds.length} active`}
+              {/* a reel run lists its waiting clips as busy too: the panel below has the detail */}
+              {busyIds.length > 0 && !hasStages && ` · ${busyIds.length} active`}
             </span>
           </div>
         )}

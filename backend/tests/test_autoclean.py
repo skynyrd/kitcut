@@ -568,6 +568,27 @@ class TestRevert:
         counts = autoclean.load_result("r1")["counts"]
         assert counts["applied"] == 0 and counts["suggested"] == 2
 
+    def test_what_the_user_undid_is_not_applied_again_by_itself(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        ids = {s["text"]: s["id"] for s in autoclean.load_result("r1")["suggestions"]}
+        assert set(autoclean.apply_suggestions("r1", "all", min_confidence=0.5)["applied"]) == set(ids.values())
+        autoclean.revert_suggestions("r1", [ids["ııı"]])
+        word = lambda: storage.load_project(a.id).segments[0].words[3]  # noqa: E731
+        assert word().removed is False
+        # an application nobody asked for (a processing run's) leaves it alone,
+        # now and after a new analysis has found it again
+        assert autoclean.apply_suggestions("r1", "all", min_confidence=0.5, automatic=True)["applied"] == []
+        run = autoclean.make_work("r1", use_llm=False, auto_apply=True, min_confidence=0.5)
+        assert run(lambda *_: None, lambda: False)["applied"] == 0
+        by_id = {s["id"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        assert by_id[ids["ııı"]]["status"] == "suggested" and by_id[ids["ııı"]]["undone"] is True
+        assert word().removed is False
+        # asked for, it is applied, and from then on it is an ordinary suggestion again
+        assert autoclean.apply_suggestions("r1", "all", min_confidence=0.5)["applied"] == [ids["ııı"]]
+        assert word().removed is True
+        assert "undone" not in {s["id"]: s for s in autoclean.load_result("r1")["suggestions"]}[ids["ııı"]]
+
     def test_revert_skips(self, media, no_llm):
         a, _ = _demo_reel()
         autoclean.analyze_reel("r1")

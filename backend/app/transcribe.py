@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 from pathlib import Path
 from typing import Callable
@@ -7,13 +8,28 @@ from typing import Callable
 from .models import Segment, Word
 from .storage import MODEL_DIR
 
-DEFAULT_MODEL = os.environ.get("KITCUT_MODEL", "small")
 # ASR backend: "mlx" (Apple-GPU via mlx-whisper — benchmarked 6.0× realtime on
 # an M3 Max vs 1.0× for the CPU large-v3 baseline, comparable TR quality; see
 # .plan/phase-10-transcription-speed.md) or "faster-whisper" (CPU). The mlx
 # path falls back to faster-whisper automatically when the package is missing
 # (non-Apple hardware), so "mlx" is a safe default.
 ASR_BACKEND = os.environ.get("KITCUT_ASR_BACKEND", "mlx")
+
+
+def _default_model() -> str:
+    """KITCUT_MODEL when set; otherwise by backend. `small` is weak for
+    Turkish, but it is what a CPU can run in reasonable time; on Apple Silicon
+    (mlx-whisper importable) large-v3-turbo runs several times faster than
+    realtime and is near large-v3 quality."""
+    env = os.environ.get("KITCUT_MODEL", "").strip()
+    if env:
+        return env
+    if ASR_BACKEND == "mlx" and importlib.util.find_spec("mlx_whisper") is not None:
+        return "large-v3-turbo"
+    return "small"
+
+
+DEFAULT_MODEL = _default_model()
 
 # UI model sizes → mlx-community repos (mlx-whisper loads by HF repo, not size)
 _MLX_REPOS = {
@@ -51,6 +67,7 @@ def _asr_faster_whisper(
     model_size: str,
     language: str | None,
     progress: Callable[[float, str], None] | None,
+    initial_prompt: str | None = None,
 ) -> tuple[list[Segment], str | None]:
     model = get_model(model_size)
     segments_gen, info = model.transcribe(
@@ -58,6 +75,7 @@ def _asr_faster_whisper(
         language=language,
         word_timestamps=True,
         vad_filter=False,
+        initial_prompt=initial_prompt,
     )
     total = info.duration or 0.0
     segments: list[Segment] = []
@@ -86,6 +104,7 @@ def _asr_mlx(
     model_size: str,
     language: str | None,
     progress: Callable[[float, str], None] | None,
+    initial_prompt: str | None = None,
 ) -> tuple[list[Segment], str | None]:
     """Apple-GPU Whisper via mlx-whisper. No per-segment progress callback is
     available, so progress is coarse — the run is fast enough (~20× realtime on
@@ -102,6 +121,7 @@ def _asr_mlx(
         # keep decoding window-local: conditioning on previous text makes Whisper
         # spiral into repetition loops on quiet/music spans (seen on the TR sample)
         condition_on_previous_text=False,
+        initial_prompt=initial_prompt,
     )
     segments: list[Segment] = []
     for i, seg in enumerate(result["segments"]):
@@ -129,10 +149,14 @@ def transcribe(
     model_size: str = DEFAULT_MODEL,
     language: str | None = None,
     progress: Callable[[float, str], None] | None = None,
+    initial_prompt: str | None = None,
 ) -> dict:
     """Transcribe audio with word-level timestamps.
 
     `language` None → auto-detect (handles Turkish/English).
+    `initial_prompt` is handed to the recogniser as preceding text; names and
+    terms in it are spelled the same way in the transcript (a glossary of the
+    speaker's names/terms goes here). None = no prompt.
     Returns {"language": str, "segments": list[Segment]}.
     """
     if progress:
@@ -141,12 +165,14 @@ def transcribe(
     backend = ASR_BACKEND
     if backend == "mlx":
         try:
-            segments, detected = _asr_mlx(audio_path, model_size, language, progress)
+            segments, detected = _asr_mlx(
+                audio_path, model_size, language, progress, initial_prompt
+            )
         except ImportError:
             backend = "faster-whisper"  # mlx-whisper not installed → CPU path
     if backend != "mlx":
         segments, detected = _asr_faster_whisper(
-            audio_path, model_size, language, progress
+            audio_path, model_size, language, progress, initial_prompt
         )
 
     # Refine word timestamps with forced alignment (tight boundaries are what

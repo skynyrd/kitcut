@@ -8,6 +8,7 @@ interface Props {
   onCreate: (name: string) => void
   onRename: (id: string, name: string) => void
   onDelete: (id: string) => void
+  onNewFromFolder?: () => void
 }
 
 /** Header dropdown to choose / create / rename / delete the active project (reel). */
@@ -18,6 +19,7 @@ export function ReelSwitcher({
   onCreate,
   onRename,
   onDelete,
+  onNewFromFolder,
 }: Props) {
   const [open, setOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -166,6 +168,17 @@ export function ReelSwitcher({
           ) : (
             <button className="rs-new" onClick={() => setCreating(true)}>
               + New project
+            </button>
+          )}
+          {onNewFromFolder && !creating && (
+            <button
+              className="rs-new"
+              onClick={() => {
+                setOpen(false)
+                onNewFromFolder()
+              }}
+            >
+              New video from folder…
             </button>
           )}
         </div>

@@ -52,6 +52,11 @@ def _probe_meta(clip: Project, src: Path) -> tuple[str | None, int | None]:
         fp = [int(st.st_size), int(st.st_mtime)]
     except OSError:
         fp = None
+    if fp is None and clip.probe_fp is not None:
+        # the original is unreachable (drive unplugged): the values read while
+        # it was connected still describe it — probing now would return None
+        # and shift every clip in the export
+        return clip.start_tc, clip.nb_frames
     if fp is None or clip.probe_fp != fp:
         clip.start_tc = ffmpeg_utils.start_timecode(src)
         clip.nb_frames = ffmpeg_utils.video_frame_count(src)

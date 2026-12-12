@@ -6,11 +6,12 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from fastapi import (
     FastAPI,
@@ -28,6 +29,7 @@ from pydantic import BaseModel
 from . import autoclean, llm
 from . import cuts as cutlib
 from . import fcpxml, ffmpeg_utils, peaks, storage, vad
+from . import ingest, localonly, pipeline, sources, webui
 from .jobs import jobs
 from .models import (
     AssetKind,
@@ -48,12 +50,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(localonly.LocalOnly)  # outermost: other sites' requests end here
 app.include_router(__import__(f"{__package__}.subtitles_api", fromlist=["router"]).router)  # /api/reels/{id}/subtitles...
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     jobs.bind_loop()
+    pipeline.recover_interrupted()  # clips a crash left mid-transcription
 
 
 def _ffmpeg_version() -> str | None:
@@ -159,7 +163,9 @@ def _create_clip_from_path(file_path: str, reel_id: str | None = None) -> Projec
 
 # ---- Playback proxies: lightweight 720p copies the browser can scrub smoothly ----
 
-_proxy_sem = asyncio.Semaphore(1)  # serialize encodes so "build N proxies" ≠ N concurrent ffmpegs
+# bound concurrent encodes so "build N proxies" ≠ N concurrent ffmpegs; how many
+# fit depends on the encoder and the machine (see ffmpeg_utils.proxy_concurrency)
+_proxy_sem = asyncio.Semaphore(ffmpeg_utils.proxy_concurrency())
 _proxy_inflight: set[str] = set()  # clips currently building, to de-dup enqueues
 
 
@@ -167,7 +173,7 @@ def _build_proxy_blocking(project_id: str) -> None:
     """Build the proxy under a temp name, then atomically publish it, so the
     `/proxy` endpoint never serves a half-written file."""
     src = storage.find_source(project_id)
-    if src is None:
+    if src is None or not src.exists():  # none, or its drive is unplugged
         return
     final = storage.proxy_path(project_id)
     tmp = final.with_name("proxy.building.mp4")
@@ -234,6 +240,7 @@ def _clip_summary(p: Project) -> dict:
         "transcribed": bool(p.segments),
         "proxy_ready": storage.proxy_path(p.id).exists(),
         "asset_id": p.asset_id,
+        "source_missing": sources.is_missing(p.id),  # original's drive unplugged
     }
 
 
@@ -385,7 +392,7 @@ def get_reel_peaks(reel_id: str, clips: str | None = None) -> dict:
     ]
     if not reel_clips:
         raise HTTPException(status_code=404, detail="reel has no audio")
-    return peaks.reel_peaks([(p, _ensure_audio(p.id)) for p in reel_clips])
+    return peaks.reel_peaks([(p, sources.audio_if_available(p.id)) for p in reel_clips])
 
 
 @app.post("/api/reels/{reel_id}/videos")
@@ -491,8 +498,9 @@ def update_reel_cut_params(reel_id: str, params: CutParams, apply: str = "all") 
             p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None
         ]
         if clips:
+            apply = sources.skip_missing(lambda c: _apply_cut_params(c, params))
             with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
-                list(pool.map(lambda c: _apply_cut_params(c, params), clips))
+                list(pool.map(apply, clips))
     return _reel_detail(reel)
 
 
@@ -797,10 +805,7 @@ def get_project(project_id: str) -> Project:
 @app.get("/api/projects/{project_id}/video")
 def get_video(project_id: str) -> FileResponse:
     _require_project(project_id)
-    src = storage.find_source(project_id)
-    if src is None:
-        raise HTTPException(status_code=404, detail="source not found")
-    return FileResponse(src)
+    return FileResponse(sources.require(project_id))
 
 
 @app.get("/api/projects/{project_id}/proxy")
@@ -811,10 +816,7 @@ def get_proxy(project_id: str) -> FileResponse:
     proxy = storage.proxy_path(project_id)
     if proxy.exists():
         return FileResponse(proxy)
-    src = storage.find_source(project_id)
-    if src is None:
-        raise HTTPException(status_code=404, detail="source not found")
-    return FileResponse(src)
+    return FileResponse(sources.require(project_id))
 
 
 @app.get("/api/projects/{project_id}/audio")
@@ -827,17 +829,9 @@ def get_audio(project_id: str) -> FileResponse:
 
 
 def _ensure_audio(project_id: str) -> Path:
-    audio = storage.audio_path(project_id)
-    # a split half shares its sibling's audio via symlink; if the sibling's dir
-    # was deleted the link dangles — drop it and re-extract from the source
-    if audio.is_symlink() and not audio.exists():
-        audio.unlink()
-    if not audio.exists():
-        src = storage.find_source(project_id)
-        if src is None:
-            raise HTTPException(status_code=404, detail="source not found")
-        ffmpeg_utils.extract_audio(src, audio)
-    return audio
+    # extracted once even when several requests (and the pipeline) ask at
+    # the same time; a clear 409 when the source's drive is unplugged
+    return sources.ensure_audio(project_id)
 
 
 @app.get("/api/projects/{project_id}/cuts")
@@ -908,8 +902,9 @@ def reset_reel_cuts(reel_id: str) -> dict:
     reel = _require_reel(reel_id)
     clips = [p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None]
     if clips:
+        reset = sources.skip_missing(lambda c: _apply_cut_params(c, c.cut_params, reset=True))
         with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
-            list(pool.map(lambda c: _apply_cut_params(c, c.cut_params, reset=True), clips))
+            list(pool.map(reset, clips))
     return _reel_detail(reel)
 
 
@@ -934,6 +929,7 @@ def export_fcpxml(project_id: str) -> Response:
     src = storage.find_source(project_id)
     if src is None:
         raise HTTPException(status_code=404, detail="source not found")
+    sources.check_exportable(project, src)
     xml = fcpxml.build_fcpxml(project, src)
     return Response(
         content=xml,
@@ -953,6 +949,7 @@ def export_reel_fcpxml(reel_id: str, transitions: bool = True) -> Response:
         src = storage.find_source(cid)
         if src is None:
             raise HTTPException(status_code=404, detail=f"source missing for clip {cid}")
+        sources.check_exportable(p, src)
         clips.append((p, src))
     if not clips:
         raise HTTPException(status_code=400, detail="reel has no videos to export")
@@ -1113,65 +1110,93 @@ class TranscribeRequest(BaseModel):
     language: str | None = None  # None = auto-detect (tr/en)
 
 
-def _transcribe_work(project_id: str, model_size: str, language: str | None):
-    def work(progress, is_cancelled):
+# One speech-recognition run at a time, whoever asks (the per-clip transcribe
+# job or a reel's processing pipeline): the model is large, and two runs side
+# by side only slow each other down.
+_ASR_LOCK = threading.Lock()
+
+
+def transcribe_clip(
+    project_id: str,
+    model_size: str,
+    language: str | None,
+    progress: Callable[[float, str], None],
+    is_cancelled: Callable[[], bool],
+    initial_prompt: str | None = None,
+) -> dict:
+    """Transcribe one clip and detect its speech, saving both on the clip.
+
+    Shared by the per-clip transcribe job (`_transcribe_work`) and the reel
+    pipeline (`pipeline.py`). On failure the clip is left with status `error`
+    and the message, and the exception propagates. `initial_prompt` goes to
+    the recogniser (see `transcribe.transcribe`)."""
+
+    def check() -> None:
         if is_cancelled():
             raise RuntimeError("transcription cancelled")
 
-        project = _require_project(project_id)
-        project.status = ProjectStatus.extracting
-        project.error = None
+    check()
+    project = _require_project(project_id)
+    project.status = ProjectStatus.extracting
+    project.error = None
+    storage.save_project(project)
+    try:
+        check()
+        progress(0.02, "extracting audio")
+        # reuses a fresh extraction (the pipeline extracts the next clips while
+        # this one is transcribing); audio depends only on the source
+        audio = sources.ensure_audio(project_id, fresh=True)
+        check()
+
+        project.status = ProjectStatus.transcribing
         storage.save_project(project)
+
+        if not _ASR_LOCK.acquire(blocking=False):
+            progress(0.03, "waiting for another transcription to finish")
+            _ASR_LOCK.acquire()
         try:
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
-
-            progress(0.02, "extracting audio")
-            src = storage.find_source(project_id)
-            if src is None:
-                raise FileNotFoundError("source video missing")
-            # reuse a fresh extraction (the prepare-audio prefetch ran while the
-            # previous clip was transcribing); audio depends only on the source
-            audio = storage.audio_path(project_id)
-            if not _audio_fresh(audio, src):
-                ffmpeg_utils.extract_audio(src, audio)
-
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
-
-            project.status = ProjectStatus.transcribing
-            storage.save_project(project)
-
+            check()
             result = transcribe(
-                storage.audio_path(project_id),
+                audio,
                 model_size=model_size,
                 language=language,
                 progress=progress,
+                initial_prompt=initial_prompt,
             )
+        finally:
+            _ASR_LOCK.release()
+        check()
 
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
-
-            project.segments = result["segments"]
-            project.language = result["language"]
-            project.aligned = result.get("aligned", False)
-            project.align_error = result.get("align_error")
-            progress(0.98, "detecting speech (VAD)")
-            project.speech_regions = _speech_regions_cached(
-                project, storage.audio_path(project_id), project.cut_params.vad_threshold
-            )
-            project.speech_threshold = project.cut_params.vad_threshold
-            project.status = ProjectStatus.transcribed
-            storage.save_project(project)
-            return {
-                "language": result["language"],
-                "segments": len(result["segments"]),
-            }
-        except Exception as exc:
+        if not storage.project_json_path(project_id).exists():
+            # the clip was deleted while the recogniser ran: saving now would
+            # bring back an orphan copy of it
+            return {"removed": True}
+        project.segments = result["segments"]
+        project.language = result["language"]
+        project.aligned = result.get("aligned", False)
+        project.align_error = result.get("align_error")
+        progress(0.98, "detecting speech (VAD)")
+        project.speech_regions = _speech_regions_cached(
+            project, audio, project.cut_params.vad_threshold
+        )
+        project.speech_threshold = project.cut_params.vad_threshold
+        project.status = ProjectStatus.transcribed
+        storage.save_project(project)
+        return {
+            "language": result["language"],
+            "segments": len(result["segments"]),
+        }
+    except Exception as exc:
+        if storage.project_json_path(project_id).exists():
             project.status = ProjectStatus.error
             project.error = str(exc)
             storage.save_project(project)
-            raise
+        raise
+
+
+def _transcribe_work(project_id: str, model_size: str, language: str | None):
+    def work(progress, is_cancelled):
+        return transcribe_clip(project_id, model_size, language, progress, is_cancelled)
 
     return work
 
@@ -1186,12 +1211,7 @@ async def start_transcribe(project_id: str, req: TranscribeRequest) -> dict:
     return {"job_id": job.id}
 
 
-def _audio_fresh(audio: Path, src: Path) -> bool:
-    """The extracted WAV exists and is newer than the source it came from."""
-    try:
-        return audio.exists() and audio.stat().st_mtime >= src.stat().st_mtime
-    except OSError:
-        return False
+_audio_fresh = sources.audio_fresh  # (moved; kept for callers of the old name)
 
 
 _prepare_inflight: set[str] = set()
@@ -1214,7 +1234,7 @@ async def prepare_audio(project_id: str) -> dict:
 
     async def run() -> None:
         try:
-            await asyncio.to_thread(ffmpeg_utils.extract_audio, src, audio)
+            await asyncio.to_thread(sources.ensure_audio, project_id, True)
         except Exception as exc:  # noqa: BLE001 - prefetch is best-effort
             print(f"prepare-audio failed for {project_id}: {exc}")
         finally:
@@ -1272,18 +1292,30 @@ async def ws_job(ws: WebSocket, job_id: str) -> None:
         await ws.close()
         return
 
-    await ws.send_json(job.snapshot())
-    if job.state.value in ("done", "error"):
-        await ws.close()
-        return
-
+    # every socket has its own subscription (two tabs, or a tab that
+    # reconnects, all get the events); taken before the first snapshot so
+    # nothing falls between the two
+    events = job.subscribe()
     try:
+        await ws.send_json(job.snapshot())
+        if job.state.value in ("done", "error"):
+            return
         while True:
-            event = await job.queue.get()
+            event = await events.get()
             await ws.send_json(event)
             if event.get("state") in ("done", "error"):
                 break
-    except WebSocketDisconnect:
-        return
+    except (WebSocketDisconnect, RuntimeError):
+        return  # the client went away
     finally:
-        await ws.close()
+        job.unsubscribe(events)
+        try:
+            await ws.close()
+        except RuntimeError:
+            pass  # already closed by the client
+
+
+# ---- folder ingest, reel processing pipeline, and the built web UI ----
+app.include_router(ingest.router)
+app.include_router(pipeline.router)
+webui.install(app)  # serves frontend/dist when built (one-server mode)

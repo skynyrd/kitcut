@@ -1,13 +1,36 @@
 from __future__ import annotations
 
+import functools
 import json
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 class FFmpegError(RuntimeError):
     pass
+
+
+def _creation_time(value: str | None) -> float | None:
+    """A container `creation_time` tag (ISO 8601, UTC by the QuickTime/MP4
+    convention) as epoch seconds. Cameras with an unset clock write 1904/1970
+    dates; those (and anything unparsable) count as no tag at all."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace(" ", "T"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if dt.year < 1990:
+        return None
+    return dt.timestamp()
 
 
 def _fraction(value: str | None) -> float | None:
@@ -49,6 +72,11 @@ def probe(path: Path) -> dict:
     elif video and video.get("duration"):
         duration = _fraction(video["duration"])
 
+    # recording time: the container tag, else the video stream's own tag
+    created = _creation_time((fmt.get("tags") or {}).get("creation_time"))
+    if created is None and video:
+        created = _creation_time((video.get("tags") or {}).get("creation_time"))
+
     return {
         "duration": duration,
         "width": video.get("width") if video else None,
@@ -58,6 +86,7 @@ def probe(path: Path) -> dict:
         "audio_rate": int(audio["sample_rate"])
         if audio and audio.get("sample_rate")
         else None,
+        "creation_time": created,  # epoch seconds, or None when untagged
     }
 
 
@@ -107,23 +136,102 @@ def extract_audio(src: Path, dst: Path, sample_rate: int = 16000) -> Path:
     was off by that offset. audio.wav files made then are not redone: such a
     clip keeps the old word times until it is analysed again, and meanwhile
     its render audio (made the new way) is off from them by the offset; its
-    export is no worse than before."""
+    export is no worse than before.
+
+    Written under a temporary name and renamed into place, so a reader (the
+    waveform, speech detection) never sees a half-written file and a failed
+    run leaves no truncated WAV behind."""
     from .engine.audio_io import AudioIOError, decode_from_first_frame
 
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # still ends in the destination's suffix: ffmpeg picks the container by it
+    tmp = dst.with_name(f"{dst.stem}.{uuid.uuid4().hex[:8]}.part{dst.suffix}")
     try:
-        decode_from_first_frame(src, dst, ["-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"])
+        decode_from_first_frame(src, tmp, ["-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"])
+        os.replace(tmp, dst)
     except AudioIOError as e:
         raise FFmpegError(str(e) or "ffmpeg audio extraction failed") from e
+    finally:
+        tmp.unlink(missing_ok=True)
     return dst
+
+
+# ---- Playback proxies -------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=1)
+def available_encoders() -> frozenset[str]:
+    """Names of the encoders this ffmpeg build has (`ffmpeg -encoders`)."""
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset()
+    names = set()
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        # rows look like " V....D libx264   libx264 H.264 / AVC ..."
+        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] in "VAS":
+            names.add(parts[1])
+    return frozenset(names)
+
+
+def proxy_uses_hardware() -> bool:
+    """macOS with VideoToolbox: the hardware H.264 encoder does the proxies."""
+    return sys.platform == "darwin" and "h264_videotoolbox" in available_encoders()
+
+
+def proxy_concurrency() -> int:
+    """How many proxies to encode at once. KITCUT_PROXY_JOBS overrides.
+
+    VideoToolbox (Apple Silicon) keeps 2 encodes in flight on its media
+    engine, leaving the CPU to decoding and transcription (not measured here:
+    the numbers below are from Linux). The software encoder is CPU-bound and
+    x264 already spreads one encode over all cores: measured on 4 cores with
+    six 2-minute 720p clips, one at a time with 4 threads and two at a time
+    with 2 threads each both took 92 s in all, but one at a time had the first
+    proxy after 16 s instead of 28 s. So: one encode per 8 cores, at most
+    three (x264 gains little from more than ~8 threads on 720p)."""
+    env = os.environ.get("KITCUT_PROXY_JOBS", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    if proxy_uses_hardware():
+        return 2
+    return max(1, min(3, (os.cpu_count() or 2) // 8))
+
+
+def _proxy_video_args(bitrate: str) -> list[str]:
+    if proxy_uses_hardware():
+        # macOS only (not exercised by the Linux test suite): a 4K 10-bit HEVC
+        # source transcodes in seconds on the media engine
+        return ["-c:v", "h264_videotoolbox", "-b:v", bitrate]
+    # Software H.264: "veryfast" is ~6x realtime for 720p on 2 cores; the CRF
+    # keeps quiet talking-head shots small and the cap bounds busy ones.
+    # Threads are split between the encodes running at the same time.
+    threads = max(1, (os.cpu_count() or 2) // proxy_concurrency())
+    return [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-maxrate", bitrate, "-bufsize", "8M", "-threads", str(threads),
+    ]
+
+
+def _low_priority(cmd: list[str]) -> list[str]:
+    """Run under `nice` so proxy encodes yield the CPU to transcription and to
+    the UI's own requests. (The proxy is a convenience; transcription is what
+    the user waits for.)"""
+    nice = shutil.which("nice")
+    return [nice, "-n", "10", *cmd] if nice else cmd
 
 
 def build_proxy(src: Path, dst: Path, height: int = 720, bitrate: str = "4M") -> Path:
     """Build a lightweight preview proxy: 8-bit H.264 + AAC in a 16:9 box of the
     given height, faststart, with a keyframe every 0.5s for snappy scrubbing.
 
-    Hardware-encoded via VideoToolbox so a 4K 10-bit HEVC source transcodes in
-    seconds. Preview-only — export still references the camera original."""
+    Hardware-encoded via VideoToolbox on macOS when this ffmpeg has it, else
+    software x264 (see `_proxy_video_args`); either way at low CPU priority.
+    Preview-only — export still references the camera original."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     box_w = round(height * 16 / 9)
     cmd = [
@@ -135,8 +243,7 @@ def build_proxy(src: Path, dst: Path, height: int = 720, bitrate: str = "4M") ->
         "-dn",  # drop mapped data streams
         "-write_tmcd", "0",  # stop the mp4 muxer synthesizing an iPhone timecode track
         "-vf", f"scale={box_w}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2",
-        "-c:v", "h264_videotoolbox",
-        "-b:v", bitrate,
+        *_proxy_video_args(bitrate),
         "-pix_fmt", "yuv420p",
         "-force_key_frames", "expr:gte(t,n_forced*0.5)",
         "-c:a", "aac",
@@ -144,7 +251,7 @@ def build_proxy(src: Path, dst: Path, height: int = 720, bitrate: str = "4M") ->
         "-movflags", "+faststart",
         str(dst),
     ]
-    out = subprocess.run(cmd, capture_output=True, text=True)
+    out = subprocess.run(_low_priority(cmd), capture_output=True, text=True)
     if out.returncode != 0:
         raise FFmpegError(out.stderr.strip() or "ffmpeg proxy build failed")
     return dst

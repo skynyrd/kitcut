@@ -66,14 +66,22 @@ def ensure_peaks(project_id: str, wav_path: Path) -> dict:
     return data
 
 
-def reel_peaks(clips: list[tuple[Project, Path]]) -> dict:
+def reel_peaks(clips: list[tuple[Project, Path | None]]) -> dict:
     """Concatenated peaks for clips in running order, each sliced to its trim
-    window — the payload the timeline draws directly (no audio decode)."""
+    window — the payload the timeline draws directly (no audio decode).
+    A clip without audio (`None`: its source drive is unplugged and it was
+    never extracted) is drawn as silence of its length, so the rest of the
+    waveform still lines up."""
     mins: list[int] = []
     maxs: list[int] = []
     for p, wav in clips:
-        data = ensure_peaks(p.id, wav)
         lo_t, hi_t = p.window()
+        if wav is None:
+            flat = [0] * max(0, int(round((hi_t - lo_t) * RATE)))
+            mins.extend(flat)
+            maxs.extend(flat)
+            continue
+        data = ensure_peaks(p.id, wav)
         a = max(0, int(round(lo_t * RATE)))
         b = min(len(data["min"]), int(round(hi_t * RATE)))
         mins.extend(data["min"][a:b])

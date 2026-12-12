@@ -190,3 +190,6 @@ class Reel(BaseModel):
     # left-clip ids whose *following* clip-to-clip transition is suppressed
     # (clip junctions are auto-on by default; this is the per-junction opt-out)
     disabled_junctions: list[str] = Field(default_factory=list)
+    # speech-recognition language last chosen for this reel's processing run
+    # (None = auto-detect); the next run without an explicit language uses it
+    language: str | None = None

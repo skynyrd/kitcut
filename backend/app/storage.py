@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import threading
 from pathlib import Path
 
 from .models import LibraryAsset, Project, Reel
@@ -77,9 +79,19 @@ def delete_project(project_id: str, keep_uploads: bool = False) -> None:
             f.unlink(missing_ok=True)
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write via a temp file + rename. Background processing saves clips while
+    requests read them; a reader catching a half-written file would get None
+    from `load_project` and treat the clip as gone. The temp name is unique
+    per thread so two concurrent writers never share it."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def save_project(project: Project) -> None:
     ensure_project_dir(project.id)
-    project_json_path(project.id).write_text(project.model_dump_json(indent=2))
+    _write_atomic(project_json_path(project.id), project.model_dump_json(indent=2))
 
 
 def load_project(project_id: str) -> Project | None:
@@ -122,7 +134,7 @@ def reel_audio_meta_path(reel_id: str, key: str = "") -> Path:
 
 def save_reel(reel: Reel) -> None:
     REELS_DIR.mkdir(parents=True, exist_ok=True)
-    reel_json_path(reel.id).write_text(reel.model_dump_json(indent=2))
+    _write_atomic(reel_json_path(reel.id), reel.model_dump_json(indent=2))
 
 
 def load_reel(reel_id: str) -> Reel | None:

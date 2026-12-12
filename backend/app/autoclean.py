@@ -663,7 +663,15 @@ def analyze_reel(
             for s in previous.get("suggestions", [])
             if s.get("status") == "rejected" and s.get("clip_id") and s.get("words")
         }
+        # likewise what the user applied and then undid: found again, it stays undone
+        undone = {
+            _suggestion_id(s["clip_id"], s["kind"], s["words"])
+            for s in previous.get("suggestions", [])
+            if s.get("undone") and s.get("clip_id") and s.get("words")
+        }
         for s in suggestions:
+            if s["id"] in undone:
+                s["undone"] = True
             if s["id"] in rejected:
                 s["id"], s["status"] = rejected[s["id"]], "rejected"
         carried = _carry_applied(previous, now)
@@ -715,14 +723,15 @@ def make_work(
 ):
     """A `jobs.run` work function: (progress, is_cancelled) -> summary. With
     `auto_apply`, every unflagged suggestion at or above `min_confidence` is
-    applied right after the analysis (the rules of apply "all")."""
+    applied right after the analysis (the rules of apply "all"), except those
+    the user applied and undid before."""
 
     def work(progress: ProgressFn, is_cancelled: Callable[[], bool]) -> dict:
         summary = analyze_reel(
             reel_id, use_llm=use_llm, progress=progress, is_cancelled=is_cancelled
         )
         if auto_apply:
-            out = apply_suggestions(reel_id, "all", min_confidence)
+            out = apply_suggestions(reel_id, "all", min_confidence, automatic=True)
             summary["applied"] = len(out["applied"])
             progress(
                 1.0, f"{summary['suggestions']} suggestions, {summary['applied']} applied"
@@ -785,13 +794,15 @@ def follow_edit(result: dict | None, edit: WordEdit) -> bool:
     return bool(changed)
 
 
-def _select(suggestions: list[dict], ids: list[str] | str, min_confidence: float) -> tuple[list[dict], list[str]]:
+def _select(suggestions: list[dict], ids: list[str] | str, min_confidence: float,
+            skip_undone: bool = False) -> tuple[list[dict], list[str]]:
     if ids == "all":
         chosen = [
             s for s in suggestions
             if s.get("status") == "suggested"
             and float(s.get("confidence", 0)) >= min_confidence
             and not s.get("flagged")
+            and not (skip_undone and s.get("undone"))
         ]
         return chosen, []
     wanted = list(dict.fromkeys(ids))
@@ -800,19 +811,23 @@ def _select(suggestions: list[dict], ids: list[str] | str, min_confidence: float
 
 
 def apply_suggestions(
-    reel_id: str, ids: list[str] | str, min_confidence: float = DEFAULT_MIN_CONFIDENCE
+    reel_id: str, ids: list[str] | str, min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    automatic: bool = False,
 ) -> dict:
     """Mark the chosen suggestions' words `removed` (added to the existing
     removed set; nothing is ever un-removed), save the clips and mark the
     suggestions applied. `ids="all"` takes every still-suggested, unflagged
-    suggestion with confidence ≥ min_confidence. A suggestion whose words no
+    suggestion with confidence ≥ min_confidence. With `automatic` (nobody
+    asked for this particular application: it follows an analysis by itself)
+    "all" leaves out what the user applied and then undid
+    (`revert_suggestions`): their decision stands. A suggestion whose words no
     longer match the transcript (re-transcribed, edited) is skipped."""
     with _LOCK:
         result = load_result(reel_id)
         if result is None:
             raise KeyError("no autoclean result for this reel")
         reel = storage.load_reel(reel_id)
-        chosen, unknown = _select(result.get("suggestions", []), ids, min_confidence)
+        chosen, unknown = _select(result.get("suggestions", []), ids, min_confidence, skip_undone=automatic)
         applied: list[str] = []
         skipped: list[dict] = [
             {"id": s["id"], "reason": "already applied"}
@@ -844,6 +859,7 @@ def apply_suggestions(
                 s["status"] = "applied"
                 s["applied_at"] = time.time()
                 s["changed_words"] = flipped
+                s.pop("undone", None)
                 applied.append(s["id"])
             if changed:
                 storage.save_project(project)
@@ -855,7 +871,10 @@ def revert_suggestions(reel_id: str, ids: list[str] | str) -> dict:
     """Undo applied suggestions (`"all"`: every applied one): restore exactly
     the words each one flipped, except words another applied suggestion
     still removes (that one takes them over, so reverting it later restores
-    them), and set the status back to "suggested"."""
+    them), and set the status back to "suggested", marked `undone`: an
+    application nobody asked for (the one a processing run makes after its
+    analysis) leaves an undone suggestion alone from then on, also after a new
+    analysis finds it again. Applying it on request still works."""
     with _LOCK:
         result = load_result(reel_id)
         if result is None:
@@ -908,6 +927,7 @@ def revert_suggestions(reel_id: str, ids: list[str] | str) -> dict:
                         w.removed = False
                         changed = True
                 s["status"] = "suggested"
+                s["undone"] = True
                 s.pop("changed_words", None)
                 s.pop("applied_at", None)
                 reverted.append(s["id"])

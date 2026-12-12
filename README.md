@@ -9,29 +9,32 @@ optional embedded/burned-in subtitles.
 
 ## Requirements
 - macOS (Apple Silicon), FFmpeg on PATH
-- Python 3.12+, Node 20.12+
+- Python 3.12+, Node 20.12+ (`brew install python node ffmpeg`)
 
-## Run (dev)
+## Run
 
-Backend (FastAPI, port 8000):
-
-```bash
-cd backend
-python3 -m venv .venv            # first time only
-./.venv/bin/pip install -r requirements.txt   # first time only
-./.venv/bin/uvicorn app.main:app --reload --port 8000
-```
-
-Frontend (Vite + React, port 5173):
+Double-click `kitcut.command`, or:
 
 ```bash
-cd frontend
-npm install                      # first time only
-npm run dev
+make run
 ```
 
-Open http://localhost:5173 — the page shows live backend health (status + detected ffmpeg).
-The Vite dev server proxies `/api` and `/ws` to the backend on port 8000.
+The first run installs the Python and npm dependencies and builds the interface (a few
+minutes); later runs only redo what changed. kitcut then runs as one server on
+http://127.0.0.1:8000 and opens it in your browser. Ctrl-C (or closing the window) stops it.
+
+Start a video with **New video from folder…**: pick the folder with the day's clips, check the
+list (recording order), press Start. Transcription, cut settings and the clean-up run on the
+server, so the browser tab can be closed meanwhile; clips become editable as they finish.
+
+kitcut answers only its own pages on this computer: requests from other sites open in the
+same browser are refused. To use it from another device on your network, start it with
+`HOST=0.0.0.0 KITCUT_ALLOWED_HOSTS=<this computer's name or address> make run`.
+
+## Develop
+
+`make dev` runs the backend (port 8000, auto-reload) and the Vite dev server (port 5173, hot
+reload) together; open http://localhost:5173. `make test` runs both test suites.
 
 ## Layout
 - `backend/` — FastAPI app (`app/main.py`), transcription/silence/cut/render modules (added per phase)
