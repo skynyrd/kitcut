@@ -606,6 +606,19 @@
   color: #d35400;
 }
 
+/* in a row of the list the marks take what is left of the line and end in "…" (the whole text is
+   in the title) */
+.rv-cut-meta > span {
+  flex: none;
+}
+
+.rv-cut-meta > .rv-flags {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .rv-empty {
   padding: 12px 4px;
   font-size: 0.85rem;

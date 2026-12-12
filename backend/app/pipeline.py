@@ -988,8 +988,9 @@ def start(
     Must be called on the server's event loop. `language` left out = the
     reel's last used language (else auto-detect); given (None = auto) it is
     remembered on the reel for next time. `subtitle_languages` given (e.g.
-    ["tr", "en"]) become the reel's subtitle languages; a list the subtitles
-    do not accept is HTTP 400. Without `initial_prompt` the recogniser gets
+    ["tr", "en"]) become the reel's subtitle languages, also when a run is
+    already going (its subtitles step reads them when it gets there); a list
+    the subtitles do not accept is HTTP 400. Without `initial_prompt` the recogniser gets
     the glossary's terms (`glossary.whisper_prompt`), when there are any."""
     if subtitle_languages is not None:
         try:
@@ -997,13 +998,14 @@ def start(
         except subtitle_store.SubtitleError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
     current = _runs.get(reel_id)
-    if current is not None and current.state == "running":
-        return {**current.status(), "already_running": True}
+    running = current is not None and current.state == "running"
     reel = storage.load_reel(reel_id)
-    if reel is None:
+    if reel is None and not running:
         raise HTTPException(status_code=404, detail="reel not found")
-    if subtitle_languages is not None:
+    if subtitle_languages is not None and reel is not None:
         subtitle_store.update_settings(reel_id, languages=subtitle_languages)
+    if running:
+        return {**current.status(), "already_running": True}
     if initial_prompt is None:
         initial_prompt = glossary.whisper_prompt() or None
     if language is _UNSET:

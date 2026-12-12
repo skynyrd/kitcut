@@ -1458,7 +1458,7 @@ function App() {
           {health?.ffmpeg ? 'backend ok' : 'backend down'}
         </span>
       </header>
-      <p className="tagline">multi-video silence-cutting + transcript editing</p>
+      <p className="tagline">from raw clips to a finished video</p>
 
       {error && <p className="bad error-box">{error}</p>}
 

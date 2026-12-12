@@ -957,6 +957,14 @@ class TestHTTP:
             job_id = first["job_id"]
             again = client.post("/api/reels/reel_t/process", json={}).json()
             assert again["already_running"] is True and again["job_id"] == job_id
+            # subtitle languages chosen while it runs are the reel's all the same (its subtitles
+            # step has not started yet), a list that is not accepted is still refused
+            assert subtitle_store.load("reel_t")["settings"]["languages"] is None
+            r = client.post("/api/reels/reel_t/process", json={"subtitle_languages": ["tr", "xx"]})
+            assert r.status_code == 400
+            again = client.post("/api/reels/reel_t/process", json={"subtitle_languages": ["tr", "en"]}).json()
+            assert again["already_running"] is True and again["job_id"] == job_id
+            assert subtitle_store.load("reel_t")["settings"]["languages"] == ["tr", "en"]
 
             assert env.asr.started[ids[1]].wait(10)
             # a tab subscribes, then goes away
