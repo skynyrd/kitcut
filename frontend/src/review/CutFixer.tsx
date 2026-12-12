@@ -1,14 +1,11 @@
 /** Fixing the selected cut: the pause left there, where the part before
- *  ends and the part after starts (a frame at a time), the breath, back to
- *  automatic. Each change is sent at once; the cut is played again when the
- *  new sound is there. */
+ *  ends and the part after starts (all a frame at a time), the breath, back
+ *  to automatic. Each change is sent at once; the cut is played again when
+ *  the new sound is there. */
 import { useEffect, useState } from 'react'
 import { explainSeam, type Breaths, type PlanSeam, type SeamAdjust, type SeamExplain } from './planApi'
-import { cutWords, flagTexts, KIND_TEXT } from './cuts'
+import { cutWords, flagTexts, KIND_TEXT, MAX_PAUSE, pauseLimitText, steppedPause } from './cuts'
 import { fmtSeconds, fmtTime } from './timing'
-
-const PAUSE_STEP = 0.02
-const MAX_PAUSE = 5
 
 interface Props {
   reelId: string
@@ -33,18 +30,13 @@ function framesText(n: number, frameS: number): string {
   return `${n > 0 ? 'later' : 'earlier'} by ${Math.abs(n)} ${f} (${ms} ms)`
 }
 
-function round3(x: number): number {
-  return Math.round(x * 1000) / 1000
-}
-
 export function CutFixer(props: Props) {
   const { reelId, seam, n, total, adjust, frameS, wholeBreaths, clipName, checked, busy, onChange, onReplay, onToggleChecked } =
     props
   const w = cutWords(seam)
   const flags = flagTexts(seam.flags)
-  const pauseNow = adjust.pause ?? seam.pause
   const changed = adjust.pause != null || adjust.left_frames !== 0 || adjust.right_frames !== 0 || adjust.breaths != null
-  const setPause = (p: number) => onChange({ pause: round3(Math.min(MAX_PAUSE, Math.max(0, p))) }, 'change the pause')
+  const stepPause = (dir: 1 | -1) => onChange({ pause: steppedPause(seam, adjust, frameS, dir) }, 'change the pause')
 
   return (
     <section className="panel rv-fix" aria-label="Fix this cut">
@@ -94,19 +86,24 @@ export function CutFixer(props: Props) {
       <div className="rv-fix-grid">
         <div className="rv-fix-row">
           <span className="rv-fix-label">Pause</span>
-          <button className="rv-step" onClick={() => setPause(pauseNow - PAUSE_STEP)} disabled={pauseNow <= 0} title="Shorter (−)">
-            − 20 ms
+          <button className="rv-step" onClick={() => stepPause(-1)} disabled={seam.pause <= 0} title="One frame shorter (−)">
+            − 1 frame
           </button>
           <span className="rv-fix-value" data-testid="pause-value">
-            {fmtSeconds(pauseNow)} {adjust.pause == null ? <span className="muted">automatic</span> : <span className="rv-set">set</span>}
+            {fmtSeconds(seam.pause)} {adjust.pause == null ? <span className="muted">automatic</span> : <span className="rv-set">set</span>}
           </span>
-          <button className="rv-step" onClick={() => setPause(pauseNow + PAUSE_STEP)} disabled={pauseNow >= MAX_PAUSE} title="Longer (=)">
-            + 20 ms
+          <button className="rv-step" onClick={() => stepPause(1)} disabled={seam.pause >= MAX_PAUSE} title="One frame longer (=)">
+            + 1 frame
           </button>
           <button className="rv-link" onClick={() => onChange({ pause: null }, 'automatic pause')} disabled={adjust.pause == null}>
             Automatic
           </button>
         </div>
+        {seam.pause_limit && (
+          <p className="rv-fix-limit" data-testid="pause-limit">
+            {pauseLimitText(seam.pause_limit)}
+          </p>
+        )}
         <div className="rv-fix-row">
           <span className="rv-fix-label">End of the part before</span>
           <button className="rv-step" onClick={() => onChange({ left_frames: adjust.left_frames - 1 }, 'move the end')}>
@@ -200,6 +197,14 @@ function ExplainBody({ data }: { data: SeamExplain }) {
   if (data.cls) lines.push(`The planner treats it as a pause ${CLS_TEXT[data.cls] ?? data.cls}.`)
   if (data.target != null) lines.push(`Pause it aimed for: ${fmtSeconds(data.target)}.`)
   if (data.chosen?.pause != null) lines.push(`Pause it left: ${fmtSeconds(data.chosen.pause)}.`)
+  const hand = data.pause_by_hand
+  if (hand) {
+    lines.push(
+      `Pause asked for: ${fmtSeconds(hand.asked)} (without it ${fmtSeconds(hand.automatic)}); it got ${fmtSeconds(hand.pause)}` +
+        (hand.limited ? `, as ${hand.limited === 'longer' ? 'long' : 'short'} as it can get here.` : '.'),
+    )
+    if (hand.limited) lines.push(pauseLimitText({ way: hand.limited, pause: hand.pause, asked: hand.asked, why: hand.why ?? {} }))
+  }
   if (data.room_limited) lines.push('There was not enough quiet room for the pause it wanted.')
   if (data.tightL) lines.push('The word before ends right at the cut (little room before).')
   if (data.tightR) lines.push('The word after starts right at the cut (little room after).')

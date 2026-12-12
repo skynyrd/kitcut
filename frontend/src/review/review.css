@@ -687,6 +687,12 @@
   color: #4a90d9;
 }
 
+.rv-fix-limit {
+  margin: 0 0 2px 11.5em;
+  font-size: 0.78rem;
+  opacity: 0.9;
+}
+
 .rv-fix-foot {
   display: flex;
   align-items: center;

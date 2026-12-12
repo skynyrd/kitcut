@@ -9,7 +9,7 @@ import { historyAction, isTypingTarget } from '../editHistory'
 import { loadChecked, saveChecked, toggled } from './checked'
 import { CutFixer } from './CutFixer'
 import { CutList } from './CutList'
-import { nearestCut, needsCheck, stepCut, toCheckCount, visibleCuts, type CutFilter } from './cuts'
+import { nearestCut, needsCheck, stepCut, steppedPause, toCheckCount, visibleCuts, type CutFilter } from './cuts'
 import { ExportPanel } from './ExportPanel'
 import { FeelPanel } from './FeelPanel'
 import { OverlayInspector } from './OverlayInspector'
@@ -47,7 +47,7 @@ const KEYS: [string, string][] = [
   ['⇧↑ ⇧↓', 'previous / next cut to check'],
   ['R', 'hear the cut again'],
   ['C', 'mark the cut checked'],
-  ['− =', 'pause 20 ms shorter / longer'],
+  ['− =', 'pause one frame shorter / longer'],
   ['Home End', 'start / end'],
   ['⌘Z ⇧⌘Z', 'undo / redo'],
 ]
@@ -291,13 +291,14 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
     }
   }, [selected, currentKey, hear])
 
+  // one frame shorter / longer than the pause the cut has (as the fixer's buttons)
   const nudgePause = useCallback(
-    (d: number) => {
+    (dir: 1 | -1) => {
       if (!selected) return
-      const cur = seamAdjust(selected.key).pause ?? selected.pause
-      changeSeam(selected.key, { pause: Math.round(Math.min(5, Math.max(0, cur + d)) * 1000) / 1000 }, 'change the pause')
+      const frameS = player?.planTiming?.frameS ?? 1 / 30
+      changeSeam(selected.key, { pause: steppedPause(selected, seamAdjust(selected.key), frameS, dir) }, 'change the pause')
     },
-    [selected, seamAdjust, changeSeam],
+    [selected, seamAdjust, changeSeam, player],
   )
 
   // ---- overlays ----------------------------------------------------------------------------
@@ -416,12 +417,12 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
       case '-':
       case '_':
         e.preventDefault()
-        nudgePause(-0.02)
+        nudgePause(-1)
         return
       case '=':
       case '+':
         e.preventDefault()
-        nudgePause(0.02)
+        nudgePause(1)
         return
     }
   }

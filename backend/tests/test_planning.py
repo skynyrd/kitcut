@@ -372,6 +372,24 @@ class TestSeamAdjust:
         assert body["stats"]["adjusted"] == 1 and body["tag"] != plan["tag"]
         assert storage.load_reel(REEL).seam_adjust == {seam["key"]: now["adjust"]}
 
+    def test_a_pause_the_cut_cannot_have_says_so(self, world):
+        c = world.client
+        plan = world.plan()
+        seam = self.seam(plan)
+        assert all(s["pause_limit"] is None for s in plan["seams"])
+        most = planning.MAX_ADJUST_PAUSE_S
+        body = c.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "pause": most}).json()
+        now = next(s for s in body["seams"] if s["key"] == seam["key"])
+        assert "pause_limited" in now["flags"] and seam["pause"] <= now["pause"] < most
+        lim = now["pause_limit"]
+        assert lim["way"] == "longer" and lim["asked"] == most
+        assert lim["pause"] == pytest.approx(now["pause"], abs=1e-3) and set(lim["why"]) == {"left", "right"}
+        assert [s["pause_limit"] for s in body["seams"] if s["key"] != seam["key"]] == [None] * (len(body["seams"]) - 1)
+        # the cut's explanation says the same
+        ex = c.get(f"/api/reels/{REEL}/plan/seams/explain", params={"key": seam["key"]}).json()["pause_by_hand"]
+        assert ex["limited"] == "longer" and ex["why"] == lim["why"]
+        assert ex["automatic"] == pytest.approx(seam["pause"], abs=1e-3)
+
     @pytest.mark.parametrize("bad", ["NaN", "Infinity"])
     def test_a_pause_must_be_a_number(self, world, bad):
         c = world.client

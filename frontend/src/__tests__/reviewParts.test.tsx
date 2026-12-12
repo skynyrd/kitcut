@@ -184,13 +184,13 @@ describe('fixing a cut', () => {
     return { onChange, onReplay, onToggle }
   }
 
-  it('changes the pause by 20 ms from the planned one, and moves the ends by one frame', () => {
+  it('changes the pause by one frame from the one the cut has, and moves the ends by one frame', () => {
     const { onChange } = fixer(NO_ADJUST)
     expect(screen.getByTestId('pause-value')).toHaveTextContent('320 ms automatic')
-    fireEvent.click(screen.getByRole('button', { name: '− 20 ms' }))
-    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.3 }, expect.any(String))
-    fireEvent.click(screen.getByRole('button', { name: '+ 20 ms' }))
-    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.34 }, expect.any(String))
+    fireEvent.click(screen.getByRole('button', { name: '− 1 frame' }))
+    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.287 }, expect.any(String))
+    fireEvent.click(screen.getByRole('button', { name: '+ 1 frame' }))
+    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.353 }, expect.any(String))
     const [leftLater, rightLater] = screen.getAllByRole('button', { name: '1 frame ▶' })
     const [leftEarlier, rightEarlier] = screen.getAllByRole('button', { name: '◀ 1 frame' })
     fireEvent.click(leftLater)
@@ -209,9 +209,12 @@ describe('fixing a cut', () => {
     expect(screen.getByText('Pause shorter than usual')).toBeInTheDocument()
   })
 
-  it('shows a changed cut as asked and goes back to automatic', () => {
-    const { onChange } = fixer({ pause: 0.5, left_frames: 2, right_frames: -1, breaths: 'keep' })
-    expect(screen.getByTestId('pause-value')).toHaveTextContent('500 ms set')
+  it('shows a changed cut and goes back to automatic', () => {
+    const asked: SeamAdjust = { pause: 0.5, left_frames: 2, right_frames: -1, breaths: 'keep' }
+    const { onChange } = fixer(asked, { pause: 0.6, adjust: asked })
+    // the pause the cut has (the asked one and the 3 frames its ends moved apart), not the asked one
+    expect(screen.getByTestId('pause-value')).toHaveTextContent('600 ms set')
+    expect(screen.queryByTestId('pause-limit')).toBeNull()
     expect(screen.getByTestId('left-value')).toHaveTextContent('later by 2 frames (67 ms)')
     expect(screen.getByTestId('right-value')).toHaveTextContent('earlier by 1 frame (33 ms)')
     expect(screen.getByRole('button', { name: 'Keep' })).toHaveClass('active')
@@ -221,6 +224,30 @@ describe('fixing a cut', () => {
     expect(onChange).toHaveBeenLastCalledWith({ pause: null }, expect.any(String))
     fireEvent.click(screen.getByRole('button', { name: 'Back to automatic' }))
     expect(onChange).toHaveBeenLastCalledWith('reset', expect.any(String))
+  })
+
+  it('steps a set pause from the one the cut has, the moved ends staying on top', () => {
+    const asked: SeamAdjust = { pause: 0.5, left_frames: 2, right_frames: -1, breaths: null }
+    const { onChange } = fixer(asked, { pause: 0.6, adjust: asked })
+    fireEvent.click(screen.getByRole('button', { name: '+ 1 frame' }))
+    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.533 }, expect.any(String))
+    fireEvent.click(screen.getByRole('button', { name: '− 1 frame' }))
+    expect(onChange).toHaveBeenLastCalledWith({ pause: 0.467 }, expect.any(String))
+  })
+
+  it('says when the cut cannot have the pause asked for, which way and why', () => {
+    const asked: SeamAdjust = { pause: 0.52, left_frames: 0, right_frames: 0, breaths: null }
+    fixer(asked, {
+      pause: 0.44,
+      adjust: asked,
+      flags: ['adjusted', 'pause_limited'],
+      pause_limit: { way: 'longer', pause: 0.44, asked: 0.52, why: { left: 'breath', right: 'words' } },
+    })
+    expect(screen.getByTestId('pause-value')).toHaveTextContent('440 ms set')
+    expect(screen.getByTestId('pause-limit')).toHaveTextContent(
+      'No more quiet next to these words: the pause cannot get longer. In the way: before the cut, a breath that is left out',
+    )
+    expect(screen.getByText('Pause cannot be as asked')).toBeInTheDocument()
   })
 
   it('plays the cut again and marks it checked', () => {

@@ -28,7 +28,10 @@ Per clip (``plan_clip``)
    ``no_room_tone`` when there is no such stretch, the reason in the evidence).
 4. Frames: left to right, each seam picks the left piece's length ``n`` (timeline
    frames), the right piece's first frame ``v_in`` and the shared ``delta`` so
-   that both audio points land where they cost least; then user adjustments.
+   that both audio points land where they cost least; then user adjustments: a
+   pause asked for by hand is the pause the seam leaves, to the frame, moved
+   from the seam as placed without it (flag ``pause_limited`` where the quiet
+   does not allow it), and the frames asked for go on top.
 5. Crossfade, pause, flags and score from what the seam now contains.
 
 Times are seconds (source time of the clip) unless named ``*_frames``/``n``/
@@ -503,6 +506,10 @@ class _Side:
     slack: float | None = None  # on the guarded end: how far past it (s) the point may still go, clear of
     #                             the speech, when the frame grid leaves no point inside the range: a
     #                             shorter tail or lead is better than a cut into a breath or removed speech
+    room: tuple[float, float] | None = None  # pause sides: where the point may go for a pause asked for by
+    #                                          hand, from the decay / pre-roll kept next to the words (or a
+    #                                          breath kept with them) to what ends the quiet on the far side
+    why: tuple[str, str] = ("", "")  # what stops it at each end of that room (the codes of _hand_why)
 
 
 @dataclass
@@ -534,6 +541,8 @@ class _Bd:
     ev: dict = field(default_factory=dict)
     adj: SeamAdjust | None = None
     patch: list = field(default_factory=list)  # room tone: P.Patch, in order (copied into the seam)
+    auto: "_Bd | None" = None     # a pause asked for by hand: the same boundary placed as without it
+    hand: dict | None = None      # ... and what became of that pause (see _hand_pause)
 
 
 class _Ctx:
@@ -970,11 +979,13 @@ def _quietest(ctx: _Ctx, t: float, lo: float, hi: float) -> float:
     return float(ts[int(np.argmin(c))])
 
 
-def _stages_left(m: _Map, prm: PlanParams, eA: float, z1: float, z1_speech: bool):
+def _stages_left(m: _Map, prm: PlanParams, eA: float, z1: float, z1_speech: bool, z1_why: str = "edge"):
     """Rooms for the left tail: stage k keeps the first k atomic obstacles.
-    Each stage: (tail_min, tail_max, obstacles kept). Before removed speech, a
-    breath leading into it (ending within breath_direct_s of it) goes with it,
-    and so does what lies beyond: no stage keeps them."""
+    Each stage: (tail_min, tail_max, obstacles kept, what ends the room: the
+    next obstacle's kind, "removed" before removed speech, else z1_why).
+    Before removed speech, a breath leading into it (ending within
+    breath_direct_s of it) goes with it, and so does what lies beyond: no
+    stage keeps them."""
     obs = _obstacles(m, eA, z1)
     marg = prm.obstacle_margin_s
     out = []
@@ -987,20 +998,23 @@ def _stages_left(m: _Map, prm: PlanParams, eA: float, z1: float, z1_speech: bool
             # an obstacle touching the speech (an exhale glued to the word):
             # the cut goes exactly at the transition
             end = obs[k][0] if (k == 0 and obs[k][0] - eA < marg) else obs[k][0] - marg
+            why = obs[k][2]
         elif z1_speech:
             # removed speech follows: keep clear of it (the fade must not catch
             # it), but in a short gap settle for its middle
             end = max(z1 - prm.removed_margin_s, min(start + prm.tail_min_s, 0.5 * (start + z1)))
+            why = "removed"
         else:
             end = z1
+            why = z1_why
         lo_t = start - eA
-        out.append((lo_t, max(lo_t, end - eA), obs[:k]))
+        out.append((lo_t, max(lo_t, end - eA), obs[:k], why))
         if k < len(obs):
             start = obs[k][1] + marg
     return out, obs
 
 
-def _stages_right(m: _Map, prm: PlanParams, sB: float, z0: float, z0_speech: bool):
+def _stages_right(m: _Map, prm: PlanParams, sB: float, z0: float, z0_speech: bool, z0_why: str = "edge"):
     """Rooms for the right lead (as _stages_left, from the right speech back).
     After removed speech, a breath trailing it (starting within breath_direct_s
     of it) goes with it."""
@@ -1016,15 +1030,33 @@ def _stages_right(m: _Map, prm: PlanParams, sB: float, z0: float, z0_speech: boo
         if k < len(rev):
             # an inhale running into the word: cut exactly at the transition
             start = rev[k][1] if (k == 0 and sB - rev[k][1] < marg) else rev[k][1] + marg
+            why = rev[k][2]
         elif z0_speech:
             start = min(z0 + prm.removed_margin_s, max(end - prm.lead_min_s, 0.5 * (z0 + end)))
+            why = "removed"
         else:
             start = z0
+            why = z0_why
         lo_l = sB - end
-        out.append((lo_l, max(lo_l, sB - start), rev[:k]))
+        out.append((lo_l, max(lo_l, sB - start), rev[:k], why))
         if k < len(rev):
             end = rev[k][0] - marg
     return out, obs
+
+
+def _room_left(eA: float, A, keep: float) -> dict:
+    """The room of a left pause side's stage A, for a pause asked for by hand:
+    from the decay kept after the speech (keep: tail_min_s, as the placement
+    keeps it; less where the room is shorter) or a breath kept with it, to
+    what ends the stage."""
+    lo = min(max(A[0], keep), A[1])
+    return {"room": (eA + lo, eA + A[1]), "why": ("kept" if A[2] and A[0] >= lo else "words", A[3])}
+
+
+def _room_right(sB: float, B, keep: float) -> dict:
+    """The room of a right pause side's stage B (keep: lead_min_s), as _room_left."""
+    lo = min(max(B[0], keep), B[1])
+    return {"room": (sB - B[1], sB - lo), "why": (B[3], "kept" if B[2] and B[0] >= lo else "words")}
 
 
 def _alloc(target: float, share: float, A: tuple[float, float] | None, B: tuple[float, float] | None,
@@ -1081,9 +1113,11 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
     stL = stR = None
     if pauseL:
         z1_speech = bd.rS is not None or (not hasR) and zA[1] < ctx.hi
-        stL, _ = _stages_left(m, prm, bd.eA, zA[1], z1_speech and bd.rS is not None)
+        stL, _ = _stages_left(m, prm, bd.eA, zA[1], z1_speech and bd.rS is not None,
+                              "all" if hasR and bd.rS is None and bd.sB is not None else "edge")
     if pauseR:
-        stR, _ = _stages_right(m, prm, bd.sB, zB[0], bd.rE is not None)
+        stR, _ = _stages_right(m, prm, bd.sB, zB[0], bd.rE is not None,
+                               "all" if hasL and bd.rE is None and bd.eA is not None else "edge")
     flags_extra = set()
     # A breath right next to the kept speech, too close for the usual tail /
     # lead and obstacle margin, goes (unless breaths="keep" keeps that inhale):
@@ -1174,8 +1208,10 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
                 # stretch wherever the two points meet, so meet where it is quietest
                 q = _quiet_in(m, max(loL, loR), min(hiL, hiR), 0.5 * (tL + tR))
                 tL = tR = q
-        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - bd.eA))
-        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, bd.sB - hiR))
+        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - bd.eA),
+                     **_room_left(bd.eA, A, prm.tail_min_s))
+        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, bd.sB - hiR),
+                      **_room_right(bd.sB, B, prm.lead_min_s))
         bd.ev["stages"] = {"left": _stage_ev(stL), "right": _stage_ev(stR), "chosen": [kL, kR],
                            "tail": tail, "lead": lead, "shared": shared}
     elif pauseL:
@@ -1191,7 +1227,8 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
             hiL = min(hiL, max(bd.R_.pref, bd.eA))
             tL = min(tL, hiL)
         loL = min(bd.eA + min(max(A[0], prm.tail_min_s), A[1]), tL)
-        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - bd.eA))
+        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - bd.eA),
+                     **_room_left(bd.eA, A, prm.tail_min_s))
         bd.ev["stages"] = {"left": _stage_ev(stL), "chosen": [i, None], "tail": tail}
     elif pauseR:
         j = max(int(_keeps_inhale(prm, bd, stR, tgtR)), minR)
@@ -1206,7 +1243,8 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
             loR = max(loR, min(bd.L.pref, bd.sB))
             tR = max(tR, loR)
         hiR = max(bd.sB - min(max(B[0], prm.lead_min_s), B[1]), tR)
-        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, bd.sB - hiR))
+        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, bd.sB - hiR),
+                      **_room_right(bd.sB, B, prm.lead_min_s))
         bd.ev["stages"] = {"right": _stage_ev(stR), "chosen": [None, j], "lead": lead}
     bd.flags |= flags_extra
     _room_tone(ctx, bd, stL, stR, pause_sides)
@@ -1570,17 +1608,21 @@ def _sides_for(ctx: _Ctx, bd: _Bd, A, B, tail: float, lead: float, meet: bool, f
             if tR - tL < ctx.sq_s:
                 q = _quiet_in(m, max(loL, loR), min(hiL, hiR), 0.5 * (tL + tR))
                 tL = tR = q
-        return (_Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL)),
-                _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR)))
+        return (_Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL),
+                      **_room_left(bd.eA, A, prm.tail_min_s)),
+                _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR),
+                      **_room_right(bd.sB, B, prm.lead_min_s)))
     if A is not None:
         hiL = min(bd.eA + A[1], max(fixR.pref, bd.eA))
         tL = min(tL, hiL)
         loL = min(bd.eA + min(max(A[0], prm.tail_min_s), A[1]), tL)
-        return _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL)), fixR
+        return _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL),
+                     **_room_left(bd.eA, A, prm.tail_min_s)), fixR
     loR = max(bd.sB - B[1], min(fixL.pref, bd.sB))
     tR = max(tR, loR)
     hiR = max(bd.sB - min(max(B[0], prm.lead_min_s), B[1]), tR)
-    return fixL, _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR))
+    return fixL, _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR),
+                       **_room_right(bd.sB, B, prm.lead_min_s))
 
 
 def _room_tone(ctx: _Ctx, bd: _Bd, stL, stR, pause_sides: tuple[bool, bool]) -> None:
@@ -1594,14 +1636,18 @@ def _room_tone(ctx: _Ctx, bd: _Bd, stL, stR, pause_sides: tuple[bool, bool]) -> 
     no cut right next to a word ("close"), then replacing the fewest
     obstacles, then the least time wins, and only if room tone is found for
     each of its patches. The patches go to ``bd.patch``; the reason when there
-    are none to ``bd.ev["room_tone"]``."""
+    are none to ``bd.ev["room_tone"]``. A pause asked for by hand is to be met
+    on the frame grid: there half a frame short is already too short, and a
+    choice half a frame closer is closer."""
     prm, m = ctx.prm, ctx.m
     if not (prm.room_tone and bd.kind == "seam" and bd.breaths == "remove" and bd.target > 0
             and bd.eA is not None and bd.sB is not None and bd.L is not None and bd.R_ is not None):
         return
     target, sq = bd.target, ctx.sq_s
+    hand = bd.adj is not None and bd.adj.pause is not None
+    short, gain = (0.5 * sq, 0.5 * sq) if hand else (1.5 * sq, sq)
     base = max(0.0, bd.L.pref - bd.eA) + max(0.0, bd.sB - bd.R_.pref)
-    if base >= target - 1.5 * sq:
+    if base >= target - short:
         return
     ev: dict = {"base_pause": base}
     bd.ev["room_tone"] = ev
@@ -1656,7 +1702,7 @@ def _room_tone(ctx: _Ctx, bd: _Bd, stL, stR, pause_sides: tuple[bool, bool]) -> 
             repL = list(A[2][i0:i]) if A is not None else []
             repR = list(B[2][j0:j]) if B is not None else []
             err = abs(tail + lead - target)
-            if err <= abs(base - target) - sq:
+            if err <= abs(base - target) - gain:
                 secs = sum(o[1] - o[0] for o in repL + repR)
                 close = int(A is None and bd.L.mode == "close") + int(B is None and bd.R_.mode == "close")
                 cands.append((err, close, nrep, secs, A, B, i0, j0, tail, lead, meet, repL, repR))
@@ -1751,23 +1797,27 @@ def _feasible(ks: np.ndarray, lo: int, hi: int | None, pref: float) -> np.ndarra
     return np.arange(max(lo, kc - 20), (kc + 20 if hi is None else min(hi, kc + 20)) + 1)
 
 
+def _deltas(ctx: _Ctx) -> np.ndarray:
+    """The sub-frame offsets of the sound join tried (every 0.5 ms within ± D)."""
+    if ctx.D > 0:
+        nd = int(math.ceil(ctx.D / 0.0005))
+        return np.linspace(-ctx.D, ctx.D, 2 * nd + 1)
+    return np.zeros(1)
+
+
 def _solve_seam(ctx: _Ctx, pin: Fraction, L: _Side, R: _Side, n_max: int | None,
-                v_lo: int, v_hi: int | None) -> tuple[int, int, float]:
-    """Left piece length n (timeline frames from p_in=pin), right first frame v,
-    delta (s), minimising both sides' costs."""
+                v_lo: int, v_hi: int | None, n_lo: int = 1) -> tuple[int, int, float]:
+    """Left piece length n (timeline frames from p_in=pin, at least n_lo), right
+    first frame v, delta (s), minimising both sides' costs."""
     pin_f = float(pin)
-    n_hi = None if n_max is None else max(n_max, 1)
-    ns = _feasible(_lattice(L.pref, pin_f, ctx.sq_s, L.lo - ctx.D, L.hi + ctx.D, 1), 1, n_hi,
+    n_hi = None if n_max is None else max(n_max, n_lo)
+    ns = _feasible(_lattice(L.pref, pin_f, ctx.sq_s, L.lo - ctx.D, L.hi + ctx.D, 1), n_lo, n_hi,
                    (L.pref - pin_f) / ctx.sq_s)
     vs = _feasible(_lattice(R.pref, 0.0, ctx.fd_s, R.lo - ctx.D, R.hi + ctx.D, 1), v_lo,
                    None if v_hi is None else max(v_hi, v_lo), R.pref / ctx.fd_s)
     PL = pin_f + ns * ctx.sq_s
     PR = vs * ctx.fd_s
-    if ctx.D > 0:
-        nd = int(math.ceil(ctx.D / 0.0005))
-        ds = np.linspace(-ctx.D, ctx.D, 2 * nd + 1)
-    else:
-        ds = np.zeros(1)
+    ds = _deltas(ctx)
     cL = _side_cost(ctx, L, PL[:, None] + ds[None, :])          # (nL, nd)
     cR = _side_cost(ctx, R, PR[:, None] + ds[None, :])          # (nR, nd)
     order = np.where(PL[:, None] > PR[None, :] + 1e-9, 10 * _BIG, 0.0)  # (nL, nR)
@@ -1810,6 +1860,229 @@ def _solve_one(ctx: _Ctx, side: _Side, origin: float, step: float, k_lo: int, k_
         return k_lo if k_hi is None else max(k_lo, min(k_lo, k_hi))
     c = _side_cost(ctx, side, origin + ks * step)
     return int(ks[int(np.argmin(c))])
+
+
+# ---------------------------------------------------------------------------
+# A pause asked for by hand (SeamAdjust.pause)
+# ---------------------------------------------------------------------------
+# It is the pause the cut leaves (Seam.pause), not a target for the automatic
+# placement: the cut gets the pause nearest to it that both cut points on
+# their frame grids allow (with the frames the same, every pause one frame
+# apart), never on the far side of the pause it has without it and never more
+# than half a frame past it. Which side gives or takes the frames is chosen
+# by cost, as the automatic placement chooses. A pause side may use its whole
+# room for it: from the decay after the speech and the pre-roll before it
+# that every cut keeps (tail_min_s, lead_min_s: less than that clips the
+# word where its detected edge is early), or a breath kept next to the speech,
+# to the next breath or click that is removed, removed words, or the end of
+# the clip. A cut next to a breath stays in its dip; a cut inside speech, one
+# placed by hand in the editor and one next to a part without speech stay
+# within the range the placement gives them. When that is not enough (no
+# pause within half a frame of the asked one, or the pause got is as far as
+# the cut goes that way and still short of it), the seam is flagged
+# pause_limited and its evidence says which way and what stopped it on each
+# side:
+#   longer:  "breath", "click" (removed next to the quiet), "removed" (removed
+#            words), "all" (the whole quiet up to the other words is kept),
+#            "edge" (the start or end of the clip)
+#   shorter: "words" (only the decay or pre-roll is left next to the words),
+#            "kept" (at a breath kept next to the words)
+#   either:  "tight" (a cut inside speech), "manual" (placed by hand in the
+#            editor), "nonspeech" (next to a part without speech), "piece"
+#            (the piece next to it would vanish)
+_HAND_TOL = 2e-6  # s: pauses this close are the same pause
+_HAND_SHORT = 1e-3  # s: at the end of what a cut allows, a pause short of the asked one by more is limited
+_HAND_AT = 1e-3   # s: a side may always stay within this of where it is without the pause
+_HAND_FRAMES = 40  # frames: the most a side moves from there in one go (beyond: placed anew for the pause)
+_HAND_FIXED = {"free": "nonspeech", "pin": "manual", "tight": "tight"}
+
+
+def _hand_contrib(ctx: _Ctx, bd: _Bd, T, piece: tuple[float, float], left: bool) -> np.ndarray:
+    """One side's share of the pause at audio points T, measured exactly as the
+    seam's pause is measured (_contrib_left / _contrib_right)."""
+    m = ctx.m
+    T = np.asarray(T, dtype=np.float64)
+    side = bd.L if left else bd.R_
+    if side is not None and side.mode == "free":
+        if left:
+            if not m.us.size:
+                return np.maximum(0.0, T - piece[0])
+            k = np.searchsorted(m.us, T, side="left") - 1
+            e = np.minimum(m.ue[np.maximum(k, 0)], T)
+            e = np.where((k < 0) | (e < piece[0]), piece[0], e)
+            return np.maximum(0.0, T - e)
+        if not m.us.size:
+            return np.maximum(0.0, piece[1] - T)
+        k = np.searchsorted(m.ue, T, side="right")
+        s = np.maximum(m.us[np.minimum(k, m.us.size - 1)], T)
+        s = np.where((k >= m.us.size) | (s > piece[1]), piece[1], s)
+        return np.maximum(0.0, s - T)
+    if left:
+        return np.maximum(0.0, T - bd.eA) if bd.eA is not None else np.zeros(T.shape)
+    return np.maximum(0.0, bd.sB - T) if bd.sB is not None else np.zeros(T.shape)
+
+
+def _hand_side(side: _Side, at: float | None) -> _Side:
+    """Where a pause asked for by hand may put one side of a seam (see above);
+    with ``at`` (where it lies without that pause) it may always stay there and
+    moving it is counted from there."""
+    lo, hi = side.room if side.mode == "pause" and side.room is not None else (side.lo, side.hi)
+    pref = side.pref
+    if at is not None:
+        lo, hi, pref = min(lo, at - _HAND_AT), max(hi, at + _HAND_AT), at
+    return _Side(pref, lo, hi, side.mode, side.arr, side.guard, 0.0)
+
+
+def _hand_pick(vals: np.ndarray, want: float, p0: float, half: float) -> float | None:
+    """The pause to plan among those the seam can have: the nearest to the
+    asked one, ties to the one nearer p0 (the pause without it); when none is
+    within half a frame of it, the nearest one between p0 and it."""
+    u = np.unique(np.round(vals, 6))
+    near = u[np.abs(u - want) <= half + _HAND_TOL]
+    if near.size:
+        return float(min(near, key=lambda x: (abs(x - want), abs(x - p0))))
+    way = 1.0 if want >= p0 else -1.0
+    ok = u[((u - p0) * way >= -_HAND_TOL) & ((u - want) * way <= _HAND_TOL)]
+    return float(ok[int(np.argmax(ok * way))]) if ok.size else None
+
+
+def _hand_solve(ctx: _Ctx, cfg: _Bd, pin: Fraction, ns: np.ndarray, vs: np.ndarray, want: float, p0: float,
+                pieces, at: tuple[float, float] | None) -> tuple[int, int, float, float, _Side, _Side, float] | None:
+    """The frames (n, v, delta) and the pause of a seam placed as ``cfg`` whose
+    pause is to be ``want``: of the points of the lattices ns × vs × deltas
+    inside both sides' ranges, the cheapest of those that leave the pause
+    _hand_pick takes. Also the two sides' ranges used and the pause furthest
+    towards ``want`` among all. None: no such point."""
+    L, R = _hand_side(cfg.L, None if at is None else at[0]), _hand_side(cfg.R_, None if at is None else at[1])
+    if not ns.size or not vs.size:
+        return None
+    PL = np.array([float(pin + int(n) * ctx.sqF) for n in ns])
+    PR = np.array([float(int(v) * ctx.fdF) for v in vs])
+    ds = _deltas(ctx)
+    TL, TR = PL[:, None] + ds[None, :], PR[:, None] + ds[None, :]
+    cL, cR = _side_cost(ctx, L, TL), _side_cost(ctx, R, TR)
+    gL = _hand_contrib(ctx, cfg, TL, pieces[0], True)
+    gR = _hand_contrib(ctx, cfg, TR, pieces[1], False)
+    pause = gL[:, None, :] + gR[None, :, :]
+    ok = (cL < 0.5 * _BIG)[:, None, :] & (cR < 0.5 * _BIG)[None, :, :] & (PL[:, None] <= PR[None, :] + 1e-9)[:, :, None]
+    if not ok.any():
+        return None
+    way = 1.0 if want >= p0 else -1.0
+    ext = float(np.max(pause[ok] * way) * way)
+    q = _hand_pick(pause[ok], want, p0, 0.5 * ctx.sq_s)
+    if q is None:
+        return None
+    tot = np.where(ok & (np.abs(pause - q) <= _HAND_TOL), cL[:, None, :] + cR[None, :, :], np.inf)
+    i, j, k = np.unravel_index(int(np.argmin(tot)), tot.shape)
+    n, v, d = int(ns[i]), int(vs[j]), float(ds[k])
+    # sample-accurate refinement as in _solve_seam, as long as the pause stays
+    if ctx.audio is not None and ctx.D > 0:
+        tl, tr = PL[i] + d, PR[j] + d
+        side_t, side_p = (tl, PL[i]) if L.arr[ctx.m.idx(tl)] >= R.arr[ctx.m.idx(tr)] else (tr, PR[j])
+        d2 = _quiet_point_local(ctx, side_t) - side_p
+        if abs(d2) <= ctx.D + 1e-12:
+            nl = float(_side_cost(ctx, L, np.array([PL[i] + d2]))[0])
+            nr = float(_side_cost(ctx, R, np.array([PR[j] + d2]))[0])
+            p2 = float(_hand_contrib(ctx, cfg, PL[i] + d2, pieces[0], True)
+                       + _hand_contrib(ctx, cfg, PR[j] + d2, pieces[1], False))
+            if nl + nr <= float(cL[i, k] + cR[j, k]) + 0.5 and max(nl, nr) < 0.5 * _BIG \
+                    and abs(p2 - q) <= _HAND_TOL:
+                d = float(d2)
+    return n, v, d, float(pause[i, j, k]), L, R, ext
+
+
+def _hand_limited(got: float, want: float, p0: float, ext: float, half: float) -> str | None:
+    """Which way a pause asked for by hand is limited (None: it is not): when
+    the pause got is not within half a frame of it, or is as far as the cut
+    goes that way (ext) and still short of it."""
+    way = 1.0 if want >= p0 else -1.0
+    short = (want - got) * way
+    if abs(got - want) > half + _HAND_TOL or (short > _HAND_SHORT and abs(got - ext) <= _HAND_TOL):
+        return "longer" if want > got else "shorter"
+    return None
+
+
+def _hand_why(ctx: _Ctx, cfg: _Bd, way: str, n: int, v: int, d: float, pin: Fraction, bounds, L: _Side,
+              R: _Side) -> dict:
+    """What keeps each side of a seam from giving more pause that way (codes above)."""
+    n_lo, n_hi, v_lo, v_hi = bounds
+    longer = way == "longer"
+    out = {}
+    for left, side, rng in ((True, cfg.L, L), (False, cfg.R_, R)):
+        out_ward = longer == left  # the left point moves later to lengthen, the right one earlier
+        if left:
+            k = n + (1 if out_ward else -1)
+            t = float(pin + k * ctx.sqF) + d
+            in_bounds = n_lo <= k <= n_hi
+        else:
+            k = v + (1 if out_ward else -1)
+            t = float(k * ctx.fdF) + d
+            in_bounds = k >= v_lo and (v_hi is None or k <= v_hi)
+        if not in_bounds and rng.lo - ctx.D <= t <= rng.hi + ctx.D:
+            out["left" if left else "right"] = "edge" if (left and longer and k > n_hi) else "piece"
+        elif side.mode in _HAND_FIXED:
+            out["left" if left else "right"] = _HAND_FIXED[side.mode]
+        elif side.mode == "close":
+            out["left" if left else "right"] = "breath" if longer else "words"
+        else:
+            out["left" if left else "right"] = side.why[1 if left == longer else 0] or ("edge" if longer else "words")
+    return out
+
+
+def _hand_pause(ctx: _Ctx, bd: _Bd, pin: Fraction, n_lo: int, n_hi: int, v_lo: int, v_hi: int | None,
+                pieces) -> tuple[int, int, float, int]:
+    """Frames (n, v, delta) of a seam whose pause was asked for by hand
+    (bd.adj.pause), and the right piece's first frame in the plan without it.
+
+    First the seam is solved as without it (bd.auto); from there the sides
+    move by frames within their rooms (the placement stays as it is: the same
+    breaths kept, the same room tone). Only when that leaves the pause limited
+    (_hand_limited) is the seam placed for it from the start (bd as
+    analysed with it as the target: another breath kept or dropped, room tone
+    in place of a breath), and that placement is taken if it comes closer.
+    The placement taken ends up in ``bd``, the outcome in ``bd.hand``."""
+    A = bd.auto
+    want = max(0.0, float(bd.adj.pause))
+    half = 0.5 * ctx.sq_s
+    bounds = (n_lo, n_hi, v_lo, v_hi)
+    n0, v0, d0 = _solve_seam(ctx, pin, A.L, A.R_, n_hi, v_lo, v_hi, n_lo=n_lo)
+    at = (float(pin + n0 * ctx.sqF) + d0, float(v0 * ctx.fdF) + d0)
+    p0 = float(_hand_contrib(ctx, A, at[0], pieces[0], True) + _hand_contrib(ctx, A, at[1], pieces[1], False))
+    n, v, d, got, cfg, ext = n0, v0, d0, p0, A, p0
+    sides = (_hand_side(A.L, at[0]), _hand_side(A.R_, at[1]))
+    if abs(want - p0) > _HAND_TOL:
+        K = min(int(math.ceil(abs(want - p0) / ctx.sq_s)) + 2, _HAND_FRAMES)
+        Kv = int(math.ceil(K * ctx.sq_s / ctx.fd_s)) + 1
+        ns = np.arange(max(n_lo, n0 - K), min(n_hi, n0 + K) + 1)
+        vs = np.arange(max(v_lo, v0 - Kv), (v0 + Kv if v_hi is None else min(v_hi, v0 + Kv)) + 1)
+        r = _hand_solve(ctx, A, pin, ns, vs, want, p0, pieces, at)
+        if r is not None:
+            n, v, d, got = r[:4]
+            sides, ext = r[4:6], r[6]
+        if _hand_limited(got, want, p0, ext, half) and bd.L is not None and bd.R_ is not None:
+            hL, hR = _hand_side(bd.L, None), _hand_side(bd.R_, None)
+            pin_f = float(pin)
+            ns = _lattice(hL.pref, pin_f, ctx.sq_s, hL.lo - ctx.D, hL.hi + ctx.D, 1)
+            ns = ns[(ns >= n_lo) & (ns <= n_hi)]
+            vs = _lattice(hR.pref, 0.0, ctx.fd_s, hR.lo - ctx.D, hR.hi + ctx.D, 1)
+            vs = vs[(vs >= v_lo) & ((vs <= v_hi) if v_hi is not None else True)]
+            r = _hand_solve(ctx, bd, pin, ns, vs, want, p0, pieces, None)
+            way = 1.0 if want >= p0 else -1.0
+            if r is not None and (r[3] - p0) * way >= -_HAND_TOL and (r[3] - want) * way <= half + _HAND_TOL \
+                    and abs(r[3] - want) < abs(got - want) - _HAND_TOL:
+                n, v, d, got = r[:4]
+                sides, cfg, ext = r[4:6], bd, r[6]
+    if abs(got - p0) <= _HAND_TOL:  # no other pause to be had: the cut exactly as without it
+        n, v, d, got, cfg = n0, v0, d0, p0, A
+    if cfg is A:  # the placement without the asked pause, moved by frames
+        bd.L, bd.R_, bd.flags, bd.patch, bd.ev = A.L, A.R_, set(A.flags), A.patch, dict(A.ev)
+    way = _hand_limited(got, want, p0, ext, half)
+    bd.hand = {"asked": want, "automatic": round(p0, 6), "pause": round(got, 6), "limited": way,
+               "placed": "as without it" if cfg is A else "for it"}
+    if way:
+        bd.hand["why"] = _hand_why(ctx, cfg, way, n, v, d, pin, bounds, *sides)
+    bd.ev["pause_by_hand"] = bd.hand
+    return n, v, d, v0
 
 
 # ---------------------------------------------------------------------------
@@ -2007,6 +2280,10 @@ class _EdgeInfo:
     level: float | None      # speech level next to the edge (dBFS)
     target: float            # this clip's sentence target
     gap: float = 0.0         # kept audio between that speech and the edge, s (its share of a junction's pause)
+    # for a junction pause asked for by hand (_junction_frames):
+    span: tuple[float, float] = (0.0, 0.0)  # source s the edge may move between (t included; _edge_span)
+    why: tuple[str, str] = ("", "")         # what stops it at each end of span (the codes of _hand_why)
+    frames: tuple = ()       # head: (v, v_min, v_cap, fd) for _head_move; tail: (n, n_max) of its last piece
 
 
 @dataclass
@@ -2017,6 +2294,57 @@ class _ClipResult:
     used: set
     evidence: dict
     targets: dict
+
+
+def _head_move(frames: tuple, right_frames: int, seq_fd: Fd) -> int:
+    """A clip's first frame once a junction adjustment moved its start by
+    right_frames timeline frames (frames: _EdgeInfo.frames of its head): on its
+    own grid, never before its window nor into the last frame of its piece."""
+    v0, v_min, v_cap, fd = frames
+    fdF = Fraction(*fd)
+    t = float(v0 * fdF + right_frames * Fraction(*seq_fd))
+    return min(max(v_min, int(round(t / float(fdF)))), v_cap)
+
+
+def _edge_span(ctx: _Ctx, bd: _Bd | None, seg: Segment, speech: float | None, tail: bool, lo_lim: float,
+               hi_lim: float) -> dict:
+    """``span`` and ``why`` of a clip edge (see _EdgeInfo). Outward the edge may
+    move over the quiet beyond the speech as far as a pause side's room
+    reaches (a cut next to a breath: its dip; any other side stays); inward
+    down to the decay or pre-roll a junction keeps (tail_min_s / lead_min_s:
+    its crossfade is long, and the words of another clip follow) or a breath
+    kept next to the speech; never past [lo_lim, hi_lim], the window or media
+    and one frame of its piece."""
+    prm = ctx.prm
+    t = seg.a_out if tail else seg.a_in
+    side = None if bd is None else (bd.L if tail else bd.R_)
+    k_out, k_in = (1, 0) if tail else (0, 1)
+    if side is None:
+        out_t, out_why = t, "edge"
+    elif side.mode == "pause" and side.room is not None:
+        out_t, out_why = side.room[k_out], side.why[k_out]
+    elif side.mode == "close":
+        out_t, out_why = (side.hi if tail else side.lo), "breath"
+    else:
+        out_t, out_why = t, _HAND_FIXED.get(side.mode, "edge")
+    if tail and out_t >= hi_lim:
+        out_t, out_why = hi_lim, "edge"
+    if not tail and out_t <= lo_lim:
+        out_t, out_why = lo_lim, "edge"
+    if speech is not None and seg.a_in < speech < seg.a_out:
+        in_t, in_why = (speech + prm.tail_min_s, "words") if tail else (speech - prm.lead_min_s, "words")
+        if side is not None and side.mode == "pause" and side.room is not None and side.why[k_in] == "kept" \
+                and (side.room[k_in] > in_t if tail else side.room[k_in] < in_t):
+            in_t, in_why = side.room[k_in], "kept"
+    else:
+        in_t, in_why = (lo_lim, "piece") if tail else (hi_lim, "piece")
+    if tail and in_t < lo_lim:
+        in_t, in_why = lo_lim, "piece"
+    if not tail and in_t > hi_lim:
+        in_t, in_why = hi_lim, "piece"
+    if tail:
+        return {"span": (min(in_t, t), max(out_t, t)), "why": (in_why, out_why)}
+    return {"span": (min(out_t, t), max(in_t, t)), "why": (out_why, in_why)}
 
 
 def _hollow(bds: list[_Bd], j: int) -> bool:
@@ -2077,6 +2405,10 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
             bds.append(_Bd("tail", pieces[-1][1], ctx.hi, len(pieces) - 1, None, adj=tail_adj))
         for bd in bds:
             _analyse(ctx, bd, pieces, targets, speech_pieces)
+            if bd.kind == "seam" and bd.adj is not None and bd.adj.pause is not None:
+                # a pause asked for by hand starts from the seam as it is without it
+                bd.auto = _Bd(bd.kind, bd.a, bd.b, bd.lp, bd.rp, key=bd.key, adj=replace(bd.adj, pause=None))
+                _analyse(ctx, bd.auto, pieces, targets, speech_pieces)
         # a piece whose speech all belongs to what is cut on either side (the
         # kept speech would end before it starts) holds nothing to keep
         hollow = [j for j in range(len(pieces)) if speech_pieces[j] and _hollow(bds, j)]
@@ -2099,10 +2431,12 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         return int(math.floor((Fraction(hi_lim).limit_denominator(10 ** 9) - v * fdF) / sqF + Fraction(1, 10 ** 9)))
 
     # planned end of each piece (for clamps): the next seam's left preference
+    # (as without a pause asked for by hand: that pause changes no other cut)
     planned_end = []
     for j in range(len(pieces)):
         if j < len(seams_bd):
-            planned_end.append(seams_bd[j].L.pref if seams_bd[j].L else pieces[j][1])
+            sb = seams_bd[j].auto or seams_bd[j]
+            planned_end.append(sb.L.pref if sb.L else pieces[j][1])
         elif tail_bd is not None and tail_bd.L is not None:
             planned_end.append(tail_bd.L.pref)
         else:
@@ -2114,23 +2448,41 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         v0 = _solve_one(ctx, side, 0.0, ctx.fd_s, v_min, None)
     else:
         v0 = v_min
+    v_cap = max(v_min, int(math.floor((planned_end[0] - ctx.sq_s) / ctx.fd_s + 1e-9)))
+    head_frames = (v0, v_min, v_cap, ctx.fd)
+    v_first = v0
     if head_adj is not None and head_adj.right_frames:  # a junction adjustment moves the clip's start
-        t = float(v0 * fdF + head_adj.right_frames * sqF)
-        v0 = max(v_min, int(round(t / ctx.fd_s)))
-        v0 = min(v0, max(v_min, int(math.floor((planned_end[0] - ctx.sq_s) / ctx.fd_s + 1e-9))))
+        v0 = _head_move(head_frames, head_adj.right_frames, ctx.seq_fd)
     segs: list[Segment] = []
     seams: list[Seam] = []
     evidence: dict = {}
     v_cur = v0
+    # Where the piece starting at v_cur starts without the changes made by hand
+    # at the cut before it. On the clip's own grid (the timeline's frame rate)
+    # a cut's frames lie on the same lattice whatever its piece's start, so it
+    # is solved from there: a change at one cut leaves the next cut exactly as
+    # it was, to the last bit of its sub-frame offset.
+    v_ref = v_first
+    same_grid = fdF == sqF
     deltas: list[float] = []
     ns: list[int] = []
     vins: list[int] = [v0]
     for j, bd in enumerate(seams_bd):
-        pin = v_cur * fdF
-        n_max = p_out_max_n(v_cur)
+        vr = v_ref if same_grid else v_cur
+        pin = vr * fdF
+        n_max = p_out_max_n(vr)
+        n_lo = 1 + v_cur - vr
         v_hi = int(math.floor((min(planned_end[j + 1], hi_lim) - ctx.sq_s) / ctx.fd_s + 1e-9))
         v_hi = max(v_hi, v_cur + 1)
-        n, v, d = _solve_seam(ctx, pin, bd.L, bd.R_, n_max, v_cur + 1, v_hi)
+        if bd.auto is not None:
+            n, v, d, v_auto = _hand_pause(ctx, bd, pin, n_lo, max(n_max, n_lo), v_cur + 1, v_hi,
+                                          (pieces[j], pieces[j + 1]))
+        else:
+            n, v, d = _solve_seam(ctx, pin, bd.L, bd.R_, n_max, v_cur + 1, v_hi, n_lo=n_lo)
+            v_auto = v
+        n += vr - v_cur
+        pin = v_cur * fdF
+        n_max = p_out_max_n(v_cur)
         orig = (n, v)
         adj = bd.adj
         if adj is not None and adj.left_frames:
@@ -2158,16 +2510,21 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         ns.append(n)
         deltas.append(d)
         vins.append(v)
-        v_cur = v
+        v_cur, v_ref = v, v_auto
     # tail
-    pin = v_cur * fdF
-    n_max = p_out_max_n(v_cur)
+    vr = v_ref if same_grid else v_cur
+    n_lo = 1 + v_cur - vr
+    pin = vr * fdF
+    n_max = p_out_max_n(vr)
     if tail_bd is not None and tail_bd.L is not None:
         side = tail_bd.L
         side = replace(side, hi=min(side.hi, hi_lim), lo=min(side.lo, hi_lim))
-        n_last = _solve_one(ctx, side, float(pin), ctx.sq_s, 1, max(1, n_max))
+        n_last = _solve_one(ctx, side, float(pin), ctx.sq_s, n_lo, max(n_lo, n_max))
     else:
-        n_last = max(1, n_max)
+        n_last = max(n_lo, n_max)
+    n_last += vr - v_cur
+    n_max = p_out_max_n(v_cur)
+    tail_frames = (n_last, max(1, n_max))
     if tail_adj is not None and tail_adj.left_frames:  # a junction adjustment moves the clip's end
         n_last = max(1, min(n_last + int(tail_adj.left_frames), max(1, n_max)))
     ns.append(n_last)
@@ -2190,6 +2547,8 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         pause = _contrib_left(ctx, bd, a_out, pieces[j]) + _contrib_right(ctx, bd, a_in, pieces[j + 1])
         if bd.adj is not None and not bd.adj.is_empty():
             bd.flags.add("adjusted")
+        if bd.hand is not None and bd.hand["limited"]:
+            bd.flags.add("pause_limited")
         # room tone where it is heard (a cut moved by hand can leave a patch in the removed part)
         patches = [replace(q, pieces=[list(pc) for pc in q.pieces]) for q in bd.patch
                    if L.a_in <= q.start and q.end <= R.a_out
@@ -2244,15 +2603,30 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         if tail_bd is not None and tail_bd.rS is not None:
             room_t = min(room_t, max(0.0, tail_bd.rS - last.a_out))
         head = _EdgeInfo(first.a_in, s0, room_h, _speech_level(m, s0, False) if s0 is not None else None,
-                         targets["sentence"], gap_h)
+                         targets["sentence"], gap_h, frames=head_frames,
+                         **_edge_span(ctx, head_bd, first, s0, False, v_min * ctx.fd_s, v_cap * ctx.fd_s))
         tail = _EdgeInfo(last.a_out, e1, room_t, _speech_level(m, e1, True) if e1 is not None else None,
-                         targets["sentence"], gap_t)
+                         targets["sentence"], gap_t, frames=tail_frames,
+                         **_edge_span(ctx, tail_bd, last, e1, True, last.a_out - (last.n - 1) * ctx.sq_s,
+                                      last.a_out + (tail_frames[1] - last.n) * ctx.sq_s))
     stats = _stats(ctx, segs, seams, len(raw) - len(pieces), tinfo)
+    limits = {bd.key: _limit(bd.hand) for bd in seams_bd if bd.hand is not None and bd.hand["limited"]}
+    if limits:
+        stats["pause_limits"] = limits
     plan = ClipPlan(ctx.clip_id, ctx.fd, ctx.seq_fd, segs, seams, stats)
     if explain:
         evidence["_clip"] = {"pieces": pieces, "dropped": [list(p) for p, d in zip(raw, drop) if d],
                              "head": head_bd.ev if head_bd else None, "tail": tail_bd.ev if tail_bd else None}
     return _ClipResult(plan, head, tail, used, evidence, targets)
+
+
+def _limit(hand: dict) -> dict:
+    """A pause asked for by hand that the cut could not get, for the plan's
+    statistics (``stats["pause_limits"]`` by seam key): which way it is
+    limited, the pause it got instead (the limit that way), the pause asked
+    for and what stopped each side (the codes of _hand_why)."""
+    return {"way": hand["limited"], "pause": round(hand["pause"], 4), "asked": round(hand["asked"], 4),
+            "why": dict(hand.get("why") or {})}
 
 
 def _stats(ctx: _Ctx, segs: list[Segment], seams: list[Seam], dropped: int, tinfo: dict) -> dict:
@@ -2348,66 +2722,49 @@ def plan_reel(clips: list[ClipInput], params: PlanParams, *,
     seq_fd = tuple(clips[0].fd)
     used: set = set()
     ids = [c.project.id for c in clips]
-    # junction adjustments reach the clip edges they move
+    # junction adjustments reach the clip edges they move; a pause asked for
+    # by hand is not planned into the clips (below)
     head_adj: dict[int, SeamAdjust] = {}
     tail_adj: dict[int, SeamAdjust] = {}
     for i in range(len(clips) - 1):
         k = P.junction_key(ids[i], ids[i + 1])
         if k in adjust:
             ad = adjust[k]
-            share = params.tail_share
-            tail_adj[i] = SeamAdjust(pause=None if ad.pause is None else 2 * share * ad.pause,
-                                     left_frames=ad.left_frames, breaths=ad.breaths)
-            head_adj[i + 1] = SeamAdjust(pause=None if ad.pause is None else 2 * (1 - share) * ad.pause,
-                                         right_frames=ad.right_frames, breaths=ad.breaths)
+            hand = ad.pause is not None
+            tail_adj[i] = SeamAdjust(left_frames=0 if hand else ad.left_frames, breaths=ad.breaths)
+            head_adj[i + 1] = SeamAdjust(right_frames=0 if hand else ad.right_frames, breaths=ad.breaths)
     results: list[_ClipResult] = []
     for i, c in enumerate(clips):
         r = _plan(c.project, c.feats, params, c.fd, seq_fd, c.n_frames, c.audio, adjust,
                   head_adj=head_adj.get(i), tail_adj=tail_adj.get(i))
         used |= r.used
         results.append(r)
-    # a junction pause the clip edges could not take (no cut at the clip's window
-    # edge, so the edge itself does not move): trim or extend the room tone at
-    # the two ends by whole frames instead, within the windows
-    sq = P.frame_s(seq_fd)
-    redo: set[int] = set()
+    # A junction pause asked for by hand: the two clip edges, as planned
+    # without it, move by whole frames until the pause is the asked one (left
+    # to right, so that each clip is measured as the junction before it left it),
+    # then the frames asked for move them further.
+    sq_s = P.frame_s(seq_fd)
+    hands: dict[int, dict] = {}
     for i in range(len(clips) - 1):
         ad = adjust.get(P.junction_key(ids[i], ids[i + 1]))
         if ad is None or ad.pause is None:
             continue
-        ta, hb = results[i].tail, results[i + 1].head
-        if ta is None or hb is None:
-            continue
-        cur = (ta.gap if ta.speech is not None else 0.0) + (hb.gap if hb.speech is not None else 0.0)
-        need = cur - max(0.0, float(ad.pause))  # > 0: shorten
-        if abs(need) < 0.5 * sq:
-            continue
-        if need > 0:  # shorten: never into the speech (keep the decay / pre-roll minimums)
-            capL = max(0.0, (ta.gap if ta.speech is not None else 0.0) - params.tail_min_s)
-            capR = max(0.0, (hb.gap if hb.speech is not None else 0.0) - params.lead_min_s)
-            cutL = min(capL, need * params.tail_share)
-            cutR = min(capR, need - cutL)
-            cutL = min(capL, need - cutR)
-        else:  # lengthen: as far as the windows allow (clamped when planned)
-            cutL, cutR = need * params.tail_share, need * (1.0 - params.tail_share)
-        lf = -int(math.floor(cutL / sq + 1e-9)) if cutL >= 0 else -int(math.ceil(cutL / sq - 1e-9))
-        rf = int(math.floor(cutR / sq + 1e-9)) if cutR >= 0 else int(math.ceil(cutR / sq - 1e-9))
-        t0 = tail_adj.get(i) or SeamAdjust()
-        h0 = head_adj.get(i + 1) or SeamAdjust()
-        tail_adj[i] = replace(t0, left_frames=t0.left_frames + lf)
-        head_adj[i + 1] = replace(h0, right_frames=h0.right_frames + rf)
-        redo |= {i, i + 1}
-    for i in sorted(redo):
-        c = clips[i]
-        results[i] = _plan(c.project, c.feats, params, c.fd, seq_fd, c.n_frames, c.audio, adjust,
-                           head_adj=head_adj.get(i), tail_adj=tail_adj.get(i))
+        kL, rf, hands[i] = _junction_frames(results[i].tail, results[i + 1].head, max(0.0, float(ad.pause)),
+                                            params, seq_fd)
+        tail_adj[i] = SeamAdjust(left_frames=ad.left_frames + kL, breaths=ad.breaths)
+        head_adj[i + 1] = SeamAdjust(right_frames=ad.right_frames + rf, breaths=ad.breaths)
+        for j in (i, i + 1):
+            c = clips[j]
+            results[j] = _plan(c.project, c.feats, params, c.fd, seq_fd, c.n_frames, c.audio, adjust,
+                               head_adj=head_adj.get(j), tail_adj=tail_adj.get(j))
     segs: list[Segment] = []
     seams: list[Seam] = []
     fds: dict[str, Fd] = {}
+    limits: dict[str, dict] = {}
     prev: tuple[int, _ClipResult, str] | None = None
-    sq_s = P.frame_s(seq_fd)
     for i, r in enumerate(results):
         fds[r.plan.clip_id] = tuple(r.plan.fd)
+        limits.update(r.plan.stats.get("pause_limits", {}))
         if not r.plan.segments:
             continue
         off = len(segs)
@@ -2417,7 +2774,10 @@ def plan_reel(clips: list[ClipInput], params: PlanParams, *,
             ad = adjust.get(key)
             if ad is not None:
                 used.add(key)
-            seams.append(_junction(pr, r, off - 1, key, ad, params, sq_s))
+            hand = hands.get(pi) if pi == i - 1 else None
+            seams.append(_junction(pr, r, off - 1, key, ad, params, sq_s, hand))
+            if hand is not None and hand["limited"]:
+                limits[key] = _limit(hand)
         segs += r.plan.segments
         for s in r.plan.seams:
             seams.append(replace(s, left=s.left + off))
@@ -2434,18 +2794,90 @@ def plan_reel(clips: list[ClipInput], params: PlanParams, *,
              "removed_s": round(inp - out_s, 4), "output_s": round(out_s, 4), "input_s": round(inp, 4),
              "flags": flags, "clips": {r.plan.clip_id: r.plan.stats for r in results},
              "unused_adjust": sorted(set(adjust) - used)}
+    if limits:
+        stats["pause_limits"] = limits
     return EditPlan(segs, seams, fds, seq_fd, params, stats)
 
 
-def _junction(a: _ClipResult, b: _ClipResult, left: int, key: str, ad: SeamAdjust | None,
-              prm: PlanParams, sq_s: float) -> Seam:
-    ta, hb = a.tail, b.head
-    flags = []
+def _junction_pause(ta: _EdgeInfo | None, hb: _EdgeInfo | None) -> float:
+    """A junction's pause: the kept audio between the last speech of one clip
+    and the first of the next."""
     pause = 0.0
     if ta is not None and ta.speech is not None:
         pause += max(0.0, ta.gap)
     if hb is not None and hb.speech is not None:
         pause += max(0.0, hb.gap)
+    return pause
+
+
+def _junction_frames(ta: _EdgeInfo | None, hb: _EdgeInfo | None, want: float, prm: PlanParams,
+                     seq_fd: Fd) -> tuple[int, int, dict]:
+    """Timeline frames to move the end of the left clip by (left_frames) and
+    the start of the right one (right_frames) for a junction pause asked for by
+    hand, and the outcome as _hand_pause records it for a seam.
+
+    Each edge moves within its span (_EdgeInfo), so the pause takes every value
+    their frames allow there; the one taken is the nearest to the asked pause
+    (_hand_pick). Of the moves that give it, one that leaves the start of a
+    clip of another frame rate than the timeline's where it is (moving it
+    moves the frame lattice of its first piece, and with it the cut after that
+    piece by under a frame), then the one that splits the change closest to
+    tail_share, then the smallest."""
+    sq = P.frame_s(seq_fd)
+    p0 = _junction_pause(ta, hb)
+    K = min(int(math.ceil(abs(want - p0) / sq)) + 2, _HAND_FRAMES * 4)
+    left = [(0, 0.0)]
+    if ta is not None and ta.speech is not None and ta.frames:
+        n, n_max = ta.frames
+        left = [(k, k * sq) for k in range(-K, K + 1)
+                if k == 0 or (1 <= n + k <= n_max and ta.span[0] - 1e-6 <= ta.t + k * sq <= ta.span[1] + 1e-6)]
+    right = [(0, 0.0)]
+    other_grid = False
+    if hb is not None and hb.speech is not None and hb.frames:
+        fd = hb.frames[3]
+        other_grid = Fraction(*fd) != Fraction(*seq_fd)
+        seen: dict[int, int] = {hb.frames[0]: 0}
+        for rf in sorted(range(-K, K + 1), key=abs):
+            v = _head_move(hb.frames, rf, seq_fd)
+            if v not in seen and hb.span[0] - 1e-6 <= P.frames_s(v, fd) <= hb.span[1] + 1e-6:
+                seen[v] = rf
+        right = [(rf, hb.t - P.frames_s(v, fd)) for v, rf in seen.items()]
+    dL = np.array([x[1] for x in left])
+    dR = np.array([x[1] for x in right])
+    tot = p0 + dL[:, None] + dR[None, :]
+    q = _hand_pick(tot.ravel(), want, p0, 0.5 * sq)
+    if q is None:
+        q = p0
+    ch = q - p0
+    i0, j0 = left.index((0, 0.0)), right.index((0, 0.0))
+    best = min(((other_grid and right[j][0] != 0, abs(dL[i] - prm.tail_share * ch),
+                 abs(left[i][0]) + abs(right[j][0]), i, j)
+                for i in range(len(left)) for j in range(len(right)) if abs(tot[i, j] - q) <= _HAND_TOL),
+               default=(None, None, None, i0, j0))
+    i, j = best[3], best[4]
+    got = float(tot[i, j])
+    way = 1.0 if want >= p0 else -1.0
+    limited = _hand_limited(got, want, p0, float(np.max(tot * way) * way), 0.5 * sq)
+    hand = {"asked": want, "automatic": round(p0, 6), "pause": round(got, 6), "limited": limited,
+            "placed": "as without it"}
+    if limited:
+        longer = limited == "longer"
+        hand["why"] = {"left": ta.why[1 if longer else 0] if ta is not None and ta.speech is not None
+                       else "nonspeech",
+                       "right": hb.why[0 if longer else 1] if hb is not None and hb.speech is not None
+                       else "nonspeech"}
+    return left[i][0], right[j][0], hand
+
+
+def _junction(a: _ClipResult, b: _ClipResult, left: int, key: str, ad: SeamAdjust | None,
+              prm: PlanParams, sq_s: float, hand: dict | None = None) -> Seam:
+    """The seam between two clips; ``hand``: the outcome of a pause asked for by
+    hand there (_junction_frames)."""
+    ta, hb = a.tail, b.head
+    flags = []
+    pause = _junction_pause(ta, hb)
+    if hand is not None and hand["limited"]:
+        flags.append("pause_limited")
     target = ad.pause if (ad is not None and ad.pause is not None) else \
         prm.tail_share * (ta.target if ta else 0.0) + (1 - prm.tail_share) * (hb.target if hb else 0.0)
     xf = min(prm.xfade_junction_s, 2 * (ta.room if ta else 0.0), 2 * (hb.room if hb else 0.0))

@@ -46,6 +46,15 @@ export interface PlanSeam {
   right_text: string | null
   removed_text: string | null
   adjust: SeamAdjust | null
+  pause_limit?: PauseLimit | null // the pause asked for cannot be had at this cut
+}
+
+/** What stops each side of a cut from giving more pause that way (planner._hand_why). */
+export interface PauseLimit {
+  way: 'longer' | 'shorter'
+  pause: number // what the cut gets instead, seconds (before any frames its ends were moved by)
+  asked: number
+  why: { left?: string; right?: string }
 }
 
 export interface ClipPicture {
@@ -208,6 +217,14 @@ export interface SeamExplain {
   score_parts?: Record<string, number>
   chosen?: { pause?: number; xfade?: number }
   targets?: Record<string, { target_s: number; source: string; n_gaps: number }>
+  pause_by_hand?: {
+    asked: number
+    automatic: number // the pause without it
+    pause: number // the pause it got (before any frames the ends were moved by)
+    limited: 'longer' | 'shorter' | null
+    placed: string
+    why?: { left?: string; right?: string }
+  }
 }
 
 export function explainSeam(reelId: string, key: string): Promise<SeamExplain> {

@@ -1,6 +1,6 @@
 /** The cuts of a plan as the review list shows them: wording, filtering,
  *  which one is current, stepping from one to the next. DOM-free. */
-import type { PlanSeam, SeamKind } from './planApi'
+import type { PauseLimit, PlanSeam, SeamAdjust, SeamKind } from './planApi'
 
 /** What a planner flag means, said for the person editing the video
  *  (engine/planner.py sets them). Flags not listed here are not shown. */
@@ -22,6 +22,7 @@ export const FLAG_TEXT: Record<string, string> = {
   nonspeech: 'Next to a part without speech',
   manual: 'Cut placed by hand in the editor',
   no_material: 'Too little room to blend the two clips',
+  pause_limited: 'Pause cannot be as asked',
 }
 
 // shown elsewhere ("adjusted": the marker) or said by another flag ("tight")
@@ -76,6 +77,58 @@ export function firstAtOrAfter(seams: PlanSeam[], t: number): number {
     else hi = mid
   }
   return lo
+}
+
+export const MAX_PAUSE = 5 // seconds, the longest pause the server takes
+
+/** The pause to ask for at a cut to make it one frame shorter (dir -1) or
+ *  longer (dir 1): a frame from the pause the cut has, less what its ends were
+ *  moved by by hand (those frames stay on top of the asked pause). While a
+ *  pause asked for before is still on its way (`adjust` is newer than the
+ *  plan), a frame from that one, so that quick presses add up. Seconds,
+ *  rounded to the millisecond (the planner takes the frame nearest to it). */
+export function steppedPause(seam: PlanSeam, adjust: SeamAdjust, frameS: number, dir: 1 | -1): number {
+  const planned = seam.adjust ?? { pause: null, left_frames: 0, right_frames: 0 }
+  const from =
+    adjust.pause != null && adjust.pause !== planned.pause
+      ? adjust.pause
+      : seam.pause - (planned.left_frames - planned.right_frames) * frameS
+  return Math.round(Math.min(MAX_PAUSE, Math.max(0, from + dir * frameS)) * 1000) / 1000
+}
+
+// what stops one side of a cut from giving more pause (planner._hand_why's codes)
+const LIMIT_SIDE: Record<string, string> = {
+  breath: 'a breath that is left out',
+  click: 'a click that is left out',
+  removed: 'words that are removed',
+  all: 'the other words (all the quiet between is kept)',
+  edge: 'the start or end of the clip',
+  words: 'the words themselves',
+  kept: 'a breath kept next to the words',
+  tight: 'speech (the cut is inside it)',
+  manual: 'a cut placed by hand in the editor',
+  nonspeech: 'a part without speech',
+  piece: 'a piece that would vanish',
+}
+const QUIET_ENDS = new Set(['breath', 'click', 'removed', 'all', 'edge'])
+const WORD_ENDS = new Set(['words', 'kept'])
+
+/** Why a cut cannot have the pause asked for, in plain words. */
+export function pauseLimitText(limit: PauseLimit): string {
+  const codes = [limit.why.left, limit.why.right].filter((c): c is string => !!c)
+  let head: string
+  if (limit.way === 'longer')
+    head = codes.some((c) => QUIET_ENDS.has(c))
+      ? 'No more quiet next to these words: the pause cannot get longer.'
+      : 'The pause cannot get longer here.'
+  else
+    head = codes.some((c) => WORD_ENDS.has(c))
+      ? 'The cut is already at the words: the pause cannot get shorter.'
+      : 'The pause cannot get shorter here.'
+  const sides: string[] = []
+  if (limit.why.left) sides.push(`before the cut, ${LIMIT_SIDE[limit.why.left] ?? limit.why.left.replace(/_/g, ' ')}`)
+  if (limit.why.right) sides.push(`after it, ${LIMIT_SIDE[limit.why.right] ?? limit.why.right.replace(/_/g, ' ')}`)
+  return sides.length ? `${head} In the way: ${sides.join('; ')}.` : head
 }
 
 /** The cut nearest to time t (the one being heard around the playhead), or -1. */

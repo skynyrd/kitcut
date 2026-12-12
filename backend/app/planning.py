@@ -669,7 +669,8 @@ def payload(rp: ReelPlan) -> dict:
     `seams`: every join, with `at` (output seconds of the sound join),
     `cut_at` (output seconds of the picture cut), what was removed there, how
     confident the planner is that it sounds natural (`score` 0..1; `review`
-    marks the ones worth hearing) and the user's adjustment, if any.
+    marks the ones worth hearing), the user's adjustment, if any, and
+    `pause_limit` when the pause asked for there could not be had.
     `clips`: where each clip lies in the output and where its picture is
     found (`picture`, see `clip_picture`).
     `overlays`: see `overlay_rows`."""
@@ -696,6 +697,7 @@ def payload(rp: ReelPlan) -> dict:
     total = pos
 
     times = render.seam_times(plan)
+    limits = plan.stats.get("pause_limits", {})
     seams: list[dict] = []
     for j, m in enumerate(plan.seams):
         left, right = plan.segments[m.left], plan.segments[m.left + 1]
@@ -720,6 +722,10 @@ def payload(rp: ReelPlan) -> dict:
             "right_text": m.right_text,
             "removed_text": m.removed_text,
             "adjust": ad.to_dict() if ad is not None and not ad.is_empty() else None,
+            # a pause asked for by hand that the cut cannot have: which way it is
+            # limited, the pause it got instead, the one asked for and what
+            # stops each side (see planner._hand_why)
+            "pause_limit": limits.get(m.key),
         })
 
     pictures = clip_pictures([p.id for p in rp.clips])

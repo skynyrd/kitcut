@@ -7,7 +7,9 @@ import {
   lastWords,
   nearestCut,
   needsCheck,
+  pauseLimitText,
   stepCut,
+  steppedPause,
   toCheckCount,
   visibleCuts,
 } from '../review/cuts'
@@ -101,6 +103,7 @@ describe('the cut list', () => {
       'No quiet stretch nearby to cover the breath',
       'Cut right at the word to leave out a breath',
     ])
+    expect(flagTexts(['pause_limited'])).toEqual(['Pause cannot be as asked'])
   })
 
   it('shows the words next to the cut', () => {
@@ -125,5 +128,55 @@ describe('checked cuts', () => {
     expect(localStorage.getItem('kitcut.checkedCuts.r1')).toBeNull()
     localStorage.setItem('kitcut.checkedCuts.r3', 'not json')
     expect(loadChecked('r3').size).toBe(0)
+  })
+})
+
+describe('a pause a frame at a time', () => {
+  const NONE = { pause: null, left_frames: 0, right_frames: 0, breaths: null }
+  const f30 = 1001 / 30000
+
+  it('asks one frame more or less than the pause the cut has', () => {
+    const s = seam('x', 1, { pause: 0.32 })
+    expect(steppedPause(s, NONE, f30, 1)).toBe(0.353)
+    expect(steppedPause(s, NONE, f30, -1)).toBe(0.287)
+    expect(steppedPause(s, NONE, 0.04, 1)).toBe(0.36)
+    // never below no pause, never above what the server takes
+    expect(steppedPause(seam('x', 1, { pause: 0.01 }), NONE, 0.04, -1)).toBe(0)
+    expect(steppedPause(seam('x', 1, { pause: 4.99 }), NONE, 0.04, 1)).toBe(5)
+  })
+
+  it('counts from what the cut has, not from what was asked, and keeps moved ends on top', () => {
+    // asked 0.5 s, but the cut has 0.44 s (it cannot get longer): a frame less is 0.44 s less a frame
+    const asked = { pause: 0.5, left_frames: 0, right_frames: 0, breaths: null }
+    const limited = seam('x', 1, { pause: 0.44, adjust: asked })
+    expect(steppedPause(limited, asked, 0.04, -1)).toBe(0.4)
+    expect(steppedPause(limited, asked, 0.04, 1)).toBe(0.48)
+    // the end moved 2 frames later on top of the pause: those 2 frames stay, the pause moves a frame
+    const moved = { pause: 0.3, left_frames: 2, right_frames: -1, breaths: null }
+    const s = seam('x', 1, { pause: 0.42, adjust: moved })
+    expect(steppedPause(s, moved, 0.04, 1)).toBe(0.34)
+    expect(steppedPause(s, moved, 0.04, -1)).toBe(0.26)
+  })
+
+  it('adds up quick presses while the plan is on its way', () => {
+    const s = seam('x', 1, { pause: 0.32 })
+    const pending = { pause: 0.36, left_frames: 0, right_frames: 0, breaths: null }
+    expect(steppedPause(s, pending, 0.04, 1)).toBe(0.4)
+  })
+
+  it('says which way the pause is held and what is in the way', () => {
+    expect(pauseLimitText({ way: 'longer', pause: 0.44, asked: 0.52, why: { left: 'breath', right: 'all' } })).toBe(
+      'No more quiet next to these words: the pause cannot get longer. In the way: before the cut, a breath that is ' +
+        'left out; after it, the other words (all the quiet between is kept).',
+    )
+    expect(pauseLimitText({ way: 'shorter', pause: 0.08, asked: 0.04, why: { left: 'words', right: 'kept' } })).toBe(
+      'The cut is already at the words: the pause cannot get shorter. In the way: before the cut, the words ' +
+        'themselves; after it, a breath kept next to the words.',
+    )
+    expect(pauseLimitText({ way: 'longer', pause: 0.2, asked: 0.3, why: { left: 'tight', right: 'manual' } })).toBe(
+      'The pause cannot get longer here. In the way: before the cut, speech (the cut is inside it); after it, a cut ' +
+        'placed by hand in the editor.',
+    )
+    expect(pauseLimitText({ way: 'shorter', pause: 0.2, asked: 0.1, why: {} })).toBe('The pause cannot get shorter here.')
   })
 })

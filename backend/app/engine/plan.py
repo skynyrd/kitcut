@@ -298,7 +298,8 @@ class SeamAdjust:
     The planner still places the seam itself and then applies these on top, so
     an adjustment survives a change of feel or of any other planner setting."""
 
-    pause: float | None = None   # seconds: use this pause instead of the one derived from the speaker's rhythm
+    pause: float | None = None   # seconds: the pause this seam leaves (Seam.pause) instead of the one derived
+    #                              from the speaker's rhythm, to the frame where the material allows
     left_frames: int = 0         # move the end of the left piece by this many timeline frames (+ later, - earlier)
     right_frames: int = 0        # move the start of the right piece by this many timeline frames (+ later, - earlier)
     breaths: str | None = None   # "keep" | "remove": overrides PlanParams.breaths for this seam
