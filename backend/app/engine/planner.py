@@ -21,7 +21,11 @@ Per clip (``plan_clip``)
    ``tight`` seam), the free zones ``ZA = [eA, rS]`` and ``ZB = [rE, sB]``,
    the target pause, the tail/lead taken from the zones (breaths and clicks are
    atomic obstacles), and for each side a preferred audio point with the range
-   it may move in.
+   it may move in. Where the breaths are removed and the quiet left is too
+   short for the target (``PlanParams.room_tone``), breaths and clicks next to
+   the kept quiet may keep their time with their sound replaced by room tone
+   from a quiet stretch nearby (``Seam.patches``, flag ``room_tone``; flag
+   ``no_room_tone`` when there is no such stretch, the reason in the evidence).
 4. Frames: left to right, each seam picks the left piece's length ``n`` (timeline
    frames), the right piece's first frame ``v_in`` and the shared ``delta`` so
    that both audio points land where they cost least; then user adjustments.
@@ -33,6 +37,7 @@ Times are seconds (source time of the clip) unless named ``*_frames``/``n``/
 """
 from __future__ import annotations
 
+import itertools
 import math
 import weakref
 from bisect import bisect_left, bisect_right
@@ -528,6 +533,7 @@ class _Bd:
     flags: set = field(default_factory=set)
     ev: dict = field(default_factory=dict)
     adj: SeamAdjust | None = None
+    patch: list = field(default_factory=list)  # room tone: P.Patch, in order (copied into the seam)
 
 
 class _Ctx:
@@ -1048,6 +1054,7 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
     rbound = (pieces[bd.rp][1] if hasR else ctx.hi)
     pauseL = hasL and not (pinL or freeL or bd.tightL)
     pauseR = hasR and not (pinR or freeR or bd.tightR)
+    pause_sides = (pauseL, pauseR)  # before a breath next to the speech turns one into a "close" side
     # fixed contributions of non-pause sides
     if hasL and pinL:
         bd.L = _Side(bd.a, bd.a - half, bd.a + half, "pin", m.soft)
@@ -1104,6 +1111,7 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
         bd.ev["stages"] = {"left": _stage_ev(stL) if stL else None, "right": _stage_ev(stR) if stR else None,
                            "chosen": [None, None]}
         bd.flags |= flags_extra
+        _room_tone(ctx, bd, stL, stR, pause_sides)
         return
     shared = pauseL and pauseR and bd.rS is None and bd.rE is None  # one gap: the same obstacles from both ends
     fixed = ("pin", "tight", "close")
@@ -1122,20 +1130,8 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
         else:
             tgtR = target * (1.0 - share)
     kL = kR = 0
-    # A breath that cannot be parted from the speech (it touches it, no dip
-    # between them) stays with it, in either breaths mode: a cut at the
-    # transition would land in the breath's sound and take the start (end) of
-    # the word hidden under it. Only a seam whose own adjustment says "remove"
-    # cuts there all the same. Any other breath goes, whatever the pause.
-    forced = bd.adj is not None and bd.adj.breaths == "remove"
-    stuckL = pauseL and not forced and len(stL) > 1 and _stuck(stL[1][2][0], bd.eA, True, m.hop)
-    stuckR = pauseR and not forced and len(stR) > 1 and _stuck(stR[1][2][-1], bd.sB, False, m.hop)
-    # a click right at the speech edge (prevoicing of b/d/g, a lip opening, a
-    # release) belongs to the word: never cut between it and the speech
-    minL = 1 if pauseL and (_edge_click(stL, prm.obstacle_margin_s + prm.tail_min_s, bd.eA, True)
-                            or _glued(stL, prm, bd.eA) or stuckL) else 0
-    minR = 1 if pauseR and (_edge_click(stR, prm.obstacle_margin_s + prm.lead_min_s, bd.sB, False)
-                            or stuckR) else 0
+    minL = _with_speech(ctx, bd, stL, True) if pauseL else 0
+    minR = _with_speech(ctx, bd, stR, False) if pauseR else 0
     if pauseL and pauseR:
         nobs = len(stL) - 1
         options = [(0, 1), (0, 0)] if keep_in else [(0, 0)]
@@ -1213,6 +1209,27 @@ def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -
         bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, bd.sB - hiR))
         bd.ev["stages"] = {"right": _stage_ev(stR), "chosen": [None, j], "lead": lead}
     bd.flags |= flags_extra
+    _room_tone(ctx, bd, stL, stR, pause_sides)
+
+
+def _with_speech(ctx: _Ctx, bd: _Bd, st, left: bool) -> int:
+    """How many obstacles next to the speech on a pause side stay with it (0 or 1).
+
+    A breath that cannot be parted from the speech (it touches it, no dip
+    between them) stays with it, in either breaths mode: a cut at the
+    transition would land in the breath's sound and take the start (end) of
+    the word hidden under it. Only a seam whose own adjustment says "remove"
+    cuts there all the same. Any other breath goes, whatever the pause. A
+    click right at the speech edge (prevoicing of b/d/g, a lip opening, a
+    release) belongs to the word: never cut between it and the speech."""
+    prm, m = ctx.prm, ctx.m
+    forced = bd.adj is not None and bd.adj.breaths == "remove"
+    if left:
+        stuck = not forced and len(st) > 1 and _stuck(st[1][2][0], bd.eA, True, m.hop)
+        return int(_edge_click(st, prm.obstacle_margin_s + prm.tail_min_s, bd.eA, True)
+                   or _glued(st, prm, bd.eA) or stuck)
+    stuck = not forced and len(st) > 1 and _stuck(st[1][2][-1], bd.sB, False, m.hop)
+    return int(_edge_click(st, prm.obstacle_margin_s + prm.lead_min_s, bd.sB, False) or stuck)
 
 
 def _slack(prm: PlanParams, room: float) -> float:
@@ -1308,6 +1325,383 @@ def _meet(eA: float, sB: float, tail: float, lead: float) -> tuple[float, float]
 def _stage_ev(st):
     return [{"min": round(s[0], 4), "max": round(s[1], 4), "kept": [list(o[:2]) + [o[2]] for o in s[2]]}
             for s in st]
+
+
+# ---------------------------------------------------------------------------
+# Room tone in place of a breath (Seam.patches)
+# ---------------------------------------------------------------------------
+@dataclass(eq=False)
+class _Room:
+    """Where a clip's room tone can come from, and the means to compare levels."""
+
+    s: np.ndarray       # stretches of room tone: starts (s), in order ...
+    e: np.ndarray       # ... and ends: every frame quiet (room_tone_quiet_db in both bands, not active),
+    #                     nothing hard or active within room_tone_clear_s
+    quiet: np.ndarray   # bool per frame: quiet, not active, not hard (the room around a breath)
+    cl: np.ndarray      # running sums (length n + 1) of the speech-band power ...
+    ch: np.ndarray      # ... and the HF-band power of every frame
+    ql: np.ndarray      # ... of quiet frames only
+    qh: np.ndarray
+    qn: np.ndarray      # ... and their count
+
+
+_ROOM: "weakref.WeakKeyDictionary[_Map, dict]" = weakref.WeakKeyDictionary()
+
+
+def _room(ctx: _Ctx) -> _Room:
+    """The clip's room tone stretches (memoised with its acoustic map)."""
+    prm, m, f = ctx.prm, ctx.m, ctx.f
+    key = (prm.room_tone_quiet_db, prm.room_tone_clear_s)
+    d = _ROOM.get(m)
+    if d is None:
+        d = {}
+        _ROOM[m] = d
+    r = d.get(key)
+    if r is not None:
+        return r
+    act = f.active.astype(bool) | m.hard
+    quiet = (m.ex <= prm.room_tone_quiet_db) & ~act
+    k = int(round(prm.room_tone_clear_s / m.hop))
+    near = _wmax(act.astype(np.float64), k) > 0 if m.n else act
+    s, e = mask_runs(quiet & ~near)
+    pl = np.power(10.0, m.lv / 10.0)
+    ph = np.power(10.0, f.hf_db.astype(np.float64) / 10.0)
+
+    def run(v):
+        return np.concatenate(([0.0], np.cumsum(v)))
+
+    r = _Room(s=np.array([m.edge(int(i)) for i in s]), e=np.array([m.edge(int(i)) for i in e]), quiet=quiet,
+              cl=run(pl), ch=run(ph), ql=run(np.where(quiet, pl, 0.0)), qh=run(np.where(quiet, ph, 0.0)),
+              qn=run(quiet.astype(np.float64)))
+    d[key] = r
+    return r
+
+
+def _db_of(p: float) -> float:
+    return 10.0 * math.log10(max(p, 1e-12))
+
+
+def _tone_level(m: _Map, r: _Room, t0: float, t1: float) -> tuple[float, float]:
+    """Speech-band and HF-band level (dB, power mean) of the frames inside [t0, t1)."""
+    i0 = min(max(math.ceil(t0 / m.hop + 0.5 - 1e-9), 0), m.n - 1)
+    i1 = max(min(math.floor(t1 / m.hop + 0.5 + 1e-9), m.n), i0 + 1)
+    n = i1 - i0
+    return _db_of((r.cl[i1] - r.cl[i0]) / n), _db_of((r.ch[i1] - r.ch[i0]) / n)
+
+
+def _room_level(m: _Map, r: _Room, t0: float, t1: float) -> tuple[float, float] | None:
+    """The room around [t0, t1): level of the quiet frames just before and
+    after it (within 0.3 s; 1 s or 3 s when there are too few), both bands."""
+    a0, a1 = m.idx(t0), m.idx(t1) + 1
+    for w in (0.3, 1.0, 3.0):
+        k = int(round(w / m.hop))
+        b0, b1 = max(a0 - k, 0), min(a1 + k, m.n)
+        n = (r.qn[a0] - r.qn[b0]) + (r.qn[b1] - r.qn[a1])
+        if n >= 8:  # 40 ms of room
+            pl = (r.ql[a0] - r.ql[b0]) + (r.ql[b1] - r.ql[a1])
+            ph = (r.qh[a0] - r.qh[b0]) + (r.qh[b1] - r.qh[a1])
+            return _db_of(pl / n), _db_of(ph / n)
+    return None
+
+
+def _minus(lo: float, hi: float, holes: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """[lo, hi] without the holes."""
+    out = [(lo, hi)]
+    for h0, h1 in holes:
+        nxt = []
+        for a, b in out:
+            if h1 <= a or h0 >= b:
+                nxt.append((a, b))
+                continue
+            if h0 > a:
+                nxt.append((a, h0))
+            if h1 < b:
+                nxt.append((h1, b))
+        out = nxt
+    return out
+
+
+_TONE_S_PER_DB = 10.0  # choosing the tone: 10 s further away costs like 1 dB more level difference
+
+
+def _place_tone(m: _Map, r: _Room, u: float, v: float, n: float, t0: float, ref,
+                tol: float) -> tuple[float, float, tuple] | None:
+    """The best start c of n seconds of tone in [u, v] for a stretch at t0:
+    (cost, c, (speech dB, HF dB)) of the closest match to ref among those
+    within tol dB of it in both bands (level first, then time); None when
+    there is none (or [u, v] is shorter than n)."""
+    if v - u < n:
+        return None
+    span = v - u - n
+    cands = {u, v - n, min(max(t0, u), v - n)}
+    steps = min(int(span / max(0.5 * n, 0.05)), 20)
+    cands |= {u + span * i / steps for i in range(1, steps)} if steps > 1 else set()
+    best = None
+    for c in sorted(cands):
+        lv = _tone_level(m, r, c, c + n)
+        d = max(abs(lv[0] - ref[0]), abs(lv[1] - ref[1]))
+        if d > tol:
+            continue
+        cost = d + abs(c - t0) / _TONE_S_PER_DB
+        if best is None or cost < best[0] - 1e-12:
+            best = (cost, c, lv)
+    return best
+
+
+def _find_tone(ctx: _Ctx, t0: float, t1: float, holes: list[tuple[float, float]]
+               ) -> tuple[float | None, list[list[float]], str]:
+    """Room tone for [t0, t1): (tone, pieces, why). The tone comes from room
+    tone stretches within room_tone_search_s, not from the holes, and matches
+    the room around [t0, t1) in both bands within room_tone_match_db; the
+    closest match wins (level first, then time). One stretch long enough is
+    used whole (no pieces); without one, two or else three pieces of at least
+    room_tone_piece_s from different stretches (each matching the room, and
+    one another, within room_tone_match_db) follow one another, each handing
+    over to the next over room_tone_fade_s: no sound is heard twice, so
+    nothing loops. (None, [], why) when there is no such tone."""
+    prm, m = ctx.prm, ctx.m
+    r = _room(ctx)
+    n = t1 - t0
+    ref = _room_level(m, r, t0, t1)
+    if ref is None:
+        return None, [], "no quiet room around it to match the tone to"
+    tol = prm.room_tone_match_db
+    lo, hi = max(t0 - prm.room_tone_search_s, 0.0), t1 + prm.room_tone_search_s
+    pmin = prm.room_tone_piece_s
+    free = []  # the parts of room tone stretches the tone may come from, at least a piece long
+    for k in range(int(np.searchsorted(r.e, lo + min(n, pmin))), r.s.size):
+        if r.s[k] > hi - min(n, pmin):
+            break
+        free += [(u, v) for u, v in _minus(max(float(r.s[k]), lo), min(float(r.e[k]), hi), holes)
+                 if v - u >= min(n, pmin)]
+    best, long_enough = None, False
+    for u, v in free:
+        long_enough = long_enough or v - u >= n
+        b = _place_tone(m, r, u, v, n, t0, ref, tol)
+        if b is not None and (best is None or b[0] < best[0] - 1e-12):
+            best = b
+    if best is not None:
+        return round(best[1], 6), [], ""
+    J = prm.room_tone_fade_s
+    ok = None
+    for k in range(2, max(prm.room_tone_pieces, 1) + 1):
+        need = n + (k - 1) * J  # the pieces overlap by J where they hand over
+        if need < k * pmin:
+            break
+        if ok is None:  # the stretches that match the room as a whole, the best few (by level, then time)
+            ok = []
+            for u, v in free:
+                b = _place_tone(m, r, u, v, v - u, t0, ref, tol) if v - u >= pmin else None
+                if b is not None:
+                    ok.append((b[0], u, v))
+            ok = sorted(ok)[:8]
+        for combo in itertools.combinations(ok, k):
+            have = [c[2] - c[1] for c in combo]
+            if sum(have) < need - 1e-9:
+                continue
+            spare = sum(h - pmin for h in have)
+            lens = [pmin + (h - pmin) * (need - k * pmin) / spare if spare > 0 else pmin for h in have]
+            placed = [_place_tone(m, r, c[1], c[2], ln, t0, ref, tol) for c, ln in zip(combo, lens)]
+            if any(p is None for p in placed):
+                continue
+            lvs = [p[2] for p in placed]
+            if any(max(abs(a[0] - b[0]), abs(a[1] - b[1])) > tol for a, b in itertools.combinations(lvs, 2)):
+                continue
+            cost = sum(p[0] * ln for p, ln in zip(placed, lens)) / need
+            if best is None or cost < best[0] - 1e-12:
+                best = (cost, placed, lens)
+        if best is not None:
+            _, placed, lens = best
+            ats, at = [], t0
+            for ln in lens[:-1]:
+                at += ln - J
+                ats.append(at)
+            return (round(placed[0][1], 6),
+                    [[round(a, 6), round(p[1], 6)] for a, p in zip(ats, placed[1:])], "")
+    if long_enough:
+        return None, [], f"no stretch of room tone within {tol:g} dB of the room around it"
+    if ok:  # pieces that match the room, but not enough of them or not one another
+        return None, [], (f"no stretch of room tone {n:.2f} s long within {prm.room_tone_search_s:g} s, "
+                          f"nor pieces of it that match one another")
+    return None, [], f"no stretch of room tone {n:.2f} s long within {prm.room_tone_search_s:g} s"
+
+
+def _patch_spans(ctx: _Ctx, bd: _Bd, obs: list) -> list[list[float]]:
+    """[start, end, fade_in, fade_out] of the patches over these obstacles: the
+    tone replaces each fully from room_tone_pad_s before to room_tone_pad_s
+    after it and fades over room_tone_fade_s beyond that, but never closer
+    than close_edge_s to the speech (a fade that does not fit there is
+    shortened, to room_tone_fade_min_s at least: it then reaches into the
+    obstacle's faint edge). Obstacles whose patches would touch share one."""
+    prm = ctx.prm
+    pad, F, fmin, guard = prm.room_tone_pad_s, prm.room_tone_fade_s, prm.room_tone_fade_min_s, prm.close_edge_s
+    groups: list[list[float]] = []
+    for o in sorted(obs):
+        if groups and o[0] - groups[-1][1] < 2.0 * (pad + F):
+            groups[-1][1] = max(groups[-1][1], o[1])
+        else:
+            groups.append([o[0], o[1]])
+    out = []
+    for g0, g1 in groups:
+        start = max(g0 - pad - F, bd.eA + guard)
+        end = min(g1 + pad + F, bd.sB - guard)
+        if end - start < 2.0 * fmin:
+            continue
+        fi = min(F, max(fmin, g0 - pad - start))
+        fo = min(F, max(fmin, end - g1 - pad))
+        out.append([round(start, 6), round(end, 6), round(fi, 6), round(fo, 6)])
+    return out
+
+
+def _sides_for(ctx: _Ctx, bd: _Bd, A, B, tail: float, lead: float, meet: bool, fixL: _Side | None,
+               fixR: _Side | None, edgeL: float, edgeR: float) -> tuple[_Side, _Side]:
+    """The sides of a seam whose pause sides (A: rooms of the left tail, B of
+    the right lead; None for a fixed side) take this tail and lead. The frame
+    grid may push a point past its guarded end down to close_margin_s from
+    edgeL / edgeR (the speech, or the last replaced obstacle)."""
+    prm, m = ctx.prm, ctx.m
+    tL, tR = bd.eA + tail, bd.sB - lead
+    if A is not None and B is not None:
+        loL, hiL = bd.eA + min(max(A[0], prm.tail_min_s), A[1]), bd.eA + A[1]
+        loR, hiR = bd.sB - B[1], bd.sB - min(max(B[0], prm.lead_min_s), B[1])
+        if meet:
+            loL, hiL = min(loL, tL), max(min(hiL, bd.sB - min(prm.lead_min_s, B[1])), tL)
+            loR, hiR = min(max(loR, bd.eA + min(prm.tail_min_s, A[1])), tR), max(hiR, tR)
+            if tR - tL < ctx.sq_s:
+                q = _quiet_in(m, max(loL, loR), min(hiL, hiR), 0.5 * (tL + tR))
+                tL = tR = q
+        return (_Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL)),
+                _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR)))
+    if A is not None:
+        hiL = min(bd.eA + A[1], max(fixR.pref, bd.eA))
+        tL = min(tL, hiL)
+        loL = min(bd.eA + min(max(A[0], prm.tail_min_s), A[1]), tL)
+        return _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo", _slack(prm, loL - edgeL)), fixR
+    loR = max(bd.sB - B[1], min(fixL.pref, bd.sB))
+    tR = max(tR, loR)
+    hiR = max(bd.sB - min(max(B[0], prm.lead_min_s), B[1]), tR)
+    return fixL, _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi", _slack(prm, edgeR - hiR))
+
+
+def _room_tone(ctx: _Ctx, bd: _Bd, stL, stR, pause_sides: tuple[bool, bool]) -> None:
+    """Where removing the breaths leaves a pause seam's quiet more than 1.5
+    frames short of its target: keep the time of breaths (and clicks) instead,
+    their sound replaced by room tone, when that brings the pause at least a
+    frame closer to the target. The breaths kept are whole ones next to the
+    kept quiet (the stages), never one that stays with the speech; a seam
+    told to remove a breath touching the speech gets no room tone at all. Among
+    the choices that come within half a frame of the best pause the one leaving
+    no cut right next to a word ("close"), then replacing the fewest
+    obstacles, then the least time wins, and only if room tone is found for
+    each of its patches. The patches go to ``bd.patch``; the reason when there
+    are none to ``bd.ev["room_tone"]``."""
+    prm, m = ctx.prm, ctx.m
+    if not (prm.room_tone and bd.kind == "seam" and bd.breaths == "remove" and bd.target > 0
+            and bd.eA is not None and bd.sB is not None and bd.L is not None and bd.R_ is not None):
+        return
+    target, sq = bd.target, ctx.sq_s
+    base = max(0.0, bd.L.pref - bd.eA) + max(0.0, bd.sB - bd.R_.pref)
+    if base >= target - 1.5 * sq:
+        return
+    ev: dict = {"base_pause": base}
+    bd.ev["room_tone"] = ev
+
+    def forced_stuck(left: bool) -> bool:
+        """A breath touching the speech that the seam is told to remove: the cut lies at the
+        transition, where the word's edge may hide under the breath."""
+        st, ok = (stL, pause_sides[0]) if left else (stR, pause_sides[1])
+        return bool(ok and st is not None and len(st) > 1 and _with_speech(ctx, bd, st, left) == 0
+                    and _stuck(st[1][2][0] if left else st[1][2][-1], bd.eA if left else bd.sB, left, m.hop))
+
+    if forced_stuck(True) or forced_stuck(False):
+        # never replaced, and nothing else changed at this seam: any other change could move that
+        # cut (the two share the sub-frame offset) further into the hidden word
+        ev["reason"] = "a breath touching the speech is removed at the transition"
+        return
+
+    def options(left: bool):
+        """(kind, stage, first obstacle replaced) per choice for one side."""
+        st, side, ok = (stL, bd.L, pause_sides[0]) if left else (stR, bd.R_, pause_sides[1])
+        if not ok or st is None or side.mode not in ("pause", "close"):
+            return [("fixed", 0, 0)]
+        if side.mode == "close":  # its breath (beyond the dip) may stay, replaced
+            return [("fixed", 0, 0)] + [("stage", k, 0) for k in range(1, len(st))]
+        k0 = _with_speech(ctx, bd, st, left)
+        return [("stage", k, k0) for k in range(k0, len(st))]
+
+    optL, optR = options(True), options(False)
+    shared = bd.rS is None and bd.rE is None and stL is not None and stR is not None
+    nobs = len(stL) - 1 if shared else 0
+    cands = []
+    for kl, i, i0 in optL:
+        for kr, j, j0 in optR:
+            nrep = (i - i0 if kl == "stage" else 0) + (j - j0 if kr == "stage" else 0)
+            if nrep == 0 or (shared and (i if kl == "stage" else 0) + (j if kr == "stage" else 0) > nobs):
+                continue
+            A = stL[i] if kl == "stage" else None
+            B = stR[j] if kr == "stage" else None
+            meet = shared and A is not None and B is not None and i + j == nobs
+            if A is not None and B is not None:
+                tail, lead = _alloc(target, prm.tail_share, A[:2], B[:2], prm.tail_min_s, prm.lead_min_s)
+                if meet:
+                    tail, lead = _meet(bd.eA, bd.sB, tail, lead)
+            elif A is not None:
+                lead = max(0.0, bd.sB - bd.R_.pref)
+                tail, _ = _alloc(max(0.0, target - lead), 1.0, A[:2], None, prm.tail_min_s, 0.0)
+                tail = min(tail, max(0.0, bd.R_.pref - bd.eA))
+            else:
+                tail = max(0.0, bd.L.pref - bd.eA)
+                _, lead = _alloc(max(0.0, target - tail), 0.0, None, B[:2], 0.0, prm.lead_min_s)
+                lead = min(lead, max(0.0, bd.sB - bd.L.pref))
+            repL = list(A[2][i0:i]) if A is not None else []
+            repR = list(B[2][j0:j]) if B is not None else []
+            err = abs(tail + lead - target)
+            if err <= abs(base - target) - sq:
+                secs = sum(o[1] - o[0] for o in repL + repR)
+                close = int(A is None and bd.L.mode == "close") + int(B is None and bd.R_.mode == "close")
+                cands.append((err, close, nrep, secs, A, B, i0, j0, tail, lead, meet, repL, repR))
+    if not cands:
+        ev["reason"] = "no breath to keep that would lengthen the pause"
+        return
+    # among the choices within half a frame of the best pause: rather no cut right next to a word
+    # (its fade comes within a few ms of the word), then the fewest obstacles replaced, the least time
+    best = min(c[0] for c in cands)
+    near = sorted((c for c in cands if c[0] <= best + 0.5 * sq), key=lambda c: (c[1], c[2], c[3], c[0]))
+    rest = sorted((c for c in cands if c[0] > best + 0.5 * sq), key=lambda c: (c[0], c[1], c[2], c[3]))
+    why = ""
+    for err, _, nrep, _, A, B, i0, j0, tail, lead, meet, repL, repR in near + rest:
+        L, R = _sides_for(ctx, bd, A, B, tail, lead, meet, None if A is not None else bd.L,
+                          None if B is not None else bd.R_, max([o[1] for o in repL] or [bd.eA]),
+                          min([o[0] for o in repR] or [bd.sB]))
+        rep = repL + repR
+        spans = _patch_spans(ctx, bd, rep)
+        # the tone comes from anywhere but this pause's kept sound (removed material in its middle is fine)
+        g = sq + 0.5 * prm.xfade_room_s + ctx.D
+        holes = [(bd.eA - g, L.hi + g), (R.lo - g, bd.sB + g)]
+        found: list[P.Patch] = []
+        for sp in sorted(spans, key=lambda s: s[0] - s[1]):  # longest first
+            c, pieces, why = _find_tone(ctx, sp[0], sp[1], holes + [ts for q in found for ts in q.tone_spans()])
+            if c is None:
+                break
+            found.append(P.Patch(ctx.clip_id, sp[0], sp[1], c, sp[2], sp[3], pieces,
+                                 prm.room_tone_fade_s if pieces else 0.0))
+        if len(found) != len(spans) or not spans:
+            why = why or "nothing left to replace next to the speech"
+            continue
+        bd.L, bd.R_ = L, R
+        bd.patch = sorted(found, key=lambda q: q.start)
+        bd.flags -= {"breath_close", "breath_kept"}
+        kept = (list(A[2][:i0]) if A is not None else []) + (list(B[2][:j0]) if B is not None else [])
+        if any(o[2] == "breath" for o in kept):
+            bd.flags.add("breath_kept")
+        if "close" in (L.mode, R.mode):
+            bd.flags.add("breath_close")
+        ev.update(pause=tail + lead, replaced=[list(o[:2]) + [o[2]] for o in rep],
+                  patches=[[q.start, q.end, q.tone, q.fade_in, q.fade_out] + ([q.pieces] if q.pieces else [])
+                           for q in bd.patch])
+        return
+    ev["reason"] = why
+    bd.flags.add("no_room_tone")
 
 
 # ---------------------------------------------------------------------------
@@ -1796,6 +2190,12 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
         pause = _contrib_left(ctx, bd, a_out, pieces[j]) + _contrib_right(ctx, bd, a_in, pieces[j + 1])
         if bd.adj is not None and not bd.adj.is_empty():
             bd.flags.add("adjusted")
+        # room tone where it is heard (a cut moved by hand can leave a patch in the removed part)
+        patches = [replace(q, pieces=[list(pc) for pc in q.pieces]) for q in bd.patch
+                   if L.a_in <= q.start and q.end <= R.a_out
+                   and (q.start < a_out + 0.5 * xf or q.end > a_in - 0.5 * xf)]
+        if patches:
+            bd.flags.add("room_tone")
         short = (L.n * ctx.sq_s < prm.choppy_s and speech_pieces[j],
                  R.n * ctx.sq_s < prm.choppy_s and speech_pieces[j + 1])
         score, comp = _score(ctx, bd, a_out, a_in, xf, pause, short)
@@ -1807,7 +2207,7 @@ def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd:
                     target_pause=round(bd.target, 4), score=score, flags=sorted(bd.flags),
                     removed_s=round(max(0.0, a_in - a_out), 4),
                     left_text=_context_text(ctx, a_out, True), right_text=_context_text(ctx, a_in, False),
-                    removed_text=rem_txt, key=bd.key)
+                    removed_text=rem_txt, key=bd.key, patches=patches)
         seams.append(seam)
         if explain:
             evidence[bd.key] = _evidence(ctx, bd, seam, L, R, comp)
@@ -1898,6 +2298,8 @@ def _evidence(ctx: _Ctx, bd: _Bd, seam: Seam, L: Segment, R: Segment, comp: dict
                                                     "hi": bd.R_.hi}},
         chosen={"a_out": L.a_out, "a_in": R.a_in, "p_out": P.p_out(L, ctx.fd, ctx.seq_fd), "p_in": P.p_in(R, ctx.fd),
                 "delta": seam.delta, "xfade": seam.xfade, "pause": seam.pause,
+                "patches": [[p.start, p.end, p.tone, p.fade_in, p.fade_out] + ([p.pieces] if p.pieces else [])
+                            for p in seam.patches],
                 "edge_db": {"out_kept": _edge_db(m, L.a_out - 0.015, L.a_out),
                             "out_dropped": _edge_db(m, L.a_out, L.a_out + 0.03),
                             "in_kept": _edge_db(m, R.a_in, R.a_in + 0.015),

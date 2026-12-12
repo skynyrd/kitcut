@@ -253,6 +253,27 @@ class TestPlan:
         assert all(m.delta == 0 for m in on_frames.plan.seams)
         assert any(m.delta != 0 for m in planning.build(REEL).plan.seams)
 
+    def test_room_tone_changes_the_tag(self):
+        """Room tone changes the sound without moving a cut: the tag (the
+        address of the preview sound, the name of an export) has to follow it,
+        or a browser would keep playing the sound it has."""
+        segs = [P.Segment("c", 0, 30, 0.0, 1.0, 0.0, 1.0), P.Segment("c", 60, 30, 2.0, 3.0, 2.0, 3.0)]
+
+        def tag(*patches):
+            seam = P.Seam(left=0, kind="pause", xfade=0.01, pause=0.3, target_pause=0.3, patches=list(patches))
+            return planning._tag(P.EditPlan(segs, [seam], {"c": (1, 30)}, (1, 30), P.PlanParams(), {}), [])
+
+        plain = tag()
+        tone = tag(P.Patch("c", 0.5, 0.8, 5.0, 0.015, 0.015))
+        assert plain == tag() and tone == tag(P.Patch("c", 0.5, 0.8, 5.0, 0.015, 0.015))
+        others = [
+            tag(P.Patch("c", 0.5, 0.8, 6.0, 0.015, 0.015)),  # the tone from somewhere else
+            tag(P.Patch("c", 0.5, 0.7, 5.0, 0.015, 0.015)),  # a shorter stretch
+            tag(P.Patch("c", 0.5, 0.8, 5.0, 0.004, 0.015)),  # another fade
+            tag(P.Patch("c", 0.5, 0.8, 5.0, 0.015, 0.015, [[0.65, 7.0]], 0.015)),  # in two pieces
+        ]
+        assert len({plain, tone, *others}) == 6
+
     def test_a_clip_that_is_not_processed_yet_is_left_out_not_fatal(self, world):
         storage.audio_path("clip2").unlink()
         plan = world.plan()

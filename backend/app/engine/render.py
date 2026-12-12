@@ -42,16 +42,35 @@ Python's ``round``) and ``sr`` is ``source.sr``.
   centred on its seam. Fades never overlap each other, and this depends only
   on the plan, so a window of the soundtrack is always the same slice of the
   full render.
+* Room tone (``Seam.patches``) changes what a clip's source samples are, for
+  every read of them (a segment's own sound and the material a crossfade
+  reaches into alike): a patch over source seconds ``[start, end)`` covers
+  source samples ``[S, E)``, ``S = round(start * sr)``, ``E = round(end * sr)``,
+  and sample ``s`` there becomes ``g_x * x[s] + g_t * T[s]``. The tone ``T``
+  is read from the clip as it is (never patched itself): ``T[s] =
+  x[s + C_0 - A_0]`` with ``A_0 = S``, ``C_0 = round(tone * sr)``; a patch
+  with ``pieces`` switches at ``A_k = round(at_k * sr)`` to ``x[s + C_k -
+  A_k]`` (``C_k = round(tone_k * sr)``), the two mixed over
+  ``[A_k, A_k + J)``, ``J = round(join * sr)``, by the same fade law as below.
+  ``g_t = 1, g_x = 0`` except over the first ``Fi = round(fade_in * sr)`` and
+  the last ``Fo = round(fade_out * sr)`` samples (shortened in proportion when
+  they do not fit in ``E - S``), where the two follow
+  ``splice.fade_gains(F, 0)``: an equal-power fade, the right law for two
+  unrelated noises (the expected power stays constant through it, where an
+  equal-gain fade would dip by 3 dB in its middle). Every gain depends only
+  on ``s - S``, so any window renders the same samples.
 
-Outside crossfades every output sample is a bit-exact copy of a source sample.
+Outside crossfades and room tone every output sample is a bit-exact copy of a
+source sample.
 """
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import os
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Mapping, Protocol, runtime_checkable
@@ -60,7 +79,7 @@ import numpy as np
 
 from .audio_io import AudioIOError, WavReader, WavWriter, decode_from_first_frame, wav_info
 from .plan import EditPlan, Seam
-from .splice import crossfade_join
+from .splice import crossfade_join, fade_gains
 
 RENDER_BITS = 24  # render_to_wav: 24-bit PCM (see its docstring for why)
 
@@ -283,6 +302,19 @@ def _tau_exact(plan: EditPlan, by_left: list[Seam]) -> list[Fraction]:
 
 
 @dataclass(frozen=True)
+class _Patch:
+    """A room tone patch in source samples (see the module docstring)."""
+
+    S: int   # first source sample replaced
+    E: int   # one past the last
+    A: tuple  # first sample of each tone piece (A[0] = S)
+    C: tuple  # source sample each piece's tone starts at
+    J: int   # samples over which one piece hands over to the next
+    Fi: int  # fade-in samples
+    Fo: int  # fade-out samples
+
+
+@dataclass(frozen=True)
 class _Layout:
     sr: int
     length: int             # output samples
@@ -293,6 +325,36 @@ class _Layout:
     seam_at: list[int]      # K_j: output sample of audio seam j (by left index)
     fade_lo: list[int]      # first output sample of crossfade j
     fade_n: list[int]       # crossfade j length, samples (after fitting)
+    patches: dict = field(default_factory=dict)  # clip id -> (running max of E, [_Patch] sorted by S)
+
+
+def _patch_layout(plan: EditPlan, sr: int) -> dict:
+    """Every seam's room tone patches in source samples, by clip, in order."""
+    def at(t: float) -> int:  # round(t * sr), exactly
+        n, d = float(t).as_integer_ratio()
+        return _round_div(sr * n, d)
+
+    by_clip: dict[str, list[_Patch]] = {}
+    for m in plan.seams:
+        for p in m.patches:
+            S, E = at(p.start), at(p.end)
+            if E <= S:
+                continue
+            fi, fo = max(at(p.fade_in), 0), max(at(p.fade_out), 0)
+            if fi + fo > E - S:  # shortened in proportion
+                fi, fo = (E - S) * fi // (fi + fo), (E - S) * fo // (fi + fo)
+            A = [S] + [min(max(at(a), S), E) for a, _ in p.pieces]
+            C = [at(p.tone)] + [at(t) for _, t in p.pieces]
+            J = 0
+            if len(A) > 1:  # hand-overs never overlap one another or run past the end
+                J = max(0, min([at(p.join)] + [y - x for x, y in zip(A[1:], A[2:])] + [E - A[-1]]))
+            by_clip.setdefault(p.clip_id, []).append(_Patch(S, E, tuple(A), tuple(C), J, fi, fo))
+    out = {}
+    for cid, ps in by_clip.items():
+        ps.sort(key=lambda q: (q.S, q.E))
+        reach = list(np.maximum.accumulate([q.E for q in ps]))  # non-decreasing: bisect finds the first
+        out[cid] = (reach, ps)  # patch that ends after a point (patches of a sound plan never overlap)
+    return out
 
 
 def _layout(plan: EditPlan, sr: int) -> _Layout:
@@ -360,7 +422,8 @@ def _layout(plan: EditPlan, sr: int) -> _Layout:
             F = 2 * min(room_lo[j], room_hi[j])
         fade_n.append(F)
         fade_lo.append(seam_at[j] - (F - F // 2))
-    return _Layout(sr, length, [s.clip_id for s in segs], start, end, shift, seam_at, fade_lo, fade_n)
+    return _Layout(sr, length, [s.clip_id for s in segs], start, end, shift, seam_at, fade_lo, fade_n,
+                   _patch_layout(plan, sr))
 
 
 # --------------------------------------------------------------------------
@@ -373,13 +436,87 @@ def _source_sr(source: AudioSource) -> int:
     return int(sr)
 
 
-def _read(source: AudioSource, clip_id: str, start: int, stop: int, sr: int) -> np.ndarray:
+def _read_raw(source: AudioSource, clip_id: str, start: int, stop: int, sr: int) -> np.ndarray:
     """Source samples [start, stop) through the AudioSource interface."""
     x = source.read(clip_id, start / sr, stop / sr)
     if x.shape != (stop - start, source.channels):
         raise ValueError(f"source returned {x.shape} for clip {clip_id!r} samples "
                          f"[{start}, {stop}); expected {(stop - start, source.channels)}")
     return x
+
+
+@functools.lru_cache(maxsize=64)
+def _equal_power(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """(falling, rising) gains of an equal-power fade over n samples (read only)."""
+    a, b = fade_gains(n, 0.0)
+    a.flags.writeable = False
+    b.flags.writeable = False
+    return a, b
+
+
+def _read(source: AudioSource, clip_id: str, start: int, stop: int, sr: int, lay: _Layout) -> np.ndarray:
+    """Source samples [start, stop) of a clip as the plan plays them: with its
+    room tone patches applied (the one way every sound of a clip is read)."""
+    x = _read_raw(source, clip_id, start, stop, sr)
+    hit = lay.patches.get(clip_id)
+    if hit is None:
+        return x
+    reach, ps = hit
+    k = bisect.bisect_right(reach, start)  # the first patch ending after start
+    own = False
+    while k < len(ps) and ps[k].S < stop:
+        p = ps[k]
+        k += 1
+        a, b = max(p.S, start), min(p.E, stop)
+        if a >= b:
+            continue
+        if not own:  # never write into what the source handed out
+            x, own = np.array(x, copy=True), True
+        tone = _tone(source, clip_id, p, a, b, sr)
+        u = np.arange(a - p.S, b - p.S)          # position inside the patch
+        gx = np.zeros(b - a)
+        gt = np.ones(b - a)
+        if p.Fi:
+            fall, rise = _equal_power(p.Fi)
+            sel = u < p.Fi
+            gx[sel], gt[sel] = fall[u[sel]], rise[u[sel]]
+        if p.Fo:
+            fall, rise = _equal_power(p.Fo)
+            q = u - (p.E - p.S - p.Fo)
+            sel = q >= 0
+            gx[sel], gt[sel] = rise[q[sel]], fall[q[sel]]
+        mix = x[a - start: b - start].astype(np.float64) * gx[:, None] + tone * gt[:, None]
+        x[a - start: b - start] = mix.astype(x.dtype)
+    return x
+
+
+def _tone(source: AudioSource, clip_id: str, p: _Patch, a: int, b: int, sr: int) -> np.ndarray:
+    """The room tone T of patch p over source samples [a, b) (inside [S, E)),
+    in float64: its pieces, each read for the part it is heard only."""
+    n = len(p.A)
+    T = np.zeros((b - a, int(source.channels)))  # every sample summed the same way, whatever the window
+    for k in range(n):
+        lo = p.A[k]
+        hi = p.A[k + 1] + p.J if k + 1 < n else p.E
+        s0, s1 = max(lo, a), min(hi, b)
+        if s0 >= s1:
+            continue
+        t = _read_raw(source, clip_id, p.C[k] + (s0 - lo), p.C[k] + (s1 - lo), sr).astype(np.float64)
+        if p.J and (k > 0 or k + 1 < n):
+            fall, rise = _equal_power(p.J)
+            v = np.arange(s0, s1)
+            g = np.ones(s1 - s0)
+            if k > 0:  # taking over from the piece before
+                w = v - lo
+                sel = w < p.J
+                g[sel] *= rise[w[sel]]
+            if k + 1 < n:  # handing over to the next
+                w = v - p.A[k + 1]
+                sel = w >= 0
+                g[sel] *= fall[w[sel]]
+            t *= g[:, None]
+        T[s0 - a: s1 - a] += t
+    return T
 
 
 def _render(lay: _Layout, source: AudioSource, k0: int, k1: int) -> np.ndarray:
@@ -397,7 +534,7 @@ def _render(lay: _Layout, source: AudioSource, k0: int, k1: int) -> np.ndarray:
         hi = lay.fade_lo[i] if i < N - 1 else lay.length
         x, y = max(lo, a), min(hi, b)
         if x < y:
-            out[x - k0: y - k0] = _read(source, lay.clip[i], x + lay.shift[i], y + lay.shift[i], sr)
+            out[x - k0: y - k0] = _read(source, lay.clip[i], x + lay.shift[i], y + lay.shift[i], sr, lay)
         i += 1
     for j in range(max(first - 1, 0), min(i, N - 1)):  # the crossfades touching the window
         F = lay.fade_n[j]
@@ -405,8 +542,8 @@ def _render(lay: _Layout, source: AudioSource, k0: int, k1: int) -> np.ndarray:
         x, y = max(lo, a), min(lo + F, b)
         if F <= 0 or x >= y:
             continue
-        left = _read(source, lay.clip[j], lo + lay.shift[j], lo + F + lay.shift[j], sr)
-        right = _read(source, lay.clip[j + 1], lo + lay.shift[j + 1], lo + F + lay.shift[j + 1], sr)
+        left = _read(source, lay.clip[j], lo + lay.shift[j], lo + F + lay.shift[j], sr, lay)
+        right = _read(source, lay.clip[j + 1], lo + lay.shift[j + 1], lo + F + lay.shift[j + 1], sr, lay)
         # always the whole overlap: the fade law depends on its correlation
         mix, _ = crossfade_join(left, right, sr, fade_s=F / sr, search_s=0.0)
         out[x - k0: y - k0] = mix[x - lo: y - lo]

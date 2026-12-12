@@ -44,6 +44,18 @@ that this extra material exists and is not removed speech.
 
 The first segment's ``a_in`` and the last one's ``a_out`` equal their picture
 edges (nothing to join there).
+
+Room tone
+---------
+A pause seam may carry ``patches`` (rendered sound only, ``PlanParams.room_tone``):
+where removing a breath would leave the pause too short, the pause keeps its
+length and the breath's sound is replaced by room tone, the clip's own sound
+from a quiet stretch nearby. A patch replaces source seconds ``[start, end)``
+of its clip, wherever that sound is played, by the sound from ``tone`` on
+(the same length), fading over ``fade_in`` at the start and ``fade_out`` at
+the end. Where no one quiet stretch is long enough the tone is read from up
+to three in turn (``pieces``), each taking over from the one before over
+``join`` seconds (see ``engine.render`` for the exact samples).
 """
 from __future__ import annotations
 
@@ -104,6 +116,27 @@ class PlanParams:
     #                                 A cut 10 ms off a breath that is faint at its edge, with a crossfade that
     #                                 reaches neither, is clean; a longer margin would only shorten the pause
     close_edge_s: float = 0.002     # ... and never closer than this to either (when the frame grid forces a move)
+    # Room tone (rendered sound only: preview, rendered export). A pause whose breaths are removed but
+    # whose quiet is then shorter than its target (by more than 1.5 frames) keeps the time of breaths
+    # instead and their sound is replaced by room tone from a quiet stretch of the same clip
+    # (Seam.patches, flag room_tone). Off for the Final Cut export of the clips' own sound, which cannot
+    # carry it (planning.plan_params). Breaths kept by breaths="keep" are never replaced.
+    room_tone: bool = True
+    room_tone_fade_s: float = 0.015     # fade between the clip's sound and the tone at either end (equal
+    #                                     power: the two are unrelated noise)
+    room_tone_fade_min_s: float = 0.004  # ... never shorter; next to a word, a fade that does not fit in the
+    #                                     dip reaches into the breath's faint edge, never into the word
+    room_tone_pad_s: float = 0.010      # the tone replaces the breath fully from this far before its measured
+    #                                     edges to this far after them (its faint edges reach further)
+    room_tone_quiet_db: float = 3.0     # room tone comes from a stretch whose every frame is within this of
+    room_tone_clear_s: float = 0.05     # the floor in both bands and not active, with no speech, breath or
+    #                                     click (or anything active) within this of it
+    room_tone_match_db: float = 1.5     # ... whose level is within this of the room around the breath, in
+    #                                     both bands (the speech band and the HF band: level and colour)
+    room_tone_search_s: float = 10.0    # ... taken from within this of the breath (room tone drifts)
+    room_tone_pieces: int = 3           # without one stretch long enough: up to this many pieces of
+    room_tone_piece_s: float = 0.1      # ... at least this long from different stretches, one after the
+    #                                     other (handing over within room_tone_fade_s): nothing repeats
     # Speech proper, built per active run from the features
     core_above_floor_db: float = 12.0        # nucleus frames: this far above the floor ...
     core_voiced_above_floor_db: float = 6.0  # ... or voiced (voicing ≥ core_voicing) and this far above
@@ -207,6 +240,32 @@ class Segment:
 
 
 @dataclass
+class Patch:
+    """Room tone in place of a stretch of a clip's sound (see "Room tone" above)."""
+
+    clip_id: str
+    start: float     # source seconds: the stretch whose sound is replaced, [start, end)
+    end: float
+    tone: float      # source seconds: where the room tone that replaces it starts (same clip, same length)
+    fade_in: float   # seconds: from the clip's sound to the tone, at the start of the stretch
+    fade_out: float  # seconds: back to the clip's sound, at its end
+    pieces: list[list[float]] = field(default_factory=list)  # where no one quiet stretch is long enough:
+    #                  more tone, [at, tone] each: from source second ``at`` of the stretch on, the tone is
+    #                  read from source second ``tone`` on (another quiet stretch: never a loop) ...
+    join: float = 0.0  # ... taking over from the piece before over this many seconds from ``at``
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def tone_spans(self) -> list[tuple[float, float]]:
+        """Source seconds [from, to) of the clip each piece of the tone is read from."""
+        ats = [self.start] + [float(a) for a, _ in self.pieces]
+        tones = [self.tone] + [float(t) for _, t in self.pieces]
+        ends = [a + self.join for a in ats[1:]] + [self.end]
+        return [(t, t + (e - a)) for a, t, e in zip(ats, tones, ends)]
+
+
+@dataclass
 class Seam:
     """The join between ``segments[left]`` and ``segments[left + 1]``."""
 
@@ -223,6 +282,10 @@ class Seam:
     right_text: str | None = None
     removed_text: str | None = None
     key: str = ""                    # which cut this is (``cut_key`` / ``junction_key``): stable while the cut itself is unchanged
+    patches: list[Patch] = field(default_factory=list)  # room tone in this seam's pause (rendered sound only)
+
+    def __post_init__(self) -> None:
+        self.patches = [p if isinstance(p, Patch) else Patch(**p) for p in self.patches]
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -320,6 +383,32 @@ def p_out(seg: Segment, fd: Fd, seq_fd: Fd) -> float:
     return float(Fraction(seg.v_in * fd[0], fd[1]) + Fraction(seg.n * seq_fd[0], seq_fd[1]))
 
 
+def _patch_problems(p: Patch, left: Segment, right: Segment) -> list[str]:
+    out = []
+    if p.clip_id != left.clip_id or p.clip_id != right.clip_id:
+        out.append(f"clip {p.clip_id!r} is not the seam's")
+    n = p.end - p.start
+    if not n > 0:
+        out.append(f"empty stretch [{p.start}, {p.end}]")
+    if not (left.a_in - TOL_S <= p.start and p.end <= right.a_out + TOL_S):
+        out.append(f"[{p.start:.6f}, {p.end:.6f}] is outside the seam's pieces")
+    if p.fade_in < 0 or p.fade_out < 0 or p.fade_in + p.fade_out > n + TOL_S:
+        out.append(f"fades {p.fade_in}, {p.fade_out} do not fit in {n:.6f} s")
+    ats = [p.start] + [float(a) for a, _ in p.pieces]
+    if p.join < 0 or any(a + p.join > b + TOL_S for a, b in zip(ats[1:], ats[2:] + [p.end])) \
+            or (p.pieces and ats[1] < p.start + p.fade_in - TOL_S) \
+            or (p.pieces and ats[-1] + p.join > p.end - p.fade_out + TOL_S):
+        out.append("its tone pieces do not follow one another inside the stretch")
+    spans = p.tone_spans()
+    if min(t for t, _ in spans) < 0:
+        out.append(f"tone before the clip's start ({p.tone})")
+    if any(t0 < p.end and p.start < t1 for t0, t1 in spans):
+        out.append("the tone overlaps the stretch it replaces")
+    if any(a0 < b1 and b0 < a1 for k, (a0, a1) in enumerate(spans) for b0, b1 in spans[k + 1:]):
+        out.append("two pieces of its tone overlap (a loop)")
+    return out
+
+
 def problems(segments: list[Segment], seams: list[Seam], fds: dict[str, Fd], seq_fd: Fd,
              params: PlanParams | None = None) -> list[str]:
     """Everything that breaks the plan's rules (an empty list: the plan is sound).
@@ -328,7 +417,9 @@ def problems(segments: list[Segment], seams: list[Seam], fds: dict[str, Fd], seq
     forward without overlapping; there is exactly one seam between neighbours,
     of a known kind, keeping the identities in the module docstring; |delta|
     stays within the allowed part of a timeline frame; crossfades are not
-    negative; the outer edges carry no offset."""
+    negative; the outer edges carry no offset; room tone only where allowed,
+    each patch inside its seam's two pieces, with its fades fitting, its tone
+    elsewhere in the same clip, and no two patches of a clip overlapping."""
     out: list[str] = []
     for i, s in enumerate(segments):
         if s.clip_id not in fds:
@@ -348,6 +439,7 @@ def problems(segments: list[Segment], seams: list[Seam], fds: dict[str, Fd], seq
     if params is not None and not params.subframe_audio:
         limit = 0.0
     seen: set[int] = set()
+    patches: list[tuple[str, float, float, int]] = []
     for j, m in enumerate(seams):
         if not 0 <= m.left < len(segments) - 1:
             out.append(f"seam {j}: no segments {m.left} and {m.left + 1}")
@@ -372,6 +464,18 @@ def problems(segments: list[Segment], seams: list[Seam], fds: dict[str, Fd], seq
             out.append(f"seam {j}: negative crossfade")
         if not 0.0 <= m.score <= 1.0:
             out.append(f"seam {j}: score {m.score} outside 0..1")
+        if m.patches:
+            if params is not None and not params.room_tone:
+                out.append(f"seam {j}: room tone in a plan without room tone")
+            if m.kind == "junction":
+                out.append(f"seam {j}: room tone at a junction")
+            for k, p in enumerate(m.patches):
+                out += [f"seam {j} patch {k}: {e}" for e in _patch_problems(p, a, b)]
+                patches.append((p.clip_id, p.start, p.end, j))
+    patches.sort()
+    for x, y in zip(patches, patches[1:]):
+        if x[0] == y[0] and y[1] < x[2] - TOL_S:
+            out.append(f"seams {x[3]} and {y[3]}: room tone patches overlap")
     missing = sorted(set(range(max(0, len(segments) - 1))) - seen)
     if missing:
         out.append(f"no seam after segment(s) {missing[:5]}")

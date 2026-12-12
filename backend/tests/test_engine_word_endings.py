@@ -21,7 +21,7 @@ from app.engine import plan as P
 from app.engine import planner as PL
 from app.engine.breaths import find_breaths
 from app.models import CutParams, Project, Segment as MSeg, Word
-from tests.engine_synth import Event, Scene, SceneBuilder, VOWELS, audible_span, peak_above_floor_db
+from tests.engine_synth import Event, Scene, SceneBuilder, VOWELS, audible_span, heard, peak_above_floor_db
 
 FD30 = (1, 30)
 ENDINGS = ("aspirated", "devoiced", "whispered")
@@ -138,8 +138,9 @@ def overlap(a: tuple[float, float], b: tuple[float, float]) -> float:
 
 
 def check_breaths_go(es: EndingScene, pl, extra: list[Event] = ()) -> None:
-    """Every audible breath that lay in a cut gap is out of the result, or its
-    seam says it was kept (``breath_kept``: no room to cut it away)."""
+    """Every audible breath that lay in a cut gap is out of the result (cut
+    away or its sound replaced by room tone), or its seam says it was kept
+    (``breath_kept``: no room to cut it away)."""
     segs, seams = pl.segments, pl.seams
     for ev in list(es.breaths) + list(extra):
         sp = audible_span(es.scene, ev, 3.0)
@@ -151,7 +152,7 @@ def check_breaths_go(es: EndingScene, pl, extra: list[Event] = ()) -> None:
                 continue
             for t in (L.a_out, R.a_in):
                 assert not (sp[0] + 0.002 < t < sp[1] - 0.002), ("seam point inside a breath", sp, m.key)
-            kept = overlap(sp, (L.a_in, L.a_out)) + overlap(sp, (R.a_in, R.a_out))
+            kept = heard(sp, (L, R), m.patches)  # (room tone over a breath: its sound is gone)
             assert kept <= 0.01 or "breath_kept" in m.flags, ("breath kept", sp, m.key, kept)
 
 

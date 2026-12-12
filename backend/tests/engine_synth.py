@@ -778,6 +778,8 @@ class PlanAudit:
     gap_breaths: int     # breaths overlapping a cut gap
     gap_breaths_kept: int
     pauses: list         # (seam, measured pause s, measured from the true words)
+    patched_words: list = field(default_factory=list)  # words (kept or not) a room tone patch reaches into
+    unclean_tone: list = field(default_factory=list)   # patches whose tone holds more than the room tone
 
 
 def _fades(seams) -> tuple[dict, dict]:
@@ -798,7 +800,8 @@ def peak_above_floor_db(sc: Scene, ev: Event, win_s: float = 0.02) -> float:
 
 
 def audit_plan(talk: Talk, project, segments, seams, removed, *, tol: float = 0.002,
-               breath_above_db: float = 3.0, breath_audible_db: float = 9.0) -> PlanAudit:
+               breath_above_db: float = 3.0, breath_audible_db: float = 9.0,
+               tone_above_db: float = -6.0) -> PlanAudit:
     """Check a clip plan against the truth of its talk scene.
 
     A kept word must lie wholly inside one piece's kept audio outside the
@@ -807,8 +810,11 @@ def audit_plan(talk: Talk, project, segments, seams, removed, *, tol: float = 0.
     a breath (its part ``breath_above_db`` over the room tone) and a breath
     that overlapped a cut gap may only survive with ``breath_kept`` on that
     seam (breaths that never rise ``breath_audible_db`` above the room tone are
-    lost in it: they are not counted). Pauses are measured from the true word
-    spans."""
+    lost in it: they are not counted); a breath's time inside a room tone
+    patch (outside its fades) is not heard. No patch may reach into any word's
+    audible span, and its tone may hold nothing but the room tone (no other
+    sound within ``tone_above_db`` of it). Pauses are measured from the true
+    word spans."""
     lo, hi = project.window()
     xin, xout = _fades(seams)
     cuts = [(c.start, c.end) for c in project.cuts]
@@ -857,7 +863,7 @@ def audit_plan(talk: Talk, project, segments, seams, removed, *, tol: float = 0.
             g0, g1 = L.src_end, R.src_start
             if min(sp[1], g1) - max(sp[0], g0) > 0.0 and peak_above_floor_db(talk.scene, ev) >= breath_audible_db:
                 out.gap_breaths += 1
-                kept = sum(max(0.0, min(sp[1], s.a_out) - max(sp[0], s.a_in)) for s in (L, R))
+                kept = heard(sp, (L, R), getattr(m, "patches", ()))
                 if kept > 0.01:
                     out.gap_breaths_kept += 1
                     if "breath_kept" not in m.flags:
@@ -873,4 +879,50 @@ def audit_plan(talk: Talk, project, segments, seams, removed, *, tol: float = 0.
         if before and after:
             meas = (L.a_out - max(w.a1 for w in before)) + (min(w.a0 for w in after) - R.a_in)
             out.pauses.append((m, meas))
+    sc = talk.scene
+    for m in seams:
+        for p in getattr(m, "patches", ()):
+            for i, w in enumerate(talk.words):
+                ov = min(w.a1, p.end) - max(w.a0, p.start)
+                if ov > 0.0:
+                    out.patched_words.append((i, w.text, round(w.a0, 4), round(w.a1, 4), m.key, round(ov, 4)))
+            for c0, c1 in p.tone_spans():
+                above = tone_above_floor_db(sc, c0, c1)
+                if above > tone_above_db:
+                    out.unclean_tone.append((m.key, round(c0, 3), round(c1 - c0, 3), round(above, 1)))
     return out
+
+
+def heard(span: tuple[float, float], segments, patches=()) -> float:
+    """Seconds of ``span`` (source time) in the segments' own sound and not
+    fully replaced by room tone (inside a patch, outside its fades)."""
+    keep = []
+    for s in segments:
+        a, b = max(span[0], s.a_in), min(span[1], s.a_out)
+        if b > a:
+            keep.append((a, b))
+    for p in patches:
+        r0, r1 = p.start + p.fade_in, p.end - p.fade_out
+        nxt = []
+        for a, b in keep:
+            if r1 <= a or r0 >= b:
+                nxt.append((a, b))
+                continue
+            if r0 > a:
+                nxt.append((a, r0))
+            if r1 < b:
+                nxt.append((r1, b))
+        keep = nxt
+    return sum(b - a for a, b in keep)
+
+
+def tone_above_floor_db(sc: Scene, t0: float, t1: float, win_s: float = 0.02) -> float:
+    """Loudest ``win_s`` of the scene's foreground (everything but the room
+    tone) in [t0, t1), in dB relative to the room tone there."""
+    a, b = max(int(round(t0 * sc.sr)), 0), min(int(round(t1 * sc.sr)), sc.x.size)
+    if b <= a:
+        return -np.inf
+    w = max(1, int(win_s * sc.sr))
+    fg = np.convolve(sc.fg_pow[a:b], np.ones(w) / w, mode="same")
+    fl = np.convolve(sc.floor_pow[a:b], np.ones(w) / w, mode="same")
+    return float(np.max(_db(fg) - _db(fl)))

@@ -7,6 +7,7 @@ Only a breath that nothing parts from the word stays (``breath_kept``).
 breaths="keep" keeps the inhales before the words, and a seam's own breaths
 setting overrides either mode."""
 from functools import lru_cache
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +15,7 @@ from app.engine import features as F
 from app.engine import plan as P
 from app.engine import planner as PL
 from tests.engine_synth import audit_plan, close_breath_talk, talk_project
+from tests.engine_synth import heard as synth_heard
 
 FD30 = (1, 30)
 ROOMS = (-65.0, -50.0)
@@ -77,11 +79,14 @@ def removed_by_breaths(tk) -> set[int]:
 
 def heard(tk, pl, ev) -> float:
     """Seconds of a breath's sound (3 dB over the room tone) in the kept
-    audio, crossfades included."""
+    audio, crossfades included; where a room tone patch replaces it (inside
+    the patch, outside its fades) it is not heard."""
     sp = tk.audible(ev, 3.0)
     fo = {m.left: m.xfade / 2 for m in pl.seams}
     fi = {m.left + 1: m.xfade / 2 for m in pl.seams}
-    return sum(max(0.0, min(sp[1], s.a_out + fo.get(k, 0.0)) - max(sp[0], s.a_in - fi.get(k, 0.0)))
+    patches = [q for m in pl.seams for q in m.patches]
+    return sum(synth_heard(sp, [SimpleNamespace(a_in=s.a_in - fi.get(k, 0.0), a_out=s.a_out + fo.get(k, 0.0))],
+                           patches)
                for k, s in enumerate(pl.segments))
 
 
@@ -139,14 +144,21 @@ def test_breath_by_a_removed_word_goes_with_it(room, regions):
 # ---------------------------------------------------------------------------
 # (c) a tight cut by a breath is flagged and scored by how it sounds
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("room_tone", [False, True])
 @pytest.mark.parametrize("room", ROOMS)
-def test_close_cut_is_flagged_and_scored_by_its_sound(room):
-    prm = P.PlanParams()
-    n_close = 0
+def test_close_cut_is_flagged_and_scored_by_its_sound(room, room_tone):
+    """Without room tone most of these pauses end in a close cut; with it, most
+    keep their breaths' time instead (their sound replaced), and the close
+    cuts left must hold to the same."""
+    prm = P.PlanParams(room_tone=room_tone)
+    n_close = n_tone = 0
     for seed in SEEDS:
         tk, f = scene(seed, room)
-        res = plan(tk, f, project(tk, seed), explain=True)
+        p = project(tk, seed)
+        res = plan(tk, f, p, params=prm, explain=True)
+        assert P.problems(res.plan.segments, res.plan.seams, {p.id: FD30}, FD30, prm) == []
         for m in res.plan.seams:
+            n_tone += "room_tone" in m.flags
             if "breath_close" not in m.flags:
                 continue
             n_close += 1
@@ -156,7 +168,7 @@ def test_close_cut_is_flagged_and_scored_by_its_sound(room):
             # much too short (both breaths of a pause gone) sends it to review
             assert ev["score_parts"].get("edge", 1.0) >= 0.9, (m.key, ev["score_parts"])
             assert m.score >= prm.review_below or "short_pause" in m.flags, (m.key, m.score, m.flags)
-    assert n_close >= 10
+    assert (n_tone if room_tone else n_close) >= 10, (n_close, n_tone)
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ from app.engine import features as F
 from app.engine import plan as P
 from app.engine import planner as PL
 from app.models import CutRegion, CutSource, Project, Segment as MSeg, Word
-from tests.engine_synth import SceneBuilder, audit_plan, talk_project, talk_scene
+from tests.engine_synth import SceneBuilder, audit_plan, heard, talk_project, talk_scene
 
 FD30 = (1, 30)
 SQ = 1 / 30
@@ -257,7 +257,7 @@ def test_removed_region_with_only_a_breath():
     sp = tk.audible(ev, 3.0)
     L, R = pl.segments
     assert not (sp[0] + 0.002 < L.a_out < sp[1] - 0.002) and not (sp[0] + 0.002 < R.a_in < sp[1] - 0.002)
-    kept = max(0.0, min(sp[1], L.a_out) - max(sp[0], L.a_in)) + max(0.0, min(sp[1], R.a_out) - max(sp[0], R.a_in))
+    kept = heard(sp, (L, R), m.patches)  # (room tone over the breath: its sound is gone)
     assert kept < 0.01 or "breath_kept" in m.flags
     clean(tk, p, pl)
 

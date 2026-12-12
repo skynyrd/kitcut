@@ -136,7 +136,8 @@ def clip_grid(p: Project) -> fcpxml.ClipGrid:
 
 
 def plan_params(settings: PlanSettings, *, subframe_audio: bool = True) -> P.PlanParams:
-    return P.PlanParams(feel=P.Feel(settings.feel), breaths=settings.breaths, subframe_audio=subframe_audio)
+    return P.PlanParams(feel=P.Feel(settings.feel), breaths=settings.breaths, subframe_audio=subframe_audio,
+                        room_tone=subframe_audio)
 
 
 def _stamp(path: Path) -> tuple[int, int] | None:
@@ -166,6 +167,8 @@ def _tag(plan: P.EditPlan, clips: list[Project]) -> str:
         h.update(repr((s.clip_id, s.v_in, s.n, s.a_in, s.a_out)).encode())
     for m in plan.seams:
         h.update(repr((m.left, m.delta, m.xfade)).encode())
+        for q in m.patches:  # room tone changes the sound without moving a cut
+            h.update(repr((q.start, q.end, q.tone, q.fade_in, q.fade_out, q.pieces, q.join)).encode())
     h.update(repr((tuple(plan.seq_fd), sorted((k, tuple(v)) for k, v in plan.fds.items()))).encode())
     for p in clips:
         h.update(repr((p.id, _stamp(storage.audio_path(p.id)))).encode())

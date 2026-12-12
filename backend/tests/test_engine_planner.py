@@ -119,16 +119,27 @@ def test_keep_breaths_keeps_inhales_before_speech():
     assert kept_before >= 3
 
 
-def test_feels_scale_the_pauses():
+@pytest.mark.parametrize("room_tone", [False, True])
+def test_feels_scale_the_pauses(room_tone):
+    """With room tone more pauses reach the most their source allows (the
+    quiet and the breaths in it), whatever the feel: there the medians may
+    tie, the pauses as a whole still grow with the feel."""
     out = {}
     for feel in P.Feel:
-        prm = P.PlanParams(feel=feel)
+        prm = P.PlanParams(feel=feel, room_tone=room_tone)
         tk, f, p, rem, res = run(1, -60.0, params=prm)
         assert no_problems(res.plan, p, params=prm) == []
         a = audit_plan(tk, p, res.plan.segments, res.plan.seams, rem)
         assert a.clipped == [] and a.leaks == [] and a.breath_in == []
-        out[feel] = np.median([m.pause for m in res.plan.seams if m.kind == "pause"])
-    assert out[P.Feel.tight] < out[P.Feel.balanced] < out[P.Feel.natural]
+        out[feel] = sorted(m.pause for m in res.plan.seams if m.kind == "pause")
+    t, b, n = (out[x] for x in (P.Feel.tight, P.Feel.balanced, P.Feel.natural))
+    if not room_tone:
+        assert np.median(t) < np.median(b) < np.median(n)
+    else:
+        assert np.median(t) < np.median(b) <= np.median(n)
+        assert np.mean(t) < np.mean(b) < np.mean(n)
+        assert len(t) == len(b) == len(n)
+        assert all(x <= y + 1e-9 <= z + 2e-9 for x, y, z in zip(t, b, n))
 
 
 def test_targets_follow_the_speakers_rhythm():
