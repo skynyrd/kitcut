@@ -1,0 +1,758 @@
+/* ── Shorts screen: vertical clips of the best moments (shared look: App.css, review.css) ── */
+
+/* two columns: the short being worked on, and the shorts with what finds and renders them */
+.rv-layout.sh-layout {
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 27vw, 460px);
+}
+
+@media (max-width: 1250px) {
+  .rv-layout.sh-layout {
+    grid-template-columns: minmax(0, 1fr) clamp(290px, 30vw, 360px);
+  }
+}
+
+/* ── the column of shorts ── */
+
+.sh-column {
+  position: sticky;
+  top: 12px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  /* down to the window's edge from wherever its top is (fitWindow.ts): "Render all" at its foot is always in view */
+  height: var(--fit-h, calc(100vh - 24px));
+  min-height: 420px;
+  box-sizing: border-box;
+  padding: 12px 10px 10px 12px;
+}
+
+.sh-column-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sh-column-head h2 {
+  margin: 0 0 6px;
+}
+
+.sh-list-scroll {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid #8883;
+  border-bottom: 1px solid #8883;
+}
+
+.sh-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sh-empty {
+  margin: 10px 4px;
+  font-size: 0.85rem;
+}
+
+.sh-item {
+  padding: 7px 8px 7px 7px;
+  border-bottom: 1px solid #8883;
+  border-left: 3px solid transparent;
+  font-size: 0.8rem;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.sh-item:hover {
+  background: #8881;
+}
+
+.sh-item.selected {
+  background: #1e3a5f40;
+  border-left-color: #4da3ff;
+}
+
+.sh-item.is-hidden {
+  opacity: 0.75;
+}
+
+.sh-item-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.sh-n {
+  min-width: 1.6em;
+  font-weight: 700;
+  color: var(--text-h);
+}
+
+.sh-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.sh-item-len,
+.sh-mono {
+  font-family: var(--mono);
+  font-size: 0.74rem;
+  white-space: nowrap;
+}
+
+.sh-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 2px 0 3px;
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+
+.sh-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 3px;
+}
+
+.sh-tag-current {
+  color: #1a8917;
+}
+
+.sh-tag-stale {
+  color: #d35400;
+}
+
+.sh-tag-missing {
+  color: #c0392b;
+}
+
+.sh-tag-none,
+.sh-tag-hidden {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.sh-tag-rendering {
+  color: #4a90d9;
+}
+
+.sh-item-hidden {
+  margin: 2px 0;
+  color: #d35400;
+  font-size: 0.76rem;
+}
+
+.sh-item-hook,
+.sh-item-text,
+.sh-item-why {
+  margin: 2px 0 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sh-item-hook {
+  -webkit-line-clamp: 2;
+  font-size: 0.8rem;
+  font-style: italic;
+  color: var(--text-h);
+}
+
+.sh-item-text {
+  -webkit-line-clamp: 2;
+  font-size: 0.75rem;
+  opacity: 0.85;
+}
+
+.sh-item-why {
+  -webkit-line-clamp: 1;
+  font-size: 0.72rem;
+  opacity: 0.65;
+}
+
+/* ── finding the moments, rendering them all ── */
+
+.sh-propose {
+  padding-bottom: 10px;
+}
+
+.sh-propose-go,
+.sh-render-go {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rv-btn.primary {
+  font-weight: 600;
+}
+
+.sh-claude {
+  margin: 8px 0 0;
+  font-size: 0.8rem;
+}
+
+.sh-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 10px;
+}
+
+.sh-num {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+}
+
+.sh-num input {
+  width: 4.2em;
+  padding: 2px 4px;
+  font: inherit;
+  font-family: var(--mono);
+}
+
+.sh-num select,
+.sh-lang select {
+  font: inherit;
+  font-size: 0.8rem;
+  padding: 2px 4px;
+}
+
+.sh-hint {
+  margin: 5px 0 0;
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+.sh-note {
+  margin: 6px 0 0;
+  font-size: 0.8rem;
+}
+
+.sh-error {
+  margin: 8px 0 0;
+  font-size: 0.82rem;
+}
+
+.sh-propose-progress {
+  margin-top: 10px;
+}
+
+.sh-summary {
+  margin-top: 8px;
+  font-size: 0.8rem;
+}
+
+.sh-summary p {
+  margin: 2px 0;
+}
+
+.sh-warning {
+  font-size: 0.78rem;
+}
+
+.sh-rejected {
+  font-size: 0.76rem;
+}
+
+.sh-rejected summary {
+  cursor: pointer;
+}
+
+.sh-rejected ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.sh-render-all {
+  padding-top: 10px;
+}
+
+.sh-render-all .progress {
+  margin-top: 8px;
+}
+
+.sh-run {
+  margin-top: 8px;
+  font-size: 0.8rem;
+}
+
+.sh-run p {
+  margin: 0;
+}
+
+.rv-link.sh-inline {
+  padding: 0;
+  font-size: inherit;
+}
+
+/* ── the player ── */
+
+.sh-player {
+  --sh-stage-h: min(66vh, 640px);
+  padding: 12px 14px;
+}
+
+.sh-player-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.sh-stage-wrap {
+  height: var(--sh-stage-h);
+  aspect-ratio: 9 / 16;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.sh-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.sh-stage.croppable {
+  cursor: grab;
+}
+
+.sh-stage.croppable:active {
+  cursor: grabbing;
+}
+
+/* both pictures cover the upright frame, the window where the crop puts it */
+.sh-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: var(--sh-pos, 50% 50%);
+  background: #000;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.sh-video[data-front='1'] {
+  z-index: 1;
+}
+
+/* the wide picture's own frame, for the overlays placed on it */
+.sh-wide-box {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.sh-stage .rv-ov {
+  pointer-events: none;
+}
+
+.sh-nopic {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+  color: #ddd;
+  background: #151515;
+  font-size: 0.85rem;
+}
+
+.sh-beside {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sh-beside-title {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sh-crop {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sh-wide {
+  position: relative;
+  max-width: 100%;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #151515;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.sh-wide.disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.sh-wide canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.sh-wide-shade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.sh-wide-window {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  border: 2px solid #4da3ff;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.sh-crop-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sh-crop-row input[type='range'] {
+  flex: 1 1 120px;
+  min-width: 100px;
+  max-width: 240px;
+}
+
+.sh-edges {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sh-edge-row {
+  gap: 4px;
+}
+
+.sh-edge-row .rv-step {
+  padding: 3px 5px;
+  font-size: 0.72rem;
+}
+
+.sh-edge-label {
+  min-width: 2.4em;
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.sh-edge-value {
+  min-width: 5.4em;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  color: var(--text-h);
+}
+
+.sh-play-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sh-into {
+  font-family: var(--mono);
+  font-size: 0.75rem;
+}
+
+/* ── the seek bar: the whole video, the shorts under it ── */
+
+.sh-track {
+  position: relative;
+  min-height: 34px;
+  margin-top: 12px;
+  padding-top: 18px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.rv-rail.sh-rail {
+  top: 4px;
+}
+
+.sh-bars {
+  position: relative;
+}
+
+.sh-bar {
+  position: absolute;
+  height: 9px;
+  min-width: 3px;
+  background: #2e8b57b0;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.sh-bar:hover {
+  background: #2e8b57;
+}
+
+.sh-bar.selected {
+  background: #4da3ff;
+  box-shadow: 0 0 0 1px #fff;
+}
+
+/* ── the selected short ── */
+
+.sh-details-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  justify-content: flex-start;
+}
+
+.sh-details-head h2 {
+  margin: 0;
+}
+
+.sh-details-head .head-tools {
+  margin-left: auto;
+}
+
+.sh-state {
+  margin: 8px 0 0;
+  font-size: 0.82rem;
+}
+
+.sh-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 10px 16px;
+  margin-top: 12px;
+}
+
+@media (max-width: 900px) {
+  .sh-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.sh-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sh-field input,
+.sh-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #8886;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-h);
+  font: inherit;
+  font-size: 0.88rem;
+  resize: vertical;
+}
+
+.sh-subs-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+  margin: 10px 0 4px;
+}
+
+.sh-subs-row .check {
+  margin: 0;
+}
+
+.sh-lang {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sh-lang .rv-fix-label {
+  min-width: 0;
+}
+
+.sh-said {
+  margin-top: 8px;
+}
+
+.sh-said-text {
+  margin: 2px 0 4px;
+  max-height: 9.5em;
+  overflow-y: auto;
+  font-size: 0.86rem;
+  color: var(--text-h);
+}
+
+.sh-origin,
+.sh-why {
+  margin: 2px 0;
+  font-size: 0.8rem;
+}
+
+.sh-file {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #8883;
+  font-size: 0.85rem;
+}
+
+.sh-file-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sh-file-head .rv-fix-label {
+  min-width: 0;
+}
+
+.sh-file-state {
+  font-weight: 600;
+}
+
+.sh-file-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.sh-file-line code {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 6px;
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sh-file-note {
+  margin: 4px 0 0;
+  color: #d35400;
+  font-size: 0.8rem;
+}
+
+.sh-file-notes {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 0.8rem;
+  color: #d35400;
+}
+
+.sh-file-go {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.sh-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  max-width: 620px;
+}
+
+.sh-undo {
+  border-color: #4a90d9;
+}
+
+.sh-here-label {
+  font-size: 0.78rem;
+}
+
+/* a narrow column beside the picture: the time above its buttons */
+.sh-beside {
+  container-type: inline-size;
+}
+
+@container (max-width: 390px) {
+  .sh-edge-row[role='group'] .sh-edge-value {
+    order: -1;
+    flex: 1 1 60%;
+    text-align: left;
+  }
+
+  .sh-edge-row[role='group'] .sh-edge-label {
+    order: -2;
+  }
+}
+
+.sh-settings-box {
+  margin-top: 10px;
+  font-size: 0.82rem;
+}
+
+.sh-settings-box > summary {
+  cursor: pointer;
+}
+
+.sh-settings-box[open] > summary {
+  margin-bottom: 2px;
+}
+
+.sh-settings-box .sh-settings {
+  margin-top: 6px;
+}
+
+@container (max-width: 390px) {
+  .sh-edge-row[role='group'] .sh-edge-value {
+    flex: 1 0 calc(100% - 3.5em);
+  }
+}
+
+.sh-progress-text {
+  margin: 3px 0 0;
+  font-size: 0.76rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

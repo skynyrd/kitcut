@@ -11,8 +11,9 @@
     PUT    /api/reels/{id}/shorts/{short_id}      {title?, hook?, start?, end?, crop_x?, subtitles?, language?}
     DELETE /api/reels/{id}/shorts/{short_id}
     POST   /api/reels/{id}/shorts/{short_id}/render   {quality?, width?, height?} -> background job
-    POST   /api/reels/{id}/shorts/render          {quality?, width?, height?} -> background job: every short
-                                                  that is not hidden, one after the other
+    POST   /api/reels/{id}/shorts/render          {ids?, only_stale?, quality?, width?, height?} -> background
+                                                  job: the shorts that are not hidden, one after the other
+                                                  (all, the ones in `ids`, or only those not up to date)
 
 `POST /api/jobs/{job}/cancel` stops a proposal or a render. One render job
 runs at a time per reel; asking for another while one runs returns the
@@ -185,6 +186,11 @@ class RenderBody(BaseModel):
     height: int = 1920
 
 
+class RenderAllBody(RenderBody):
+    ids: list[str] | None = None  # only these shorts (still in playing order); default: every short
+    only_stale: bool = False      # leave out the shorts whose file is there and up to date
+
+
 def _start_render(reel_id: str, kind: str, run) -> dict:
     running = _running(_render_jobs, reel_id)
     if running is not None:
@@ -192,9 +198,12 @@ def _start_render(reel_id: str, kind: str, run) -> dict:
     job = jobs.create(kind)
     _render_jobs[reel_id] = job.id
 
+    def detail(d: dict) -> None:  # sent with the job's next event
+        job.detail = d
+
     def work(progress, is_cancelled):
         try:
-            return run(progress, is_cancelled)
+            return run(progress, is_cancelled, detail)
         except sources.SourceError as exc:  # (a missing original: its message is for the user, its status is not)
             raise planning.PlanError(str(exc.detail)) from None
         except KeyError as exc:
@@ -212,16 +221,24 @@ def _check_size(opts: RenderBody) -> None:
 
 
 @router.post("/api/reels/{reel_id}/shorts/render")
-async def render_all(reel_id: str, body: RenderBody | None = None) -> dict:
-    """Render every short that is not hidden, one after the other, in one
-    background job (the result lists the files, and the shorts that failed
-    or were skipped and why)."""
+async def render_all(reel_id: str, body: RenderAllBody | None = None) -> dict:
+    """Render the shorts that are not hidden, one after the other, in one
+    background job: every one, or those in `ids`; with `only_stale`, only
+    the ones without an up-to-date file. The job goes on when nobody watches
+    it; its `detail` says where it is (the shorts of the run, the one being
+    rendered, those done and failed so far), its result lists the files and
+    the shorts that failed or were skipped and why."""
     _require_reel(reel_id)
-    opts = body or RenderBody()
+    opts = body or RenderAllBody()
     _check_size(opts)
-    return _start_render(reel_id, "shorts_render", lambda progress, is_cancelled: shorts.render_all(
-        reel_id, quality=opts.quality, width=opts.width, height=opts.height, progress=progress,
-        is_cancelled=is_cancelled))
+    if opts.ids is not None:
+        known = {s["id"] for s in shorts.load(reel_id)["shorts"]}
+        for short_id in opts.ids:
+            if short_id not in known:
+                raise HTTPException(status_code=404, detail=f"short {short_id} not found")
+    return _start_render(reel_id, "shorts_render", lambda progress, is_cancelled, detail: shorts.render_all(
+        reel_id, ids=opts.ids, only_stale=opts.only_stale, quality=opts.quality, width=opts.width,
+        height=opts.height, progress=progress, is_cancelled=is_cancelled, on_step=detail))
 
 
 @router.post("/api/reels/{reel_id}/shorts/{short_id}/render")
@@ -233,6 +250,6 @@ async def render_short(reel_id: str, short_id: str, body: RenderBody | None = No
         raise HTTPException(status_code=404, detail=f"short {short_id} not found")
     opts = body or RenderBody()
     _check_size(opts)
-    return _start_render(reel_id, "short_render", lambda progress, is_cancelled: shorts.render_short(
+    return _start_render(reel_id, "short_render", lambda progress, is_cancelled, detail: shorts.render_short(
         reel_id, short_id, quality=opts.quality, width=opts.width, height=opts.height, progress=progress,
         is_cancelled=is_cancelled))

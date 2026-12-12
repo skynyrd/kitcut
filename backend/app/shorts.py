@@ -1471,24 +1471,47 @@ def render_short(reel_id: str, short_id: str, *, quality: str = "high", width: i
     return result
 
 
-def render_all(reel_id: str, *, quality: str = "high", width: int = 1080, height: int = 1920,
-               progress: ProgressFn | None = None, is_cancelled: Callable[[], bool] | None = None) -> dict:
-    """Every short that is not hidden, one after the other. A short that
-    cannot be rendered is reported and the others go on; stopping stops all
-    (the shorts already done stay)."""
+def render_all(reel_id: str, *, ids: list[str] | None = None, only_stale: bool = False, quality: str = "high",
+               width: int = 1080, height: int = 1920, progress: ProgressFn | None = None,
+               is_cancelled: Callable[[], bool] | None = None,
+               on_step: Callable[[dict], None] | None = None) -> dict:
+    """The shorts that are not hidden, one after the other, in playing order:
+    all of them, or the ones named by `ids`; with `only_stale`, only those
+    without an up-to-date file. A short that cannot be rendered is reported
+    and the others go on; stopping stops all (the shorts already done stay).
+
+    `on_step` is told where the run is, before each short, while it renders
+    and at the end: {"ids": the shorts of the run, "index": the one being
+    rendered (their number once all are done), "rendered": ids done,
+    "failed": [{id, title, error}], "progress" and "message": of the short
+    being rendered}."""
     rp = planning.build(reel_id)
     todo = rows(rp, load(reel_id))
+    if ids is not None:
+        asked = set(ids)
+        todo = [r for r in todo if r["id"] in asked]
     shown = [r for r in todo if r["hidden"] is None]
+    if only_stale:
+        shown = [r for r in shown if not (r["render"] and r["render"]["exists"] and r["render"]["up_to_date"])]
+    run_ids = [r["id"] for r in shown]
     done: list[dict] = []
     failed: list[dict] = []
+
+    def step(index: int, f: float = 0.0, m: str = "") -> None:
+        if on_step is not None:
+            on_step({"ids": run_ids, "index": index, "rendered": [d["short_id"] for d in done],
+                     "failed": list(failed), "progress": f, "message": m})
+
     for k, r in enumerate(shown):
         if is_cancelled is not None and is_cancelled():
             raise planning.ExportStopped("the render was stopped")
 
         def sub(f: float, m: str, k=k, r=r) -> None:
+            step(k, f, m)
             if progress is not None:
                 progress((k + f) / len(shown), f"{k + 1}/{len(shown)} “{r['title']}”: {m}")
 
+        sub(0.0, "starting")
         try:
             done.append(render_short(reel_id, r["id"], quality=quality, width=width, height=height, progress=sub,
                                      is_cancelled=is_cancelled))
@@ -1498,6 +1521,9 @@ def render_all(reel_id: str, *, quality: str = "high", width: int = 1080, height
             msg = str(exc.detail) if isinstance(exc, sources.SourceError) else (
                 str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc))
             failed.append({"id": r["id"], "title": r["title"], "error": msg})
+        except Exception as exc:  # noqa: BLE001 - anything else (a full disk, ...): this short failed, the rest go on
+            failed.append({"id": r["id"], "title": r["title"], "error": str(exc) or type(exc).__name__})
+    step(len(shown), 1.0)
     if progress is not None:
         progress(1.0, f"{len(done)} shorts rendered" + (f", {len(failed)} failed" if failed else ""))
     return {"rendered": done, "failed": failed,

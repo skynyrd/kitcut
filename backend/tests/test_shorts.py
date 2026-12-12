@@ -1261,6 +1261,90 @@ class TestRender:
         assert (job["state"], job["error"], job["cancelled"]) == ("error", "the render was stopped", True)
         assert sorted(f.name for f in folder.iterdir()) == ["01 Bir_ başlangıç.mp4", "02 İki.mp4"]
 
+    def test_rendering_the_ones_asked_for_or_the_ones_not_up_to_date(self, world):
+        b = make(world, 600, 700, title="İki")
+        c = make(world, 900, 1000, title="Üç")
+        a = make(world, 40, 130, title="Bir")
+        small = {"quality": "draft", "width": 90, "height": 160}
+        # the ones named, in playing order whatever order they are named in
+        job = render_job(world, None, ids=[c["id"], a["id"]], **small)
+        assert job["state"] == "done", job["error"]
+        assert [x["short_id"] for x in job["result"]["rendered"]] == [a["id"], c["id"]]
+        # where the run is travels with the job: at the end, everything done
+        assert job["detail"] == {"ids": [a["id"], c["id"]], "index": 2, "rendered": [a["id"], c["id"]],
+                                 "failed": [], "progress": 1.0, "message": ""}
+        assert row(world, b["id"])["render"] is None
+        # only the ones without an up-to-date file
+        job = render_job(world, None, only_stale=True, **small)
+        assert [x["short_id"] for x in job["result"]["rendered"]] == [b["id"]]
+        assert job["detail"]["ids"] == [b["id"]]
+        # a changed short is not up to date any more; the others are left alone
+        before = {x["id"]: row(world, x["id"])["render"]["rendered_at"] for x in (a, b, c)}
+        world.client.put(f"/api/reels/{REEL}/shorts/{c['id']}", json={"crop_x": 0.0})
+        job = render_job(world, None, only_stale=True, **small)
+        assert [x["short_id"] for x in job["result"]["rendered"]] == [c["id"]]
+        after = {x["id"]: row(world, x["id"])["render"]["rendered_at"] for x in (a, b, c)}
+        assert after[a["id"]] == before[a["id"]] and after[b["id"]] == before[b["id"]]
+        assert after[c["id"]] > before[c["id"]]
+        # nothing left to do: a run of none
+        job = render_job(world, None, only_stale=True, **small)
+        assert job["state"] == "done" and job["result"]["rendered"] == [] and job["detail"]["ids"] == []
+        # a short that does not exist is refused before anything starts
+        r = world.client.post(f"/api/reels/{REEL}/shorts/render", json={"ids": [a["id"], "sh_nope"]})
+        assert (r.status_code, r.json()["detail"]) == (404, "short sh_nope not found")
+
+    def test_the_run_says_which_short_it_is_on(self, world, monkeypatch):
+        a = make(world, 40, 130, title="Bir")
+        b = make(world, 600, 700, title="İki")
+        gate, entered = threading.Event(), threading.Event()
+        real = shorts.render_short
+        seen = []
+
+        def slow(reel_id, short_id, **kw):
+            seen.append(short_id)
+            if short_id == b["id"]:
+                entered.set()
+                gate.wait(20)
+            return real(reel_id, short_id, **kw)
+
+        monkeypatch.setattr(shorts, "render_short", slow)
+        started = world.client.post(f"/api/reels/{REEL}/shorts/render",
+                                    json={"quality": "draft", "width": 90, "height": 160}).json()
+        assert entered.wait(60)
+        job = world.shorts()["render_job"]
+        assert job["state"] == "running"
+        d = job["detail"]
+        assert (d["ids"], d["index"], d["rendered"], d["failed"]) == ([a["id"], b["id"]], 1, [a["id"]], [])
+        assert job["message"].startswith("2/2 “İki”")
+        # stopped while the second renders: the first one's file stays, the job says where it was
+        assert world.client.post(f"/api/jobs/{started['job_id']}/cancel").status_code == 200
+        gate.set()
+        job = wait_job(world, started, "render_job")
+        assert (job["state"], job["cancelled"]) == ("error", True)
+        assert job["detail"]["rendered"] == [a["id"]] and job["detail"]["index"] == 1
+        assert row(world, a["id"])["render"]["exists"] and row(world, b["id"])["render"] is None
+        assert seen == [a["id"], b["id"]]
+
+    def test_a_short_that_fails_for_any_reason_is_reported_and_the_rest_go_on(self, world, monkeypatch):
+        a = make(world, 40, 130, title="Bir")
+        b = make(world, 600, 700, title="İki")
+        real = shorts.render_short
+
+        def broken(reel_id, short_id, **kw):
+            if short_id == a["id"]:
+                raise OSError(28, "No space left on device")
+            return real(reel_id, short_id, **kw)
+
+        monkeypatch.setattr(shorts, "render_short", broken)
+        started = world.client.post(f"/api/reels/{REEL}/shorts/render",
+                                    json={"quality": "draft", "width": 90, "height": 160}).json()
+        job = wait_job(world, started, "render_job")
+        assert job["state"] == "done", job["error"]
+        failure = {"id": a["id"], "title": "Bir", "error": "[Errno 28] No space left on device"}
+        assert job["detail"]["rendered"] == [b["id"]] and job["detail"]["failed"] == [failure]
+        assert job["result"]["failed"] == [failure]
+        assert row(world, a["id"])["render"] is None and row(world, b["id"])["render"]["exists"]
+
     def test_what_a_killed_render_left_behind_is_cleared(self, world):
         folder = world.exports / FOLDER / "shorts"
         (folder / ".01 Bir.mp4.0a1b2c3d.work").mkdir(parents=True)
