@@ -33,7 +33,6 @@ from .models import (
     AssetKind,
     CutParams,
     CutRegion,
-    CutSource,
     LibraryAsset,
     Project,
     ProjectStatus,
@@ -607,6 +606,16 @@ def merge_clips(reel_id: str, body: MergeRequest) -> dict:
 
     t = l_hi
     left.cuts = cutlib.merge_split_cuts(left.cuts, right.cuts, t)
+    # hand-edit preservation state, each half owning its side of t (the halves
+    # may have diverged settings; this state is per-span, so it stays exact and
+    # the next recompute moves the whole clip onto the left half's settings)
+    left.restored_spans = cutlib.merge_split_spans(
+        left.restored_spans, right.restored_spans, t
+    )
+    left.cut_cover = cutlib.merge_split_spans(
+        cutlib.cut_cover(left), cutlib.cut_cover(right), t
+    )
+    left.auto_history = cutlib.merge_split_history(left, right, t)
     left.segments = cutlib.merge_split_segments(left.segments, right.segments, t)
     left.src_out = right.src_out
     left.name = re.sub(r" [①②]$", "", left.name)
@@ -854,12 +863,13 @@ def _speech_regions_cached(
     return regions
 
 
-def _apply_cut_params(project: Project, params: CutParams) -> None:
-    """Set cut params on a clip and recompute its auto-cuts, keeping manual cuts.
+def _apply_cut_params(project: Project, params: CutParams, reset: bool = False) -> None:
+    """Set cut params on a clip and recompute its auto-cuts, keeping every hand
+    edit (resized/moved/added cuts, deleted or shrunk auto cuts) — see
+    `cuts.reconcile_cuts`. `reset=True` drops those edits instead.
 
     VAD speech is the keep-signal; runs only for unseen thresholds (memoized).
     """
-    project.cut_params = params
     audio = _ensure_audio(project.id)
 
     if not project.speech_regions or project.speech_threshold != params.vad_threshold:
@@ -868,11 +878,9 @@ def _apply_cut_params(project: Project, params: CutParams) -> None:
         )
         project.speech_threshold = params.vad_threshold
 
-    gaps = cutlib.recompute_auto(project, project.speech_regions)
-    auto_cuts = cutlib.build_auto_cuts(gaps, params)
-    manual = [c for c in project.cuts if c.source == CutSource.manual]
-    project.silences = gaps
-    project.cuts = auto_cuts + manual
+    gaps = cutlib.recompute_auto(project, project.speech_regions, params)
+    # reconcile against the OLD silences/cut_params before they're replaced
+    cutlib.reconcile_cuts(project, gaps, params, reset=reset)
     storage.save_project(project)
 
 
@@ -883,8 +891,32 @@ def update_cut_params(project_id: str, params: CutParams) -> dict:
     return cutlib.cuts_payload(project)
 
 
+@app.post("/api/projects/{project_id}/cuts/reset")
+def reset_cuts(project_id: str) -> dict:
+    """Back to purely automatic cuts for this clip under its current settings:
+    user cuts and restored (un-cut) regions are dropped. Removed words are
+    transcript edits, not cuts — they stay."""
+    project = _require_project(project_id)
+    _apply_cut_params(project, project.cut_params, reset=True)
+    return cutlib.cuts_payload(project)
+
+
+@app.post("/api/reels/{reel_id}/cuts/reset")
+def reset_reel_cuts(reel_id: str) -> dict:
+    """`reset_cuts` for every clip of the reel, each under its own settings."""
+    reel = _require_reel(reel_id)
+    clips = [p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None]
+    if clips:
+        with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
+            list(pool.map(lambda c: _apply_cut_params(c, c.cut_params, reset=True), clips))
+    return _reel_detail(reel)
+
+
 @app.put("/api/projects/{project_id}/cuts")
 def replace_cuts(project_id: str, regions: list[CutRegion]) -> dict:
+    """Store the full cut list as sent (edits and undo both re-send it whole).
+    Nothing is classified here: the next settings recompute tells untouched
+    automatic cuts from hand edits by comparing against its stored state."""
     project = _require_project(project_id)
     project.cuts = regions
     storage.save_project(project)

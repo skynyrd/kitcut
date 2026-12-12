@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -73,8 +74,21 @@ def _tf(frames: int, fd: tuple[int, int]) -> str:
     return f"{frames * fd[0]}/{fd[1]}s"
 
 
+def _nearest(x: Fraction) -> int:
+    """Round half up — exact and shift-invariant (nearest(x + n) == nearest(x) + n),
+    so 'frames to the out point' and 'out frame − in frame' always agree."""
+    return math.floor(x + Fraction(1, 2))
+
+
 def _to_frames(seconds: float, fd: tuple[int, int]) -> int:
-    return max(0, round(seconds * fd[1] / fd[0]))
+    """Nearest frame boundary to `seconds` on the `fd` grid (exact arithmetic —
+    no float drift on long sources)."""
+    return max(0, _nearest(Fraction(seconds) * fd[1] / fd[0]))
+
+
+def _frame_s(fd: tuple[int, int]) -> Fraction:
+    """One frame of the `fd` grid, in seconds (exact)."""
+    return Fraction(fd[0], fd[1])
 
 
 def _seq_audio_rate(hz: int) -> str:
@@ -229,9 +243,14 @@ def build_fcpxml(
     pos = 0  # cumulative timeline position, in frames
     style_id = 0
     for i, (s, e) in enumerate(kept):
+        # In AND out snap to their own nearest frame boundary (rounding the start
+        # and the length separately put the out point up to a frame off). Kept
+        # intervals are disjoint and rounding is monotonic, so consecutive pieces
+        # can abut but never overlap; a piece that rounds to nothing is dropped.
         in_frames = _to_frames(s, fd)
         # clamp so the source range can't run past the asset's media
-        len_frames = min(_to_frames(e - s, fd), asset_dur_frames - in_frames)
+        out_frames = min(_to_frames(e, fd), asset_dur_frames)
+        len_frames = out_frames - in_frames
         if len_frames <= 0:
             continue
         open_tag = (
@@ -240,19 +259,24 @@ def build_fcpxml(
             f'duration="{_tf(len_frames, fd)}" tcFormat="{tcfmt}"'
         )
         # One subtitle piece per kept clip the segment OVERLAPS, so a subtitle
-        # that spans a cut still shows on both sides of the cut.
+        # that spans a cut still shows on both sides of the cut. Each piece snaps
+        # the same way as the clip and never outlives it.
         subs: list[str] = []
         for seg in project.segments:
             ov_s = max(seg.start, s)
             ov_e = min(seg.end, e)
-            if _to_frames(ov_e - ov_s, fd) <= 0:
+            if ov_e <= ov_s:
+                continue
+            sub_in = max(_to_frames(ov_s, fd), in_frames)
+            sub_out = min(_to_frames(ov_e, fd), out_frames)
+            if sub_out <= sub_in:
                 continue
             text = _segment_text(seg)
             if not text:
                 continue
             style_id += 1
-            off = _tf(t0 + _to_frames(ov_s, fd), fd)
-            dur = _tf(_to_frames(ov_e - ov_s, fd), fd)
+            off = _tf(t0 + sub_in, fd)
+            dur = _tf(sub_out - sub_in, fd)
             subs.append(_subtitle_piece(use_title, lang, style_id, off, dur, text))
         if subs:
             clips.append(open_tag + ">\n" + "\n".join(subs) + "\n          </asset-clip>")
@@ -328,10 +352,9 @@ def _render_sfx_child(
 ) -> str:
     """Connected swipe sound on lane -1, nested in the preceding clip and anchored
     at the transition's first frame (= 3 frames before that clip's out-point)."""
-    fd = rec["fd"]
-    parent_start_s = (rec["t0"] + rec["in_frames"]) * fd[0] / fd[1]
-    off_s = parent_start_s + (rec["len_frames"] - half) * seq_fd[0] / seq_fd[1]
-    off_frames = round(off_s * seq_fd[1] / seq_fd[0])
+    sd = _frame_s(seq_fd)
+    parent_start = (rec["t0"] + rec["in_frames"]) * _frame_s(rec["fd"])  # local time
+    off_frames = _nearest((parent_start + (rec["len_frames"] - half) * sd) / sd)
     return (
         f'            <asset-clip ref="rSfx" lane="-1" offset="{_tf(off_frames, seq_fd)}" '
         f'name="Air Swipe 05" duration="{dur_str}" format="rSfxF" audioRole="dialogue"/>'
@@ -348,9 +371,11 @@ def build_reel_fcpxml(
 
     Each clip contributes its own `<format>`+`<asset>` (sources may differ in
     fps/resolution); the spine references them with offsets that accumulate
-    across the whole reel. Timeline times (offset/duration) use the sequence
-    frame grid; source in-points (`start`) and subtitle offsets use each clip's
-    own grid + timecode anchor `t0`. Mixed frame rates are conformed by FCP.
+    across the whole reel. Timeline times (offset/duration, and subtitle offsets
+    inside a clip) use the sequence frame grid; source in-points (`start`) use
+    each clip's own grid + timecode anchor `t0`. Mixed frame rates are conformed
+    by FCP. In points land within half a clip frame of the kept start, out
+    points (start + duration) within half a sequence frame of the kept end.
     """
     if not clips:
         raise ValueError("reel has no videos to export")
@@ -401,7 +426,6 @@ def build_reel_fcpxml(
         if drop:  # see build_fcpxml: DF formats must use the true 29.97/59.94 rate
             fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
         tcfmt = "DF" if drop else "NDF"
-        t0_sec = t0 * fd[0] / fd[1]
         asset_dur_frames = nb_frames or int(
             duration * fd[1] / fd[0]
         )  # true video frames; see build_fcpxml
@@ -429,45 +453,50 @@ def build_reel_fcpxml(
         tstarts = [c.start for c in clip.cuts if c.transition]
         prev_e: float | None = None
         intervals: list[dict] = []
-        for s, e in kept:
-            in_frames = _to_frames(s, fd)
+        cd, sd = _frame_s(fd), _frame_s(seq_fd)
+        asset_end = asset_dur_frames * cd  # media end, source seconds after t0
+        ins = [_to_frames(s, fd) for s, _ in kept]
+        for j, (s, e) in enumerate(kept):
+            # In point: nearest frame of the CLIP's grid to s. Length: whole
+            # SEQUENCE frames (it's a timeline duration), the count that puts the
+            # out point nearest to e — within half a seq frame, i.e. half a source
+            # frame when the grids match. (Rounding the length on its own put the
+            # out point up to a frame off.)
+            in_frames = ins[j]
+            in_s = in_frames * cd
+            raw_len = _nearest((Fraction(e) - in_s) / sd)
             # clamp so the source range can't run past the asset's media (rounding
-            # can push the last kept interval ~1 frame over → FCP "no respective media")
-            raw_len = min(_to_frames(e - s, seq_fd), asset_dur_frames - in_frames)
+            # can push the last kept interval ~1 frame over → FCP "no respective
+            # media") nor, when the grids differ, into the next kept piece's range
+            limit = asset_end if j + 1 == len(kept) else min(asset_end, ins[j + 1] * cd)
+            raw_len = min(raw_len, math.floor((limit - in_s) / sd))
             if raw_len <= 0:
                 continue
             trans_before = prev_e is not None and any(
                 abs(prev_e - cs) < 1e-4 for cs in tstarts
             )
             prev_e = e
-            subs: list[str] = []
+            # subtitle spans; rendered in pass 2 against the final (trimmed) edit
+            sub_spans: list[tuple[float, float, str]] = []
             for seg in clip.segments:
                 ov_s = max(seg.start, s)
                 ov_e = min(seg.end, e)
-                if _to_frames(ov_e - ov_s, seq_fd) <= 0:
+                if ov_e <= ov_s:
                     continue
                 text = _segment_text(seg)
-                if not text:
-                    continue
-                style_id += 1
-                # Subtitles are timeline items: align offset/duration to the
-                # SEQUENCE frame grid (anchored at the clip's source time t0_sec),
-                # not the clip's own grid. Otherwise FCP rejects them as "not on an
-                # edit frame boundary" whenever a clip's fps differs from the seq's.
-                off = _tf(_to_frames(t0_sec + ov_s, seq_fd), seq_fd)
-                dur = _tf(_to_frames(ov_e - ov_s, seq_fd), seq_fd)
-                subs.append(_subtitle_piece(use_title, lang, style_id, off, dur, text))
+                if text:
+                    sub_spans.append((ov_s, ov_e, text))
             intervals.append(
                 {
                     "in_frames": in_frames,
                     "raw_len": raw_len,
-                    "subs": subs,
+                    "sub_spans": sub_spans,
                     "trans_before": trans_before,
                 }
             )
         clips_meta.append(
             {"fd": fd, "t0": t0, "tcfmt": tcfmt, "asset_id": asset_id,
-             "name": name, "intervals": intervals}
+             "name": name, "lang": lang, "intervals": intervals}
         )
 
     # Flatten every non-empty interval into one ordered list — each adjacent pair is
@@ -515,17 +544,45 @@ def build_reel_fcpxml(
         jn = jcount.get(i, 0) + 1
         jcount[i] = jn
         tl, tr = trim_left[k], trim_right[k]
-        in_f = iv["in_frames"] + tl
-        length = iv["raw_len"] - tl - tr
+        cd, sd = _frame_s(fd), _frame_s(seq_fd)
+        # Handle trims are `tl`/`tr` SEQUENCE frames of source. The new in point
+        # snaps up to the clip grid and the length down to the seq grid, so each
+        # handle holds at least `half` seq frames of media whatever the two grids
+        # are (exactly in + tl / len − tl − tr when they match, as before).
+        in_s0 = iv["in_frames"] * cd
+        out_s0 = in_s0 + iv["raw_len"] * sd
+        in_f = math.ceil((in_s0 + tl * sd) / cd)
+        length = max(1, math.floor((out_s0 - tr * sd - in_f * cd) / sd))
         open_tag = (
             f'          <asset-clip ref="{asset_id}" name="{name} {jn}" '
             f'offset="{_tf(pos, seq_fd)}" start="{_tf(t0 + in_f, fd)}" '
             f'duration="{_tf(length, seq_fd)}" tcFormat="{tcfmt}"'
         )
+        # Subtitles are timeline items: align offset/duration to the SEQUENCE
+        # frame grid (anchored at the clip's source time t0), not the clip's own
+        # grid. Otherwise FCP rejects them as "not on an edit frame boundary"
+        # whenever a clip's fps differs from the seq's. Start and end snap
+        # separately (like the clip's edit points) and stay inside this clip's
+        # emitted range, so pieces either side of a (transition) edit never overlap.
+        t0_s = t0 * cd
+        lo = math.ceil((t0_s + in_f * cd) / sd)
+        hi = math.floor((t0_s + in_f * cd + length * sd) / sd)
+        subs: list[str] = []
+        for ov_s, ov_e, text in iv["sub_spans"]:
+            a = max(_nearest((t0_s + Fraction(ov_s)) / sd), lo)
+            b = min(_nearest((t0_s + Fraction(ov_e)) / sd), hi)
+            if b <= a:
+                continue
+            style_id += 1
+            subs.append(
+                _subtitle_piece(
+                    use_title, m["lang"], style_id, _tf(a, seq_fd), _tf(b - a, seq_fd), text
+                )
+            )
         records.append(
             {
                 "open_tag": open_tag,
-                "subs": iv["subs"],
+                "subs": subs,
                 "extra": [],
                 "pos": pos,
                 "len_frames": length,

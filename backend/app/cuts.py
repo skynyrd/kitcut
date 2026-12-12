@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from bisect import bisect_left, bisect_right
 
 from .models import (
     CutKind,
@@ -94,10 +95,379 @@ def build_auto_cuts(gaps: list[SilenceGap], params: CutParams) -> list[CutRegion
 
 
 def recompute_auto(
-    project: Project, speech: list[tuple[float, float]]
+    project: Project,
+    speech: list[tuple[float, float]],
+    params: CutParams | None = None,
 ) -> list[SilenceGap]:
+    """Classified non-speech gaps for `params` (default: the clip's current ones)."""
     gaps = nonspeech_gaps(speech, project.duration)
-    return classify(gaps, project.cut_params)
+    return classify(gaps, params or project.cut_params)
+
+
+# ---- Hand-edit preservation: reconcile automatic cuts with the user's edits ----
+#
+# The UI saves edits by replacing the whole cut list, so a hand-resized automatic
+# cut keeps `source: auto` and a deleted one simply disappears. Instead of
+# tracking edits as they happen, every recompute compares the CURRENT cut list
+# with what the automatic cuts were before it (state-based, so undo — which
+# re-sends an older full list — needs no special casing):
+#   * a cut that still matches an emitted automatic span is untouched → it is
+#     regenerated under the new settings (id + transition flag carried over);
+#   * any other cut is a user cut → kept exactly as is (marked `manual`);
+#   * anything that was cut after the last recompute and that nobody covers any
+#     more is a region the user restored (deleted / shrank a cut there) →
+#     remembered in `restored_spans` and never auto-cut again until an explicit
+#     reset;
+#   * a pause the user edited belongs to the user: a new automatic cut that runs
+#     into a user cut or a restored region is dropped there, unless what is left
+#     of it continues an automatic cut the user never touched (two pauses the
+#     new settings merged into one).
+
+SPAN_TOL = 0.0015  # s — bounds this close are "the same" (auto bounds are ms-rounded)
+SLIVER_S = 0.15  # s — an automatic cut cut down below this by user edits is dropped
+AUTO_HISTORY_MAX = 8  # recomputes whose emitted spans still read as "automatic"
+ID_MATCH_IOU = 0.5  # a new auto cut inherits an old one's id at this overlap (IoU)
+
+Span = tuple[float, float]
+
+
+def _subtract(spans: list[Span], holes: list[Span]) -> list[Span]:
+    """`spans` minus the union of `holes` (pieces keep exact hole bounds, so a
+    piece abuts the hole that cut it — no gap, no overlap)."""
+    hs = _merge(list(holes))
+    ends = [e for _, e in hs]
+    out: list[Span] = []
+    for s, e in spans:
+        if e <= s:
+            continue
+        cur = s
+        i = bisect_right(ends, cur)
+        while i < len(hs) and hs[i][0] < e:
+            h0, h1 = hs[i]
+            if h0 > cur:
+                out.append((cur, h0))
+            cur = max(cur, h1)
+            if cur >= e:
+                break
+            i += 1
+        if cur < e:
+            out.append((cur, e))
+    return out
+
+
+class _SpanIndex:
+    """Bounds lookup with tolerance over a set of spans."""
+
+    def __init__(self, spans: list[Span]):
+        self.spans = sorted(spans)
+        self.starts = [s for s, _ in self.spans]
+
+    def has(self, s: float, e: float, tol: float = SPAN_TOL) -> bool:
+        i = bisect_left(self.starts, s - tol)
+        while i < len(self.spans) and self.starts[i] <= s + tol:
+            if abs(self.spans[i][1] - e) <= tol:
+                return True
+            i += 1
+        return False
+
+
+def _plain_auto(project: Project) -> list[Span]:
+    return [(c.start, c.end) for c in build_auto_cuts(project.silences, project.cut_params)]
+
+
+def auto_baselines(project: Project) -> list[list[Span]]:
+    """Spans of the automatic cuts emitted by recent recomputes (most recent
+    last). Projects saved before `auto_history` existed only ever had the plain
+    automatic cuts of their stored silences + params, so rebuild exactly that."""
+    if project.auto_history is None:
+        return [_plain_auto(project)]
+    return [list(h) for h in project.auto_history]
+
+
+def cut_cover(project: Project) -> list[Span]:
+    """Everything that was cut right after the last recompute (see
+    `Project.cut_cover`); legacy projects: all of their plain automatic cuts
+    (the old code emitted them unchanged)."""
+    if project.cut_cover is None:
+        return _merge(_plain_auto(project))
+    return [tuple(sp) for sp in project.cut_cover]
+
+
+def split_user_cuts(
+    project: Project,
+) -> tuple[list[CutRegion], list[CutRegion], list[CutRegion]]:
+    """(current, stale, user): `current` match the last recompute's automatic
+    cuts; `stale` match an older recompute's (an undo re-sent a list from before
+    a settings change) — both are untouched automatic cuts; `user` is everything
+    else (created, resized, moved, or anything marked manual).
+
+    An older recompute only counts when the list as a whole reads as a snapshot
+    of it: ≥ 2 cuts, and a majority of the automatic cuts that don't match the
+    latest one, match that same older recompute. A lone hand-resized cut whose
+    edge happens to land near some old automatic edge stays the user's."""
+    hist = auto_baselines(project)
+    latest = _SpanIndex(hist[-1] if hist else [])
+    current: list[CutRegion] = []
+    rest: list[CutRegion] = []
+    for c in project.cuts:
+        if c.source == CutSource.auto and latest.has(c.start, c.end):
+            current.append(c)
+        else:
+            rest.append(c)
+    cand = [c for c in rest if c.source == CutSource.auto]
+    best: list[CutRegion] = []
+    for h in hist[:-1]:
+        idx = _SpanIndex(h)
+        m = [c for c in cand if idx.has(c.start, c.end)]
+        if len(m) > len(best):
+            best = m
+    stale = best if len(best) >= 2 and 2 * len(best) >= len(cand) else []
+    stale_ids = {id(c) for c in stale}
+    user = [c for c in rest if id(c) not in stale_ids]
+    return current, stale, user
+
+
+def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return min(a1, b1) - max(a0, b0)
+
+
+def infer_restored(project: Project, stale: list[CutRegion]) -> list[Span]:
+    """Regions the user has un-cut: earlier restored spans plus everything the
+    last recompute left cut (`cut_cover`: its automatic cuts and the user cuts
+    it kept) — minus whatever the current cut list covers, so a region the user
+    cut again stops being restored. (Bits the last recompute dropped were never
+    cut, so they never count as restored.) Territory around a `stale` cut is
+    skipped: there the visible cuts come from an older state (an undo), and the
+    current territory's extra margins were never the user's choice."""
+    territory = cut_cover(project)
+    if stale:
+        st = sorted((c.start, c.end) for c in stale)
+        territory = [
+            (s, e)
+            for s, e in territory
+            if not any(_overlap(s, e, a, b) > SPAN_TOL for a, b in st)
+        ]
+    cover = [(c.start, c.end) for c in project.cuts]
+    restored = _subtract(_merge(list(project.restored_spans) + territory), cover)
+    return [(s, e) for s, e in restored if e - s > SPAN_TOL]
+
+
+def _auto_pieces(
+    pure: list[CutRegion],
+    user: list[Span],
+    restored: list[Span],
+    untouched: list[Span] = (),
+) -> list[tuple[float, float, CutKind]]:
+    """Automatic cuts minus the holes (user cuts + restored regions), with no
+    slivers either way:
+      * a cut that runs into a hole is in a pause the user edited, and the
+        user's version of that pause stands: what the holes leave of it is
+        dropped — the widened edge of a pause the user restored, the extra
+        margin beside a cut the user trimmed. The one exception is a piece
+        ≥ SLIVER_S that continues an `untouched` automatic cut (one the user
+        never changed): the new settings merged that pause with the edited one,
+        and it keeps following the settings;
+      * a new automatic cut never leaves a kept island shorter than SLIVER_S
+        between itself and a user cut or across a restored region — it pulls
+        back (keeping more, never cutting what the user kept) and is dropped if
+        that leaves less than SLIVER_S of it. Islands between two unchanged
+        automatic cuts are the algorithm's own and left alone."""
+    hs = _merge(user + restored)
+    keep = _merge(list(untouched))
+    keep_starts = [s for s, _ in keep]
+
+    def continues(s: float, e: float) -> bool:
+        i = max(bisect_right(keep_starts, s) - 1, 0)
+        while i < len(keep) and keep[i][0] < e:
+            if _overlap(s, e, keep[i][0], keep[i][1]) >= SLIVER_S:
+                return True
+            i += 1
+        return False
+
+    # [start, end, kind, start_is_pure_edge, end_is_pure_edge]
+    raw: list[list] = []
+    for c in pure:
+        parts = _subtract([(c.start, c.end)], hs)
+        whole = len(parts) == 1 and parts[0] == (c.start, c.end)
+        for s, e in parts:
+            if whole or (e - s >= SLIVER_S and continues(s, e)):
+                raw.append([s, e, c.kind, s == c.start, e == c.end])
+
+    ucov = _merge(list(user))
+    u_starts = [s for s, _ in ucov]
+    u_ends = [e for _, e in ucov]
+    out: list[list] = []
+    for s, e, kind, s_pure, e_pure in raw:
+        s0, e0 = s, e
+        # left: nearest cut edge at/before s — a user cut or the previous kept
+        # automatic cut (an auto/auto island is handled here, from its right side)
+        k = bisect_right(u_ends, s) - 1
+        u_edge = u_ends[k] if k >= 0 else None
+        a_edge = out[-1][1] if out else None
+        if u_edge is not None and (a_edge is None or u_edge >= a_edge):
+            edge, algorithmic = u_edge, False
+        elif a_edge is not None:
+            edge, algorithmic = a_edge, out[-1][4] and s_pure
+        else:
+            edge = None
+        if edge is not None and 0 < s - edge < SLIVER_S and not algorithmic:
+            s = edge + SLIVER_S
+        # right: a user cut starting at/after e
+        k = bisect_left(u_starts, e)
+        if k < len(ucov) and 0 < u_starts[k] - e < SLIVER_S:
+            e = u_starts[k] - SLIVER_S
+        if (s, e) != (s0, e0):
+            if e - s < SLIVER_S:
+                continue
+            s_pure, e_pure = s_pure and s == s0, e_pure and e == e0
+        out.append([s, e, kind, s_pure, e_pure])
+    return [(s, e, kind) for s, e, kind, _sp, _ep in out]
+
+
+def _carry_identity(
+    pieces: list[tuple[float, float, CutKind]],
+    old: list[CutRegion],
+    taken_ids: set[str],
+) -> list[CutRegion]:
+    """Build the new automatic cuts, keeping identity with the old ones they
+    replace: a new cut mostly overlapping an old one (IoU ≥ ID_MATCH_IOU, best
+    pairs first, one-to-one) keeps its id; an old cut's `transition` flag moves
+    to the new cut it overlaps most."""
+    olds = sorted(old, key=lambda c: (c.start, c.end))
+    starts = [c.start for c in olds]
+    maxlen = max((c.end - c.start for c in olds), default=0.0)
+
+    def overlapping(s: float, e: float):
+        i = bisect_left(starts, s - maxlen)
+        j = bisect_left(starts, e)
+        for k in range(i, j):
+            ov = _overlap(s, e, olds[k].start, olds[k].end)
+            if ov > 0:
+                yield k, ov
+
+    pairs: list[tuple[float, int, int]] = []
+    best_for_old: dict[int, tuple[float, int]] = {}
+    for n, (s, e, _kind) in enumerate(pieces):
+        for k, ov in overlapping(s, e):
+            o = olds[k]
+            union = max(e, o.end) - min(s, o.start)
+            iou = ov / union if union > 0 else 0.0
+            if iou >= ID_MATCH_IOU:
+                pairs.append((iou, n, k))
+            if ov > best_for_old.get(k, (0.0, -1))[0]:
+                best_for_old[k] = (ov, n)
+
+    ids: dict[int, str] = {}
+    used_old: set[int] = set()
+    taken = set(taken_ids)
+    for _iou, n, k in sorted(pairs, key=lambda p: -p[0]):
+        if n in ids or k in used_old or olds[k].id in taken:
+            continue
+        ids[n] = olds[k].id
+        used_old.add(k)
+        taken.add(olds[k].id)
+    transition = {n for k, (_ov, n) in best_for_old.items() if olds[k].transition}
+
+    out: list[CutRegion] = []
+    for n, (s, e, kind) in enumerate(pieces):
+        cid = ids.get(n)
+        while cid is None or (n not in ids and cid in taken):
+            cid = f"auto-{uuid.uuid4().hex[:8]}"  # fresh, never clashing
+        taken.add(cid)
+        out.append(
+            CutRegion(
+                id=cid,
+                start=s,
+                end=e,
+                source=CutSource.auto,
+                kind=kind,
+                transition=n in transition,
+            )
+        )
+    return out
+
+
+def reconcile_cuts(
+    project: Project,
+    gaps: list[SilenceGap],
+    params: CutParams,
+    *,
+    reset: bool = False,
+) -> None:
+    """Move the clip to new (gaps, params): regenerate its automatic cuts while
+    keeping every hand edit. Must run BEFORE silences/cut_params are replaced —
+    the old state is what tells untouched automatic cuts from user edits.
+
+    New cuts = user cuts ∪ the automatic cuts that stay clear of user cuts and
+    restored regions (plus, of one that runs into them, the pieces continuing an
+    untouched automatic cut — see `_auto_pieces`). `reset=True` discards all
+    hand edits (user cuts, restored regions) and goes back to purely automatic
+    cuts.
+    """
+    current, stale, user = split_user_cuts(project)
+    if reset:
+        restored: list[Span] = []
+        user = []
+        old_auto = list(project.cuts)  # any old cut may hand on its id/transition
+    else:
+        restored = infer_restored(project, stale)
+        old_auto = current + stale
+    user = [
+        c if c.source == CutSource.manual else c.model_copy(update={"source": CutSource.manual})
+        for c in user
+    ]
+    pure = build_auto_cuts(gaps, params)
+    pieces = _auto_pieces(
+        pure,
+        [(c.start, c.end) for c in user],
+        restored,
+        [(c.start, c.end) for c in old_auto],
+    )
+    new_auto = _carry_identity(pieces, old_auto, {c.id for c in user})
+    cuts = sorted(user + new_auto, key=lambda c: (c.start, c.end))
+
+    emitted = [(c.start, c.end) for c in new_auto]
+    # a no-op recompute shouldn't flush older entries; empty sets match nothing
+    history = [h for h in auto_baselines(project) if h and h != emitted]
+    project.auto_history = (history + [emitted])[-AUTO_HISTORY_MAX:]
+    # everything cut right now: whatever of it the user later un-cuts is restored
+    project.cut_cover = _merge([(c.start, c.end) for c in cuts])
+    project.cuts = cuts
+    project.silences = gaps
+    project.cut_params = params
+    project.restored_spans = restored
+
+
+def merge_split_spans(left: list[Span], right: list[Span], t: float) -> list[Span]:
+    """Span state (restored / auto cover) for re-joined halves: each half owns
+    its side of `t`."""
+    out = [(s, min(e, t)) for s, e in left if min(e, t) > s]
+    out += [(max(s, t), e) for s, e in right if e > max(s, t)]
+    return _merge(out)
+
+
+def merge_split_history(left: Project, right: Project, t: float) -> list[list[Span]]:
+    """Automatic-cut history for re-joined halves. The latest entry is both
+    halves' latest spans, plus the clamped forms of spans crossing `t` —
+    `merge_split_cuts` clamps such a cut at `t` unless both halves still hold
+    it, and either form must still read as automatic."""
+    lh, rh = auto_baselines(left), auto_baselines(right)
+    l_last, r_last = (lh[-1] if lh else []), (rh[-1] if rh else [])
+    latest = set(l_last) | set(r_last)
+    for s, e in list(latest):
+        if s < t < e:
+            latest |= {(s, t), (t, e)}
+    # a crossing cut whose halves were recomputed apart is stitched back (same
+    # id) from the left's start and the right's end
+    for ls, le in l_last:
+        for rs, re_ in r_last:
+            if ls < t < le and rs < t < re_:
+                latest.add((ls, re_))
+    older: list[list[Span]] = []
+    for h in lh[:-1] + rh[:-1]:
+        if h not in older:
+            older.append(h)
+    return (older + [sorted(latest)])[-AUTO_HISTORY_MAX:]
 
 
 def _kept_from_removes(

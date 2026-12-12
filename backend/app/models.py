@@ -145,7 +145,23 @@ class Project(BaseModel):
         default_factory=dict
     )
     cuts: list[CutRegion] = Field(default_factory=list)
+    # `silences` + `cut_params` are the state the current automatic cuts were
+    # built from; they only change together, through `cuts.reconcile_cuts`.
     cut_params: CutParams = Field(default_factory=CutParams)
+    # Hand-edit preservation (see `cuts.reconcile_cuts`), all in source time.
+    # `restored_spans`: regions the user un-cut (deleted or shrank a cut there) —
+    # a recompute never auto-cuts inside them again. Cleared only by the
+    # reset-to-automatic endpoints.
+    restored_spans: list[tuple[float, float]] = Field(default_factory=list)
+    # spans of the automatic cuts emitted by the last few recomputes, most recent
+    # last: a cut still matching one of these is untouched (regenerated on the
+    # next recompute); anything else is a user edit and is kept.
+    auto_history: list[list[tuple[float, float]]] | None = None
+    # everything that was cut right after the last recompute (automatic cuts and
+    # the user cuts it kept): whatever of it the user later leaves uncovered was
+    # restored by them. For both: None = not recomputed since these fields
+    # existed → rebuilt from silences + cut_params (what the old code emitted).
+    cut_cover: list[tuple[float, float]] | None = None
 
     def window(self) -> tuple[float, float]:
         """The effective [in, out] source window, clamped to the duration."""
