@@ -1,0 +1,724 @@
+"""The edit plan in the app (app/planning.py, app/plan_api.py): the plan of a
+reel and what the interface gets, the finished sound as a byte stream, the
+feel and per-cut changes, the Final Cut export, and what happens while an
+original's drive is unplugged.
+
+Two short clips with real picture and sound are made with ffmpeg; their
+speech is synthetic (tests/engine_synth.py), their words and silence cuts are
+the truth of that speech."""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import struct
+import subprocess
+import threading
+import time
+import wave
+from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, unquote, urlparse
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app import ffmpeg_utils, plan_api, planning, sources, storage
+from app import main as main_mod
+from app.engine import plan as P
+from app.engine import render
+from app.engine.audio_io import write_wav
+from app.models import PlanSettings, Reel
+from tests.engine_synth import talk_project, talk_scene
+from tests.fcpxml_dtd import dtd_errors
+
+pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+                                reason="ffmpeg not installed")
+
+FPS = 30
+REEL = "reel1"
+REEL_NAME = "Deneme: ışık / gölge"
+
+
+def ffmpeg(*args: str) -> None:
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-400:]
+
+
+@pytest.fixture(scope="module")
+def footage(tmp_path_factory):
+    """Two clips of about ten seconds: 64x36 picture at 30 fps, uncompressed
+    48 kHz sound (the first mono, the second stereo with a quieter right
+    channel), and each clip's sound as the app extracts it for analysis."""
+    d = tmp_path_factory.mktemp("shoot")
+    clips = []
+    for name, seed, stereo in (("C0001.mov", 21, False), ("C0002.mov", 22, True)):
+        talk = talk_scene(seed, -60.0, n_words=18)
+        x = talk.scene.x.astype(np.float32)
+        frames = int(len(x) / talk.scene.sr * FPS)
+        speech = d / f"{name}.speech.wav"
+        write_wav(speech, x, talk.scene.sr, bits=16)
+        video = d / name
+        sound = ["-af", "pan=stereo|c0=c0|c1=0.5*c0"] if stereo else ["-ac", "1"]
+        ffmpeg("-f", "lavfi", "-i", f"testsrc=s=64x36:r={FPS}", "-i", str(speech), "-frames:v", str(frames),
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+               *sound, "-ar", "48000", "-c:a", "pcm_s16le", str(video))
+        analysis = d / f"{name}.analysis.wav"
+        ffmpeg_utils.extract_audio(video, analysis)
+        clips.append(SimpleNamespace(path=video, talk=talk, stereo=stereo, frames=frames, analysis=analysis))
+    return clips
+
+
+def add_clip(clip, cid: str, *, seed: int = 0, with_audio: bool = True, link: Path | None = None):
+    p = talk_project(clip.talk, clip_id=cid, fps=float(FPS), seed=seed)
+    p.name = p.source_filename = clip.path.name
+    p.width, p.height, p.audio_rate, p.reel_id = 64, 36, 48000, REEL
+    storage.ensure_project_dir(cid)
+    storage.source_path(cid, clip.path.suffix).symlink_to(link or clip.path)
+    if with_audio:
+        shutil.copy(clip.analysis, storage.audio_path(cid))
+    storage.save_project(p)
+    return p
+
+
+@pytest.fixture
+def world(footage, monkeypatch, tmp_path):
+    """A reel of the two clips in the test's own data folder, and a client."""
+    exports = tmp_path / "exports"
+    monkeypatch.setenv("KITCUT_EXPORT_DIR", str(exports))
+    monkeypatch.setenv("KITCUT_LLM", "off")
+    monkeypatch.setattr(planning, "_plans", OrderedDict())
+    monkeypatch.setattr(planning, "_features", OrderedDict())
+    monkeypatch.setattr(planning, "_warming", {})
+    monkeypatch.setattr(plan_api, "_export_jobs", {})
+    monkeypatch.setattr(main_mod, "_enqueue_proxy", lambda cid: None)
+    # the originals live on a "drive" that can be unplugged: a folder that goes away
+    drive, away = tmp_path / "drive", tmp_path / "drive.unplugged"
+    drive.mkdir()
+    ids = ["clip1", "clip2"]
+    for cid, clip in zip(ids, footage):
+        os.link(clip.path, drive / clip.path.name)
+        add_clip(clip, cid, link=drive / clip.path.name)
+    storage.save_reel(Reel(id=REEL, name=REEL_NAME, clip_ids=ids))
+    warm: list[threading.Thread] = []
+    real_warm = planning.warm_sound
+
+    def warm_sound(rp):
+        t = real_warm(rp)
+        if t is not None:
+            warm.append(t)
+        return t
+
+    monkeypatch.setattr(planning, "warm_sound", warm_sound)
+
+    def unplug():
+        drive.rename(away)
+
+    def replug():
+        away.rename(drive)
+
+    with TestClient(main_mod.app) as client:
+        w = SimpleNamespace(client=client, ids=ids, footage=footage, exports=exports, unplug=unplug,
+                            replug=replug, warm=warm)
+        w.plan = lambda: client.get(f"/api/reels/{REEL}/plan").json()
+        yield w
+        for t in warm:  # nothing of this test may still be writing when its folder goes
+            t.join(30)
+
+
+def settle(w) -> None:
+    for t in w.warm:
+        t.join(30)
+
+
+def pcm16(body: bytes) -> tuple[np.ndarray, int]:
+    """(samples [n, channels], rate) of a 16-bit WAV held in memory."""
+    assert body[:4] == b"RIFF" and body[8:12] == b"WAVE" and body[12:16] == b"fmt " and body[36:40] == b"data"
+    fmt, ch, sr, _, block, bits = struct.unpack_from("<HHIIHH", body, 20)
+    assert (fmt, bits, block) == (1, 16, 2 * ch)
+    n = struct.unpack_from("<I", body, 40)[0]
+    assert struct.unpack_from("<I", body, 4)[0] == 36 + n and len(body) == 44 + n
+    return np.frombuffer(body[44:], dtype="<i2").reshape(-1, ch), sr
+
+
+def own_sound(path: Path) -> np.ndarray:
+    """A clip's sound as a plain decode gives it, as int16 [n, channels]."""
+    ch = int(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                             "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True).stdout.strip())
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-f", "s16le", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype="<i2").reshape(-1, ch)
+
+
+def wait_export(client, started: dict, limit: float = 60.0) -> dict:
+    t0 = time.time()
+    while time.time() - t0 < limit:
+        job = client.get(f"/api/reels/{REEL}/export").json()["job"]
+        if job and job["id"] == started["job_id"] and job["state"] in ("done", "error"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("the export did not end")
+
+
+# ---------------------------------------------------------------------------
+# The plan and what the interface gets
+# ---------------------------------------------------------------------------
+class TestPlan:
+    def test_pieces_tile_the_video(self, world):
+        plan = world.plan()
+        ps = plan["pieces"]
+        fd = plan["frame"][0] / plan["frame"][1]
+        assert plan["frame"] == [100, 3000] and len(ps) >= 5
+        assert ps[0]["out_start"] == 0
+        for a, b in zip(ps, ps[1:]):
+            assert a["out_end"] == b["out_start"]
+        assert ps[-1]["out_end"] == plan["duration"]
+        for p in ps:
+            assert abs((p["out_end"] - p["out_start"]) - p["frames"] * fd) < 2e-6
+            assert abs(p["src_start"] - p["src_frame"] * fd) < 1e-6
+            assert abs((p["src_end"] - p["src_start"]) - p["frames"] * fd) < 2e-6
+        assert sum(p["frames"] for p in ps) * fd == pytest.approx(plan["duration"], abs=1e-6)
+        # pieces of a clip stay in the clip's order and inside it
+        for cid, clip in zip(world.ids, world.footage):
+            mine = [p for p in ps if p["clip_id"] == cid]
+            assert mine and all(a["src_end"] <= b["src_start"] + 1e-6 for a, b in zip(mine, mine[1:]))
+            assert mine[-1]["src_frame"] + mine[-1]["frames"] <= clip.frames
+        assert [c["id"] for c in plan["clips"]] == world.ids
+        assert [c["frame"] for c in plan["clips"]] == [[100, 3000]] * 2
+        assert plan["clips"][0]["out_start"] == 0 and plan["clips"][1]["out_end"] == plan["duration"]
+        assert plan["skipped"] == []
+
+    def test_one_cut_between_every_two_pieces(self, world):
+        plan = world.plan()
+        seams, ps = plan["seams"], plan["pieces"]
+        fd = plan["frame"][0] / plan["frame"][1]
+        assert [s["left_piece"] for s in seams] == list(range(len(ps) - 1))
+        assert [s["kind"] for s in seams].count("junction") == 1
+        for s in seams:
+            assert s["cut_at"] == ps[s["left_piece"] + 1]["out_start"]
+            assert abs(s["at"] - s["cut_at"]) <= fd / 2 + 1e-6  # the sound join, within half a frame of the picture's
+            assert s["left_clip"] == ps[s["left_piece"]]["clip_id"]
+            assert s["right_clip"] == ps[s["left_piece"] + 1]["clip_id"]
+            assert 0.0 <= s["score"] <= 1.0 and s["review"] == (s["score"] < 0.6)
+            assert s["adjust"] is None
+        inner = [s for s in seams if s["kind"] != "junction"]
+        assert len(inner) >= 4 and all(s["left_text"] and s["right_text"] for s in inner)
+        stats = plan["stats"]
+        assert stats["cuts"] == len(seams) and stats["to_review"] == sum(s["review"] for s in seams)
+        assert stats["output_s"] == pytest.approx(plan["duration"], abs=1e-3)
+        assert stats["input_s"] > stats["output_s"] and stats["removed_s"] == pytest.approx(
+            stats["input_s"] - stats["output_s"], abs=1e-3)
+        assert stats["adjusted"] == 0 and stats["unused_adjust"] == []
+
+    def test_the_plan_is_remembered_until_something_changes(self, world, monkeypatch):
+        planning.build(REEL)  # reads every clip's frame count and stores it on the clip ...
+        first = planning.build(REEL)  # ... so the plan is made once more, and then remembered
+        calls = []
+        real = planning.planner.plan_reel
+        monkeypatch.setattr(planning.planner, "plan_reel", lambda *a, **k: calls.append(1) or real(*a, **k))
+        assert planning.build(REEL) is first and calls == []
+        # an edit in the editor: three words removed from the first clip
+        p = storage.load_project("clip1")
+        for w in p.segments[0].words[4:7]:
+            w.removed = True
+        storage.save_project(p)
+        edited = planning.build(REEL)
+        assert calls == [1] and edited.tag != first.tag
+        assert sum(s.n for s in edited.plan.segments) < sum(s.n for s in first.plan.segments)
+        assert any(m.removed_text for m in edited.plan.seams)
+        # undone: the same plan as at first (a new object, the same tag)
+        p = storage.load_project("clip1")
+        for w in p.segments[0].words:
+            w.removed = False
+        storage.save_project(p)
+        assert planning.build(REEL).tag == first.tag
+        # the plan with sound joins on picture frames is kept separately
+        on_frames = planning.build(REEL, subframe_audio=False)
+        assert all(m.delta == 0 for m in on_frames.plan.seams)
+        assert any(m.delta != 0 for m in planning.build(REEL).plan.seams)
+
+    def test_a_clip_that_is_not_processed_yet_is_left_out_not_fatal(self, world):
+        storage.audio_path("clip2").unlink()
+        plan = world.plan()
+        assert [c["id"] for c in plan["clips"]] == ["clip1"]
+        assert plan["skipped"] == [{"clip_id": "clip2", "name": "C0002.mov", "reason": "not processed yet"}]
+        assert {p["clip_id"] for p in plan["pieces"]} == {"clip1"}
+        # an export must not leave it out: its sound is extracted then
+        rp = planning.build(REEL, extract=True)
+        assert [p.id for p in rp.clips] == world.ids and rp.skipped == []
+        assert storage.audio_path("clip2").exists()
+        assert world.plan()["skipped"] == []
+
+    def test_a_reel_without_clips(self, world):
+        storage.save_reel(Reel(id="empty", name="Empty"))
+        plan = world.client.get("/api/reels/empty/plan").json()
+        assert plan["pieces"] == [] and plan["seams"] == [] and plan["duration"] == 0
+        assert plan["stats"]["cuts"] == 0 and plan["stats"]["input_s"] == 0
+        assert world.client.get("/api/reels/empty/plan/audio").status_code == 404
+
+    def test_unknown_reel(self, world):
+        c = world.client
+        assert c.get("/api/reels/nope/plan").status_code == 404
+        assert c.get("/api/reels/nope/plan/audio").status_code == 404
+        assert c.put("/api/reels/nope/plan/settings", json={"feel": "tight"}).status_code == 404
+        assert c.put("/api/reels/nope/plan/seams", json={"key": "a:1-2", "pause": 0.3}).status_code == 404
+        assert c.get("/api/reels/nope/plan/seams/explain", params={"key": "a:1-2"}).status_code == 404
+        assert c.post("/api/reels/nope/export/final-cut", json={}).status_code == 404
+        assert c.get("/api/reels/nope/export").status_code == 404
+
+    def test_older_reel_files_get_the_default_settings(self):
+        reel = Reel.model_validate({"id": "r", "name": "Old", "clip_ids": ["a"]})
+        assert reel.plan_settings == PlanSettings(feel="balanced", breaths="remove") and reel.seam_adjust == {}
+
+    def test_explaining_a_cut(self, world):
+        plan = world.plan()
+        inner = next(s for s in plan["seams"] if s["kind"] == "pause")
+        r = world.client.get(f"/api/reels/{REEL}/plan/seams/explain", params={"key": inner["key"]})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["key"] == inner["key"] and body["kind"] == "pause" and "chosen" in body
+        junction = next(s for s in plan["seams"] if s["kind"] == "junction")
+        r = world.client.get(f"/api/reels/{REEL}/plan/seams/explain", params={"key": junction["key"]})
+        assert r.status_code == 400
+        assert world.client.get(f"/api/reels/{REEL}/plan/seams/explain", params={"key": "x:1-2"}).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Feel, breaths and changes to single cuts
+# ---------------------------------------------------------------------------
+class TestSettings:
+    def test_feel_changes_the_pauses(self, world):
+        c = world.client
+        balanced = world.plan()
+        tight = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"}).json()
+        natural = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "natural"}).json()
+        assert tight["settings"]["feel"] == "tight" and natural["settings"]["feel"] == "natural"
+        assert tight["duration"] < balanced["duration"] < natural["duration"]
+        assert len({tight["tag"], balanced["tag"], natural["tag"]}) == 3
+        assert storage.load_reel(REEL).plan_settings.feel == "natural"
+        back = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "balanced"}).json()
+        assert back["tag"] == balanced["tag"]
+
+    def test_only_what_is_sent_changes(self, world):
+        c = world.client
+        c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"})
+        body = c.put(f"/api/reels/{REEL}/plan/settings", json={"breaths": "keep"}).json()
+        assert body["settings"] == {"feel": "tight", "breaths": "keep"}
+        assert c.put(f"/api/reels/{REEL}/plan/settings", json={}).json()["settings"] == body["settings"]
+
+    def test_unknown_values_are_refused(self, world):
+        c = world.client
+        assert c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "loud"}).status_code == 422
+        assert c.put(f"/api/reels/{REEL}/plan/settings", json={"breaths": "some"}).status_code == 422
+        assert storage.load_reel(REEL).plan_settings == PlanSettings()
+
+
+class TestSeamAdjust:
+    def seam(self, plan, kind="pause"):
+        # the cut with the most removed there: room to make its pause longer
+        return max((s for s in plan["seams"] if s["kind"] == kind), key=lambda s: s["removed_s"])
+
+    def test_a_longer_pause_at_one_cut(self, world):
+        c = world.client
+        plan = world.plan()
+        seam = self.seam(plan)
+        want = round(seam["pause"] + 0.2, 3)
+        body = c.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "pause": want}).json()
+        fd = plan["frame"][0] / plan["frame"][1]
+        now = next(s for s in body["seams"] if s["key"] == seam["key"])
+        assert now["adjust"] == {"pause": want, "left_frames": 0, "right_frames": 0, "breaths": None}
+        assert "adjusted" in now["flags"]
+        assert abs(now["pause"] - want) <= 1.5 * fd
+        assert abs((body["duration"] - plan["duration"]) - (now["pause"] - seam["pause"])) <= 1.5 * fd
+        others = [(s["key"], s["pause"]) for s in plan["seams"] if s["key"] != seam["key"]]
+        assert [(s["key"], s["pause"]) for s in body["seams"] if s["key"] != seam["key"]] == others
+        assert body["stats"]["adjusted"] == 1 and body["tag"] != plan["tag"]
+        assert storage.load_reel(REEL).seam_adjust == {seam["key"]: now["adjust"]}
+
+    def test_changes_add_up_and_can_be_taken_back(self, world):
+        c = world.client
+        plan = world.plan()
+        key = self.seam(plan)["key"]
+        url = f"/api/reels/{REEL}/plan/seams"
+        c.put(url, json={"key": key, "pause": 0.5})
+        body = c.put(url, json={"key": key, "right_frames": 2, "breaths": "keep"}).json()
+        now = next(s for s in body["seams"] if s["key"] == key)
+        assert now["adjust"] == {"pause": 0.5, "left_frames": 0, "right_frames": 2, "breaths": "keep"}
+        # the automatic pause again, the rest stays
+        body = c.put(url, json={"key": key, "pause": None}).json()
+        now = next(s for s in body["seams"] if s["key"] == key)
+        assert now["adjust"] == {"pause": None, "left_frames": 0, "right_frames": 2, "breaths": "keep"}
+        # everything back: nothing stored, the first plan again
+        body = c.put(url, json={"key": key, "reset": True}).json()
+        assert body["tag"] == plan["tag"] and storage.load_reel(REEL).seam_adjust == {}
+        # a change that changes nothing is not stored either
+        c.put(url, json={"key": key, "left_frames": 0})
+        assert storage.load_reel(REEL).seam_adjust == {}
+
+    def test_an_adjusted_cut_keeps_its_pause_when_the_feel_changes(self, world):
+        c = world.client
+        plan = world.plan()
+        seam = self.seam(plan)
+        want = round(seam["pause"] + 0.2, 3)
+        a = c.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "pause": want}).json()
+        b = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"}).json()
+        pa = next(s for s in a["seams"] if s["key"] == seam["key"])["pause"]
+        pb = next(s for s in b["seams"] if s["key"] == seam["key"])["pause"]
+        assert abs(pa - pb) <= 1.5 / FPS
+
+    def test_the_join_between_two_clips_can_be_adjusted_too(self, world):
+        plan = world.plan()
+        seam = self.seam(plan, "junction")
+        body = world.client.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "left_frames": -3}).json()
+        now = next(s for s in body["seams"] if s["key"] == seam["key"])
+        assert now["adjust"]["left_frames"] == -3
+        assert body["duration"] == pytest.approx(plan["duration"] - 3 / FPS, abs=1e-5)
+
+    def test_limits_and_refusals(self, world):
+        c = world.client
+        plan = world.plan()
+        key = self.seam(plan)["key"]
+        url = f"/api/reels/{REEL}/plan/seams"
+        body = c.put(url, json={"key": key, "pause": 99, "left_frames": 100000, "right_frames": -100000}).json()
+        now = next(s for s in body["seams"] if s["key"] == key)
+        assert now["adjust"]["pause"] == planning.MAX_ADJUST_PAUSE_S
+        assert now["adjust"]["left_frames"] == planning.MAX_ADJUST_FRAMES
+        assert now["adjust"]["right_frames"] == -planning.MAX_ADJUST_FRAMES
+        assert c.put(url, json={"key": key, "pause": -1}).json()["stats"]["adjusted"] == 1
+        assert storage.load_reel(REEL).seam_adjust[key]["pause"] == 0.0
+        assert c.put(url, json={"key": "nope:1-2", "pause": 0.3}).status_code == 404
+        assert c.put(url, json={"key": key, "breaths": "maybe"}).status_code == 422
+        assert c.put(url, json={"pause": 0.3}).status_code == 422
+
+    def test_an_adjustment_whose_cut_is_gone_is_reported_and_can_be_reset(self, world):
+        c = world.client
+        plan = world.plan()
+        seam = next(s for s in plan["seams"] if s["kind"] == "pause" and s["left_clip"] == "clip1")
+        c.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "pause": 0.5})
+        # the cut disappears: the editor restores that pause
+        p = storage.load_project("clip1")
+        a, b = (int(v) / 1000 for v in seam["key"].split(":")[1].split("-"))
+        p.cuts = [cut for cut in p.cuts if not (abs(cut.start - a) < 0.002 and abs(cut.end - b) < 0.002)]
+        storage.save_project(p)
+        body = world.plan()
+        assert seam["key"] not in [s["key"] for s in body["seams"]]
+        assert body["stats"]["unused_adjust"] == [seam["key"]]
+        body = c.put(f"/api/reels/{REEL}/plan/seams", json={"key": seam["key"], "reset": True}).json()
+        assert body["stats"]["unused_adjust"] == [] and storage.load_reel(REEL).seam_adjust == {}
+
+
+# ---------------------------------------------------------------------------
+# The finished sound as a byte stream
+# ---------------------------------------------------------------------------
+class TestSound:
+    def test_the_whole_file(self, world):
+        plan = world.plan()
+        assert plan["sound"] == {"url": f"/api/reels/{REEL}/plan/audio?v={plan['tag']}&q=full", "quality": "full",
+                                 "sample_rate": 48000}
+        r = world.client.get(plan["sound"]["url"])
+        assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
+        assert r.headers["accept-ranges"] == "bytes" and int(r.headers["content-length"]) == len(r.content)
+        y, sr = pcm16(r.content)
+        assert sr == 48000 and y.shape[1] == 2
+        assert len(y) == round(plan["duration"] * sr)  # exactly as long as the picture
+
+    def test_inside_every_piece_the_sound_is_the_clips_own_in_step_with_the_picture(self, world):
+        plan = world.plan()
+        y, sr = pcm16(world.client.get(plan["sound"]["url"]).content)
+        own = {cid: own_sound(clip.path) for cid, clip in zip(world.ids, world.footage)}
+        checked = 0
+        for p in plan["pieces"]:
+            if p["out_end"] - p["out_start"] < 0.5:
+                continue
+            n = int((p["out_end"] - p["out_start"] - 0.4) * sr)
+            k_out, k_src = round((p["out_start"] + 0.2) * sr), round((p["src_start"] + 0.2) * sr)
+            x = own[p["clip_id"]][k_src:k_src + n].astype(int)
+            x = np.repeat(x, 2, axis=1) if x.shape[1] == 1 else x  # one channel plays on both, at full level
+            assert np.abs(y[k_out:k_out + n].astype(int) - x).max() <= 1, f"piece {p['index']}"
+            checked += 1
+        assert checked >= 5
+        # the stereo clip's channels stay where they were
+        last = plan["pieces"][-1]
+        seg = y[round((last["out_start"] + 0.2) * sr):round((last["out_end"] - 0.2) * sr)].astype(int)
+        assert np.abs(seg[:, 0]).max() > 1000 and np.abs(seg[:, 1] - seg[:, 0] / 2).max() <= 2
+
+    def test_any_byte_range_is_that_part_of_the_file(self, world):
+        plan = world.plan()
+        url = plan["sound"]["url"]
+        full = world.client.get(url).content
+        size = len(full)
+        rnd = random.Random(3)
+        spans = [(0, 0), (0, 43), (40, 47), (44, 44), (45, 1000), (size - 1, size - 1), (size - 9, size - 1)]
+        spans += [(a, a + rnd.randrange(1, 400000)) for a in (rnd.randrange(0, size - 400001) for _ in range(12))]
+        for a, b in spans:
+            r = world.client.get(url, headers={"Range": f"bytes={a}-{b}"})
+            assert r.status_code == 206 and r.headers["content-range"] == f"bytes {a}-{b}/{size}", (a, b)
+            assert r.content == full[a:b + 1], (a, b)
+        r = world.client.get(url, headers={"Range": f"bytes={size - 5000}-"})
+        assert r.status_code == 206 and r.content == full[-5000:]
+        r = world.client.get(url, headers={"Range": f"bytes=100-{size + 999}"})
+        assert r.status_code == 206 and r.content == full[100:] and r.headers["content-range"] == f"bytes 100-{size - 1}/{size}"
+        r = world.client.get(url, headers={"Range": "bytes=-777"})
+        assert r.status_code == 206 and r.content == full[-777:]
+        r = world.client.get(url, headers={"Range": f"bytes={size}-"})
+        assert r.status_code == 416 and r.headers["content-range"] == f"bytes */{size}"
+        # several ranges at once are not served as such: the whole file comes back
+        r = world.client.get(url, headers={"Range": "bytes=0-9,20-29"})
+        assert r.status_code == 200 and r.content == full
+
+    def test_an_address_always_means_the_same_bytes(self, world):
+        c = world.client
+        plan = world.plan()
+        settle(world)
+        assert c.get(plan["sound"]["url"], headers={"Range": "bytes=0-99"}).status_code == 206
+        changed = c.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"}).json()
+        r = c.get(plan["sound"]["url"], headers={"Range": "bytes=0-99"})
+        assert r.status_code == 409 and "load the plan again" in r.json()["detail"]
+        assert c.get(changed["sound"]["url"], headers={"Range": "bytes=0-99"}).status_code == 206
+        # without tag and quality: whatever is current
+        assert c.get(f"/api/reels/{REEL}/plan/audio", headers={"Range": "bytes=0-99"}).status_code == 206
+
+    def test_a_clip_without_sound_is_silent(self, world):
+        p = storage.load_project("clip2")
+        p.audio_rate = None  # as read when a clip without a sound stream is added
+        storage.save_project(p)
+        plan = world.plan()
+        y, sr = pcm16(world.client.get(plan["sound"]["url"]).content)
+        first2 = next(p for p in plan["pieces"] if p["clip_id"] == "clip2")
+        assert not y[round((first2["out_start"] + 0.1) * sr):].any()
+        assert y[:round(first2["out_start"] * sr)].any()
+
+    def test_sound_is_decoded_ahead_once_per_original(self, world):
+        plan = world.plan()  # starts decoding in the background
+        settle(world)
+        wavs = sorted(planning.sound_dir().glob("*.wav"))
+        assert len(wavs) == 2 and not list(planning.sound_dir().glob(".*"))  # nothing half-written
+        before = [w.stat().st_mtime_ns for w in wavs]
+        world.plan()
+        world.client.get(plan["sound"]["url"], headers={"Range": "bytes=0-99999"})
+        settle(world)
+        assert sorted(planning.sound_dir().iterdir()) == wavs
+        assert [w.stat().st_mtime_ns for w in wavs] == before  # decoded once, not again
+        # the two halves of a split clip are one original: one decoded file
+        half = storage.load_project("clip1").model_copy(update={"id": "clip1b"})
+        storage.ensure_project_dir("clip1b")
+        storage.source_path("clip1b", ".mov").symlink_to(storage.find_source("clip1"))
+        assert planning.clip_render_wav(half) == planning.clip_render_wav(storage.load_project("clip1"))
+
+
+class TestRanges:
+    def test_parse_range(self):
+        f = planning.parse_range
+        assert f(None, 100) is None and f("", 100) is None and f("items=0-5", 100) is None
+        assert f("bytes=0-9,20-29", 100) is None
+        assert f("bytes=0-", 100) == (0, 100) and f("bytes=5-9", 100) == (5, 10)
+        assert f("bytes=5-999", 100) == (5, 100) and f("bytes=-10", 100) == (90, 100)
+        assert f("bytes=-999", 100) == (0, 100) and f("bytes=99-99", 100) == (99, 100)
+        # not a range at all: ignored, the whole file is sent
+        for odd in ("bytes=9-5", "bytes=a-b", "bytes=-", "bytes=5", "bytes=5-9-", "bytes=1.5-9"):
+            assert f(odd, 100) is None, odd
+        # a range, but not of this file
+        for outside in ("bytes=100-", "bytes=500-600", "bytes=-0"):
+            with pytest.raises(ValueError):
+                f(outside, 100)
+
+    def test_wav_header(self):
+        h = planning.wav_header(48000, 48000, 2)
+        assert len(h) == planning.WAV_HEADER_BYTES
+        assert struct.unpack_from("<I", h, 40)[0] == 48000 * 4 and struct.unpack_from("<I", h, 4)[0] == 36 + 48000 * 4
+        # longer than a WAV header can say (about 6 hours): the sizes are capped, not wrapped around
+        big = planning.wav_header(2 ** 31, 48000, 2)
+        assert struct.unpack_from("<I", big, 4)[0] == 0xFFFFFFFF
+
+
+# ---------------------------------------------------------------------------
+# While an original's drive is unplugged
+# ---------------------------------------------------------------------------
+class TestUnplugged:
+    def test_decoded_sound_keeps_playing_and_the_plan_stays(self, world):
+        plan = world.plan()
+        settle(world)  # both clips decoded
+        full = world.client.get(plan["sound"]["url"]).content
+        world.unplug()
+        gone = world.plan()
+        assert gone["tag"] == plan["tag"] and gone["sound"]["quality"] == "full"
+        assert [c["source_missing"] for c in gone["clips"]] == [True, True]
+        assert world.client.get(gone["sound"]["url"]).content == full
+
+    def test_without_decoded_sound_the_preview_is_a_draft(self, world):
+        plan = planning.payload(planning.build(REEL))  # (nothing decoded yet)
+        world.unplug()
+        draft = world.plan()
+        assert draft["tag"] == plan["tag"]
+        assert draft["sound"] == {"url": f"/api/reels/{REEL}/plan/audio?v={plan['tag']}&q=draft", "quality": "draft",
+                                  "sample_rate": 16000}
+        body = world.client.get(draft["sound"]["url"]).content
+        y, sr = pcm16(body)
+        assert sr == 16000 and y.shape[1] == 2 and len(y) == round(plan["duration"] * sr) and y.any()
+        # the full sound cannot be made now: refused, not answered with other bytes
+        r = world.client.get(f"/api/reels/{REEL}/plan/audio?v={plan['tag']}&q=full")
+        assert r.status_code == 409
+        # plugged in again: the plan offers the full sound; a draft that was playing stays the same draft
+        world.replug()
+        assert world.plan()["sound"]["quality"] == "full"
+        r = world.client.get(draft["sound"]["url"], headers={"Range": "bytes=1000-1999"})
+        assert r.status_code == 206 and r.content == body[1000:2000]
+
+
+# ---------------------------------------------------------------------------
+# Export to Final Cut
+# ---------------------------------------------------------------------------
+class TestExport:
+    def test_project_with_the_finished_soundtrack(self, world):
+        c = world.client
+        plan = world.plan()
+        started = c.post(f"/api/reels/{REEL}/export/final-cut", json={}).json()
+        job = wait_export(c, started)
+        assert job["state"] == "done", job["error"]
+        res = job["result"]
+        folder = world.exports / "Deneme_ ışık _ gölge"
+        assert res["folder"] == str(folder) == c.get(f"/api/reels/{REEL}/export").json()["folder"]
+        xml, snd = Path(res["fcpxml"]), Path(res["soundtrack"])
+        assert xml == folder / "Deneme_ ışık _ gölge.fcpxml" and snd.parent == folder
+        assert snd.name == f"Deneme_ ışık _ gölge sound {plan['tag'][:8]}.wav"
+        assert sorted(f.name for f in folder.iterdir()) == sorted([xml.name, snd.name])  # nothing half-written left
+        assert res["sound"] == "rendered" and res["transitions"] is True and res["tag"] == plan["tag"]
+        assert res["duration"] == plan["duration"] and res["cuts"] == len(plan["seams"])
+        assert res["clipped"] == 0 and res["peak_db"] < 0 and res["warnings"] == []
+        text = xml.read_text(encoding="utf-8")
+        assert dtd_errors(text) is None
+        refs = [unquote(urlparse(u).path) for u in _srcs(text)]
+        assert str(snd) in refs
+        assert all(Path(r).exists() for r in refs), [r for r in refs if not Path(r).exists()]
+        # the soundtrack is the preview's sound: 48 kHz stereo, 24-bit
+        with wave.open(str(snd)) as w:
+            assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (48000, 2, 3)
+            raw = np.frombuffer(w.readframes(w.getnframes()), dtype=np.uint8).reshape(-1, 3)
+        v = (raw[:, 0].astype(np.int32) | (raw[:, 1].astype(np.int32) << 8)
+             | (raw[:, 2].astype(np.int8).astype(np.int32) << 16)).reshape(-1, 2)
+        y, _ = pcm16(c.get(plan["sound"]["url"]).content)
+        assert len(v) == len(y) and np.abs(np.rint(v / 256.0).astype(np.int64) - y).max() <= 1
+
+    def test_project_with_the_clips_own_sound(self, world):
+        c = world.client
+        started = c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips", "transitions": False}).json()
+        job = wait_export(c, started)
+        assert job["state"] == "done", job["error"]
+        res = job["result"]
+        assert res["soundtrack"] is None and res["sound"] == "clips" and res["peak_db"] is None
+        text = Path(res["fcpxml"]).read_text(encoding="utf-8")
+        assert dtd_errors(text) is None
+        assert len(_srcs(text)) == 2 and "<transition" not in text
+        # its cuts sit on picture frames: nothing the project could not express
+        assert [w["code"] for w in res["warnings"]] == []
+
+    def test_unknown_sound_mode_is_refused(self, world):
+        assert world.client.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "mp3"}).status_code == 422
+        with pytest.raises(planning.PlanError):
+            planning.export_final_cut(REEL, sound="mp3")
+
+    def test_one_export_at_a_time(self, world, monkeypatch):
+        gate, entered = threading.Event(), threading.Event()
+        real = planning.export_final_cut
+
+        def slow(*a, **k):
+            entered.set()
+            gate.wait(20)
+            return real(*a, **k)
+
+        monkeypatch.setattr(planning, "export_final_cut", slow)
+        c = world.client
+        first = c.post(f"/api/reels/{REEL}/export/final-cut", json={}).json()
+        assert entered.wait(10)
+        second = c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips"}).json()
+        assert second == {"job_id": first["job_id"], "already_running": True}
+        running = c.get(f"/api/reels/{REEL}/export").json()["job"]
+        assert running["state"] == "running" and running["result"] is None
+        gate.set()
+        assert wait_export(c, first)["state"] == "done"
+
+    def test_nothing_to_export(self, world):
+        storage.save_reel(Reel(id="empty", name="Empty"))
+        with pytest.raises(planning.PlanError, match="nothing to export"):
+            planning.export_final_cut("empty")
+
+    def test_unplugged_after_processing_still_exports(self, world):
+        c = world.client
+        world.plan()
+        settle(world)
+        for cid in world.ids:  # read while the drive was connected (the processing run does this)
+            assert storage.load_project(cid).probe_fp is not None
+        world.unplug()
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={}).json())
+        assert job["state"] == "done", job["error"]
+        assert Path(job["result"]["soundtrack"]).is_file()
+
+    def test_unplugged_before_the_sound_was_decoded_says_what_to_do(self, world):
+        c = world.client
+        planning.build(REEL)  # frame counts read; no sound decoded
+        world.unplug()
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={}).json())
+        assert job["state"] == "error"
+        assert job["error"].startswith("source missing: reconnect the drive")
+        assert not world.exports.exists() or not any(world.exports.rglob("*.fcpxml"))
+        # the clips' own sound needs no decoding: that export still works
+        job = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips"}).json())
+        assert job["state"] == "done", job["error"]
+
+    def test_names(self):
+        f = planning.safe_filename
+        assert f("Vlog 12: İstanbul / Kadıköy?") == "Vlog 12_ İstanbul _ Kadıköy_"
+        assert f("  ..  ") == "kitcut" and f("", "r1") == "r1" and f("a\tb\nc") == "a_b_c"
+        assert len(f("x" * 500)) == 120
+
+
+class TestOlderExportNames:
+    """The older exports download a file named after the video: a name with
+    ı, ş or ğ used to break the answer (header values are Latin-1)."""
+
+    def test_reel_export_with_turkish_letters(self, world):
+        r = world.client.get(f"/api/reels/{REEL}/export/fcpxml")
+        assert r.status_code == 200 and "<fcpxml" in r.text
+        cd = r.headers["content-disposition"]
+        assert 'filename="Deneme__isik___golge.fcpxml"' in cd
+        assert "filename*=UTF-8''" + quote("Deneme__ışık___gölge.fcpxml", safe="") in cd
+
+    def test_clip_export_with_turkish_letters(self, world):
+        p = storage.load_project("clip1")
+        p.name = "İlk çekim ğ"
+        storage.save_project(p)
+        r = world.client.get("/api/projects/clip1/export/fcpxml")
+        assert r.status_code == 200 and "<fcpxml" in r.text
+        cd = r.headers["content-disposition"]
+        assert 'filename="Ilk_cekim_g.fcpxml"' in cd
+        assert "filename*=UTF-8''" + quote("İlk_çekim_ğ.fcpxml", safe="") in cd
+
+
+def _srcs(xml: str) -> list[str]:
+    import re
+    return re.findall(r'src="(file://[^"]+)"', xml)
+
+
+class TestReveal:
+    def test_only_exported_files(self, world, monkeypatch):
+        opened = []
+        monkeypatch.setattr(plan_api.subprocess, "Popen", lambda cmd, **k: opened.append(cmd))
+        monkeypatch.setattr(plan_api.shutil, "which", lambda name: "/usr/bin/xdg-open")
+        monkeypatch.setattr(plan_api.sys, "platform", "linux")
+        c = world.client
+        world.exports.mkdir()
+        f = world.exports / "a.fcpxml"
+        f.write_text("x")
+        assert c.post("/api/reveal", json={"path": str(f)}).json() == {"opened": True, "path": str(f)}
+        assert opened == [["/usr/bin/xdg-open", str(world.exports)]]
+        assert c.post("/api/reveal", json={"path": "/etc/passwd"}).status_code == 400
+        assert c.post("/api/reveal", json={"path": str(world.exports / ".." / "x")}).status_code == 400
+        assert c.post("/api/reveal", json={"path": str(world.exports / "gone.fcpxml")}).status_code == 404
+        monkeypatch.setattr(plan_api.sys, "platform", "darwin")
+        c.post("/api/reveal", json={"path": str(f)})
+        assert opened[-1] == ["open", "-R", str(f)]
+        assert len(opened) == 2

@@ -11,15 +11,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
-import unicodedata
 from typing import Any
-from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-from . import llm, storage
+from . import downloads, llm, storage
 from . import subtitle_store as store
 from .jobs import jobs
 from .subtitle_translate import lang_name
@@ -135,15 +132,6 @@ def edit_cue(reel_id: str, lang: str, cue_id: str, body: CueEdit) -> dict:
     return {"cue": cue, "counts": store.track_counts(data["tracks"][lang])}
 
 
-_TR_ASCII = str.maketrans("çğıöşüÇĞİÖŞÜâîûÂÎÛ", "cgiosuCGIOSUaiuAIU")
-
-
-def _ascii_name(name: str) -> str:
-    plain = unicodedata.normalize("NFKD", name.translate(_TR_ASCII)).encode("ascii", "ignore").decode()
-    plain = re.sub(r"[^A-Za-z0-9._ -]+", "_", plain).strip(" ._")
-    return plain or "subtitles"
-
-
 def _download(reel_id: str, lang: str, fmt: str) -> Response:
     reel = _require_reel(reel_id)
     try:
@@ -151,11 +139,7 @@ def _download(reel_id: str, lang: str, fmt: str) -> Response:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"{exc.args[0]}; build the subtitles first") from None
     filename = f"{reel.name.strip() or 'subtitles'}.{lang}.{fmt}"
-    headers = {
-        # an ASCII fallback for old clients, the real (UTF-8) name for the rest
-        "Content-Disposition": f'attachment; filename="{_ascii_name(filename)}"; '
-        f"filename*=UTF-8''{quote(filename, safe='')}",
-    }
+    headers = downloads.attachment(filename, "subtitles")
     stale = store.out_of_date(reel_id)
     if stale and stale.get("stale"):
         headers["X-Subtitles-Out-Of-Date"] = "1"

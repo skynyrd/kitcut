@@ -62,7 +62,11 @@ def _probe_meta(clip: Project, src: Path) -> tuple[str | None, int | None]:
         clip.nb_frames = ffmpeg_utils.video_frame_count(src)
         clip.probe_fp = fp
         if fp is not None and storage.project_json_path(clip.id).exists():
-            storage.save_project(clip)
+            # stored on the clip as it is on disk now, not on this copy: the
+            # probe took a while, and an edit saved meanwhile must not be undone
+            latest = storage.load_project(clip.id) or clip
+            latest.start_tc, latest.nb_frames, latest.probe_fp = clip.start_tc, clip.nb_frames, fp
+            storage.save_project(latest)
     return clip.start_tc, clip.nb_frames
 
 

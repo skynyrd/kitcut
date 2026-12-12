@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -175,6 +176,15 @@ class Project(BaseModel):
         return hi - lo
 
 
+class PlanSettings(BaseModel):
+    """How the cuts of a reel are made to sound (see `engine/plan.py`)."""
+
+    # pauses left at the cuts: "tight" (short everywhere), "balanced" (tight inside
+    # a sentence, a short natural pause between sentences), "natural" (more air)
+    feel: Literal["tight", "balanced", "natural"] = "balanced"
+    breaths: Literal["remove", "keep"] = "remove"  # breaths in the pauses at cuts
+
+
 class Reel(BaseModel):
     """An ordered collection of clips (Projects) edited and exported together.
 
@@ -193,3 +203,7 @@ class Reel(BaseModel):
     # speech-recognition language last chosen for this reel's processing run
     # (None = auto-detect); the next run without an explicit language uses it
     language: str | None = None
+    plan_settings: PlanSettings = Field(default_factory=PlanSettings)
+    # what the user changed about single cuts after hearing them, by the cut's
+    # key (`engine.plan.Seam.key`): `engine.plan.SeamAdjust` fields
+    seam_adjust: dict[str, dict] = Field(default_factory=dict)

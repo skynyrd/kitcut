@@ -28,7 +28,7 @@ from pydantic import BaseModel
 
 from . import autoclean, llm
 from . import cuts as cutlib
-from . import fcpxml, ffmpeg_utils, peaks, storage, vad
+from . import downloads, fcpxml, ffmpeg_utils, peaks, storage, vad
 from . import ingest, localonly, pipeline, sources, webui
 from .jobs import jobs
 from .models import (
@@ -934,7 +934,7 @@ def export_fcpxml(project_id: str) -> Response:
     return Response(
         content=xml,
         media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{_safe_name(project.name)}.fcpxml"'},
+        headers=downloads.attachment(f"{_safe_name(project.name)}.fcpxml"),
     )
 
 
@@ -957,7 +957,7 @@ def export_reel_fcpxml(reel_id: str, transitions: bool = True) -> Response:
     return Response(
         content=xml,
         media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{_safe_name(reel.name)}.fcpxml"'},
+        headers=downloads.attachment(f"{_safe_name(reel.name)}.fcpxml"),
     )
 
 
@@ -1318,4 +1318,5 @@ async def ws_job(ws: WebSocket, job_id: str) -> None:
 # ---- folder ingest, reel processing pipeline, and the built web UI ----
 app.include_router(ingest.router)
 app.include_router(pipeline.router)
+app.include_router(__import__(f"{__package__}.plan_api", fromlist=["router"]).router)  # the edit plan, its sound, exports
 webui.install(app)  # serves frontend/dist when built (one-server mode)

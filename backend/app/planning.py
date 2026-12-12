@@ -1,0 +1,721 @@
+"""The edit plan of a reel, as the rest of the app uses it.
+
+The planner (`engine/planner.py`) decides where every cut lands and the
+renderer (`engine/render.py`) turns a plan into sound. This module feeds them
+from the reel as it is stored and hands the results on:
+
+* `build(reel_id)`: the plan of the reel's clips in running order, made from
+  the clips as they are now (their cuts and removed words), the reel's
+  settings (`Reel.plan_settings`) and what the user changed about single cuts
+  (`Reel.seam_adjust`). Cheap to repeat: the measurements of every clip's
+  sound and the last plan of every reel stay in memory and are reused while
+  nothing they depend on has changed.
+* `payload(...)`: what the interface needs to play and to review that plan.
+* `ReelSound`: every clip's sound for the renderer, decoded once from the
+  originals and kept (`media/sound/`).
+* `sound_stream(...)`: any byte range of the finished sound as a WAV file,
+  rendered while it is sent, so a preview starts anywhere without waiting for
+  the whole soundtrack.
+
+Times are seconds; "source" seconds are a clip's own time (0 = its first video
+frame), "output" seconds are the finished video's.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import struct
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Iterator
+
+import numpy as np
+
+from . import fcpxml, sources, storage
+from .engine import audio_io, render
+from .engine import cache as feature_cache
+from .engine import plan as P
+from .engine import planner
+from .engine.features import Features
+from .models import PlanSettings, Project, Reel
+
+SOUND_SR = 48000  # Hz: the finished sound
+DRAFT_SR = 16000  # Hz: the analysis sound, used when an original cannot be read
+SOUND_CHANNELS = 2
+STREAM_BITS = 16  # the preview stream: 16-bit PCM (every browser plays it)
+STREAM_BLOCK_S = 2.0  # seconds rendered per piece of the stream
+WAV_HEADER_BYTES = 44
+
+MAX_ADJUST_PAUSE_S = 5.0
+MAX_ADJUST_FRAMES = 600
+
+
+class PlanError(Exception):
+    """The reel cannot be planned, rendered or exported as asked; the message
+    is for the user."""
+
+
+# ---- measurements of each clip's sound, kept in memory -------------------------------
+
+_FEATURES_BUDGET_BYTES = 600 * 2**20  # samples kept; about 2.5 hours of footage
+_features: "OrderedDict[str, tuple[tuple[int, int], Features, np.ndarray]]" = OrderedDict()
+_features_lock = threading.Lock()
+
+
+def clip_features(audio: Path) -> tuple[Features, np.ndarray]:
+    """The measurements and samples of a clip's analysis WAV. The planner
+    remembers what it worked out per measurements object, so handing it the
+    same object again makes the next plan of the reel much cheaper. Halves of
+    a split clip share one WAV and so one entry."""
+    real = audio.resolve()
+    st = real.stat()
+    stamp = (st.st_size, st.st_mtime_ns)
+    key = str(real)
+    with _features_lock:
+        hit = _features.get(key)
+        if hit is not None and hit[0] == stamp:
+            _features.move_to_end(key)
+            return hit[1], hit[2]
+    feats, samples = feature_cache.features_for_path(real)
+    with _features_lock:
+        _features[key] = (stamp, feats, samples)
+        _features.move_to_end(key)
+        total = sum(v[2].nbytes for v in _features.values())
+        while total > _FEATURES_BUDGET_BYTES and len(_features) > 1:
+            _, dropped = _features.popitem(last=False)
+            total -= dropped[2].nbytes
+    return feats, samples
+
+
+# ---- the plan ------------------------------------------------------------------------
+
+
+@dataclass
+class ReelPlan:
+    reel: Reel
+    plan: P.EditPlan
+    tag: str  # changes whenever the plan or the sound it is made from does
+    clips: list[Project]  # the planned clips, in running order
+    grids: dict[str, fcpxml.ClipGrid]  # by clip id
+    skipped: list[dict]  # clips of the reel that are not in the plan: {clip_id, name, reason}
+    adjust: dict[str, P.SeamAdjust]
+
+
+_PLANS_KEPT = 6
+_plans: "OrderedDict[tuple[str, bool], tuple[str, ReelPlan]]" = OrderedDict()
+_build_lock = threading.RLock()  # one plan at a time: the samples of a whole reel are large
+
+
+def clip_grid(p: Project) -> fcpxml.ClipGrid:
+    """The clip's frame grid, as the exports see it (`fcpxml.clip_grid`)."""
+    src = storage.find_source(p.id)
+    if src is not None:
+        return fcpxml.clip_grid(p, src)
+    fd = fcpxml._frame_duration(p.fps or 25.0)
+    return fcpxml.ClipGrid(fd=fd, t0=0, tcfmt="NDF", n_frames=int((p.duration or 0.0) * fd[1] / fd[0]))
+
+
+def plan_params(settings: PlanSettings, *, subframe_audio: bool = True) -> P.PlanParams:
+    return P.PlanParams(feel=P.Feel(settings.feel), breaths=settings.breaths, subframe_audio=subframe_audio)
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
+def _state(reel: Reel) -> str:
+    """Everything a plan depends on, read cheaply: the reel's file, every
+    clip's file and every clip's analysis sound."""
+    h = hashlib.sha1()
+    h.update(repr(_stamp(storage.reel_json_path(reel.id))).encode())
+    for cid in reel.clip_ids:
+        h.update(repr((cid, _stamp(storage.project_json_path(cid)), _stamp(storage.audio_path(cid)))).encode())
+    return h.hexdigest()
+
+
+def _tag(plan: P.EditPlan, clips: list[Project]) -> str:
+    h = hashlib.sha1()
+    for s in plan.segments:
+        h.update(repr((s.clip_id, s.v_in, s.n, s.a_in, s.a_out)).encode())
+    for m in plan.seams:
+        h.update(repr((m.left, m.delta, m.xfade)).encode())
+    h.update(repr((tuple(plan.seq_fd), sorted((k, tuple(v)) for k, v in plan.fds.items()))).encode())
+    for p in clips:
+        h.update(repr((p.id, _stamp(storage.audio_path(p.id)))).encode())
+    return h.hexdigest()[:16]
+
+
+def build(reel_id: str, *, subframe_audio: bool = True, extract: bool = False) -> ReelPlan:
+    """The edit plan of a reel.
+
+    A clip whose sound has not been extracted yet (it has not been processed)
+    cannot be planned and is listed in `skipped`; with `extract` its sound is
+    extracted now instead (an export must not leave clips out), which fails
+    with `sources.SourceError` when its original cannot be read.
+    `subframe_audio=False` puts every sound join exactly on a picture frame
+    (what a Final Cut export of the clips' own sound can express)."""
+    reel = storage.load_reel(reel_id)
+    if reel is None:
+        raise KeyError(reel_id)
+    with _build_lock:
+        key = (reel_id, subframe_audio)
+        state = _state(reel)
+        hit = _plans.get(key)
+        if hit is not None and hit[0] == state and not (extract and hit[1].skipped):
+            _plans.move_to_end(key)
+            return hit[1]
+
+        clips: list[Project] = []
+        inputs: list[planner.ClipInput] = []
+        grids: dict[str, fcpxml.ClipGrid] = {}
+        skipped: list[dict] = []
+        for cid in reel.clip_ids:
+            p = storage.load_project(cid)
+            if p is None:
+                continue
+            audio = storage.audio_path(cid)
+            if not audio.exists():
+                if not extract:
+                    skipped.append({"clip_id": cid, "name": p.name, "reason": "not processed yet"})
+                    continue
+                audio = sources.ensure_audio(cid)
+            try:
+                feats, samples = clip_features(audio)
+            except (audio_io.AudioIOError, OSError) as exc:
+                if extract:
+                    raise PlanError(f"the sound of “{p.name}” cannot be read: {exc}") from exc
+                skipped.append({"clip_id": cid, "name": p.name, "reason": f"its sound cannot be read: {exc}"})
+                continue
+            grid = clip_grid(p)
+            clips.append(p)
+            grids[cid] = grid
+            inputs.append(planner.ClipInput(p, feats, grid.fd, grid.n_frames, samples))
+
+        adjust = {k: P.SeamAdjust.from_dict(v) for k, v in reel.seam_adjust.items()}
+        plan = planner.plan_reel(inputs, plan_params(reel.plan_settings, subframe_audio=subframe_audio),
+                                 adjust=adjust)
+        bad = P.problems(plan.segments, plan.seams, plan.fds, plan.seq_fd, plan.params)
+        if bad:
+            raise PlanError("the edit plan is not sound: " + "; ".join(bad[:3]))
+        out = ReelPlan(reel, plan, _tag(plan, clips), clips, grids, skipped, adjust)
+        # Remembered under the state read before the clips were loaded: an edit
+        # that landed while planning (clips are still being processed, say)
+        # makes the next call plan again. So does reading a clip's frame count
+        # or extracting its sound for the first time, which stores something on
+        # the clip: one more plan, once, rather than a stale one.
+        _plans[key] = (state, out)
+        _plans.move_to_end(key)
+        while len(_plans) > _PLANS_KEPT:
+            _plans.popitem(last=False)
+        return out
+
+
+def forget(reel_id: str | None = None) -> None:
+    """Drop remembered plans (of one reel, or all)."""
+    with _build_lock:
+        for key in [k for k in _plans if reel_id is None or k[0] == reel_id]:
+            del _plans[key]
+
+
+# ---- what the interface needs --------------------------------------------------------
+
+
+def _f(x: Fraction | float) -> float:
+    return round(float(x), 6)
+
+
+def payload(rp: ReelPlan) -> dict:
+    """The plan for the interface.
+
+    `pieces`: what plays, in order: output seconds [out_start, out_end) show
+    source seconds [src_start, src_end) of `clip_id` (the picture; the sound
+    of the reel is one stream, see `sound`). Seconds are rounded to the
+    microsecond; `frames` and `src_frame` are exact.
+    `seams`: every join, with `at` (output seconds of the sound join),
+    `cut_at` (output seconds of the picture cut), what was removed there, how
+    confident the planner is that it sounds natural (`score` 0..1; `review`
+    marks the ones worth hearing) and the user's adjustment, if any.
+    `clips`: where each clip lies in the output."""
+    plan = rp.plan
+    sd = Fraction(*plan.seq_fd)
+    starts: list[Fraction] = []
+    pos = Fraction(0)
+    pieces: list[dict] = []
+    for i, s in enumerate(plan.segments):
+        cd = Fraction(*plan.fds[s.clip_id])
+        starts.append(pos)
+        length = s.n * sd
+        pieces.append({
+            "index": i,
+            "clip_id": s.clip_id,
+            "out_start": _f(pos),
+            "out_end": _f(pos + length),
+            "src_start": _f(s.v_in * cd),
+            "src_end": _f(s.v_in * cd + length),
+            "frames": s.n,          # its length in frames of the video (`frame`)
+            "src_frame": s.v_in,    # its first frame in the clip (frames of the clip, see `clips`)
+        })
+        pos += length
+    total = pos
+
+    times = render.seam_times(plan)
+    seams: list[dict] = []
+    for j, m in enumerate(plan.seams):
+        left, right = plan.segments[m.left], plan.segments[m.left + 1]
+        ad = rp.adjust.get(m.key)
+        seams.append({
+            "index": j,
+            "key": m.key,
+            "kind": m.kind,
+            "left_piece": m.left,
+            "left_clip": left.clip_id,
+            "right_clip": right.clip_id,
+            "at": _f(times[j]),
+            "cut_at": _f(starts[m.left + 1]),
+            "pause": _f(m.pause),
+            "target_pause": _f(m.target_pause),
+            "xfade": _f(m.xfade),
+            "removed_s": _f(m.removed_s),
+            "score": round(float(m.score), 3),
+            "review": bool(m.score < plan.params.review_below),
+            "flags": list(m.flags),
+            "left_text": m.left_text,
+            "right_text": m.right_text,
+            "removed_text": m.removed_text,
+            "adjust": ad.to_dict() if ad is not None and not ad.is_empty() else None,
+        })
+
+    names = {p.id: p.name for p in rp.clips}
+    clips: list[dict] = []
+    for p in rp.clips:
+        mine = [x for x in pieces if x["clip_id"] == p.id]
+        clips.append({
+            "id": p.id,
+            "name": names[p.id],
+            "out_start": mine[0]["out_start"] if mine else None,
+            "out_end": mine[-1]["out_end"] if mine else None,
+            "pieces": len(mine),
+            "frame": list(plan.fds[p.id]) if p.id in plan.fds else None,
+            "source_missing": sources.is_missing(p.id),
+        })
+
+    stats = plan.stats
+    return {
+        "tag": rp.tag,
+        "frame": list(plan.seq_fd),
+        "duration": _f(total),
+        "settings": rp.reel.plan_settings.model_dump(),
+        "pieces": pieces,
+        "seams": seams,
+        "clips": clips,
+        "skipped": rp.skipped,
+        "stats": {
+            "input_s": stats.get("input_s", 0.0),
+            "output_s": stats.get("output_s", 0.0),
+            "removed_s": stats.get("removed_s", 0.0),
+            "cuts": len(seams),
+            "to_review": sum(1 for s in seams if s["review"]),
+            "kinds": stats.get("kinds", {}),
+            "flags": stats.get("flags", {}),
+            "adjusted": sum(1 for s in seams if s["adjust"]),
+            "unused_adjust": stats.get("unused_adjust", []),
+        },
+    }
+
+
+# ---- settings and what the user changed about single cuts ---------------------------
+
+
+def update_settings(reel_id: str, changes: dict) -> Reel:
+    reel = storage.load_reel(reel_id)
+    if reel is None:
+        raise KeyError(reel_id)
+    reel.plan_settings = PlanSettings.model_validate({**reel.plan_settings.model_dump(), **changes})
+    storage.save_reel(reel)
+    return reel
+
+
+def adjust_seam(reel_id: str, key: str, changes: dict | None) -> Reel:
+    """Store (or with `changes=None` forget) the user's adjustment of one cut.
+    `changes` are `engine.plan.SeamAdjust` fields; the ones left out keep
+    their stored value."""
+    reel = storage.load_reel(reel_id)
+    if reel is None:
+        raise KeyError(reel_id)
+    if changes is None:
+        reel.seam_adjust.pop(key, None)
+    else:
+        merged = {**reel.seam_adjust.get(key, {}), **changes}
+        ad = P.SeamAdjust.from_dict(merged)
+        if ad.pause is not None:
+            ad.pause = min(max(0.0, float(ad.pause)), MAX_ADJUST_PAUSE_S)
+        ad.left_frames = max(-MAX_ADJUST_FRAMES, min(MAX_ADJUST_FRAMES, ad.left_frames))
+        ad.right_frames = max(-MAX_ADJUST_FRAMES, min(MAX_ADJUST_FRAMES, ad.right_frames))
+        if ad.breaths not in (None, "keep", "remove"):
+            raise PlanError(f"breaths must be keep or remove, not {ad.breaths!r}")
+        if ad.is_empty():
+            reel.seam_adjust.pop(key, None)
+        else:
+            reel.seam_adjust[key] = ad.to_dict()
+    storage.save_reel(reel)
+    return reel
+
+
+# ---- every clip's sound for the renderer ---------------------------------------------
+
+
+def sound_dir() -> Path:
+    return storage.MEDIA_DIR / "sound"
+
+
+def render_wav_path(source: Path) -> Path:
+    """Where the decoded sound of an original is kept. Named after the
+    original's path, so clips made from the same file (the halves of a split)
+    share it, and it is still found when the original's drive is unplugged."""
+    real = os.path.realpath(source)
+    return sound_dir() / (hashlib.sha1(real.encode("utf-8", "surrogateescape")).hexdigest()[:20] + ".wav")
+
+
+_decode_locks: dict[str, threading.Lock] = {}
+_decode_guard = threading.Lock()
+
+
+def _decode_lock(path: Path) -> threading.Lock:
+    with _decode_guard:
+        return _decode_locks.setdefault(str(path), threading.Lock())
+
+
+def clip_render_wav(p: Project) -> Path | None:
+    """The clip's sound at full quality (48 kHz, the original's channels) as
+    a WAV, decoding it from the original when that has not been done. None
+    when the original has no sound at all. `sources.SourceError` when it
+    cannot be read and was never decoded."""
+    src = storage.find_source(p.id)
+    if src is None:
+        raise sources.SourceError(status_code=404, detail="source not found")
+    dst = render_wav_path(src)
+    with _decode_lock(dst):
+        if not src.exists():
+            if dst.exists():
+                return dst
+            raise sources.SourceMissing(src)
+        if p.audio_rate is None:  # read when the clip was added: no sound stream
+            return None
+        try:
+            return render.ensure_render_wav(src, dst, SOUND_SR)
+        except audio_io.AudioIOError as exc:
+            raise PlanError(f"the sound of “{p.name}” cannot be decoded: {exc}") from exc
+
+
+def full_sound_possible(clips: list[Project]) -> bool:
+    """Every clip's original can be read, or was decoded earlier."""
+    for p in clips:
+        src = storage.find_source(p.id)
+        if src is None or not (src.exists() or render_wav_path(src).exists()):
+            return False
+    return True
+
+
+class ReelSound:
+    """Each clip's sound as the renderer wants it (`render.AudioSource`):
+    stereo at one rate. One-channel sound plays on both channels; of more than
+    two channels the first two are used; a clip without sound is silence.
+
+    `draft=False`: 48 kHz from the originals, decoded on first use.
+    `draft=True`: the 16 kHz analysis sound (for listening while an original's
+    drive is unplugged). Call `close()` (or use `with`)."""
+
+    channels = SOUND_CHANNELS
+
+    def __init__(self, clips: list[Project], *, draft: bool = False):
+        self.draft = draft
+        self.sr = DRAFT_SR if draft else SOUND_SR
+        self._clips = {p.id: p for p in clips}
+        self._readers: dict[str, audio_io.WavReader | None] = {}
+        self._lock = threading.Lock()
+
+    def _reader(self, clip_id: str) -> audio_io.WavReader | None:
+        with self._lock:
+            if clip_id in self._readers:
+                return self._readers[clip_id]
+        path = storage.audio_path(clip_id) if self.draft else clip_render_wav(self._clips[clip_id])
+        reader = None
+        if path is not None:
+            reader = audio_io.WavReader(path)
+            if reader.sr != self.sr:
+                reader.close()
+                raise PlanError(f"sound of clip {clip_id} is at {reader.sr} Hz, not {self.sr} Hz")
+        with self._lock:
+            if clip_id in self._readers:  # another thread was faster
+                if reader is not None:
+                    reader.close()
+                return self._readers[clip_id]
+            self._readers[clip_id] = reader
+        return reader
+
+    def prepare(self, progress=None) -> None:
+        """Decode every clip's sound now (an export does this up front, so that
+        a missing original is reported before anything is written)."""
+        ids = list(self._clips)
+        for i, cid in enumerate(ids):
+            if progress is not None:
+                progress(i / max(1, len(ids)), "decoding the clips' sound")
+            self._reader(cid)
+
+    def read(self, clip_id: str, start_s: float, end_s: float) -> np.ndarray:
+        start, stop = int(round(start_s * self.sr)), int(round(end_s * self.sr))
+        if stop < start:
+            raise ValueError(f"end before start: [{start_s}, {end_s})")
+        reader = self._reader(clip_id)
+        if reader is None:
+            return np.zeros((stop - start, self.channels), dtype=np.float32)
+        x = reader.read(start, stop)
+        if x.shape[1] == 1:
+            return np.repeat(x, self.channels, axis=1)
+        return np.ascontiguousarray(x[:, : self.channels])
+
+    def close(self) -> None:
+        with self._lock:
+            readers, self._readers = self._readers, {}
+        for r in readers.values():
+            if r is not None:
+                r.close()
+
+    def __enter__(self) -> "ReelSound":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+def open_sound(rp: ReelPlan, *, draft: bool | None = None) -> ReelSound:
+    """The reel's sound source: full quality when every original can be read
+    (or was decoded before), else the analysis sound."""
+    if draft is None:
+        draft = not full_sound_possible(rp.clips)
+    return ReelSound(rp.clips, draft=draft)
+
+
+# ---- the finished sound as a byte stream ---------------------------------------------
+
+
+def sound_frames(plan: P.EditPlan, sr: int) -> int:
+    """Length of the finished sound in sample frames (as the renderer makes it)."""
+    num, den = plan.seq_fd
+    total = Fraction(sum(s.n for s in plan.segments) * num, den)
+    return int(round(total * sr))
+
+
+def wav_header(frames: int, sr: int, channels: int, bits: int = STREAM_BITS) -> bytes:
+    block = channels * bits // 8
+    data = min(frames * block, 0xFFFFFFFF - 36)
+    return (b"RIFF" + struct.pack("<I", 36 + data) + b"WAVE"
+            + b"fmt " + struct.pack("<IHHIIHH", 16, 1, channels, sr, sr * block, block, bits)
+            + b"data" + struct.pack("<I", data))
+
+
+def sound_size(plan: P.EditPlan, sr: int, channels: int = SOUND_CHANNELS) -> int:
+    """Bytes of the finished sound as a 16-bit WAV file."""
+    return WAV_HEADER_BYTES + sound_frames(plan, sr) * channels * (STREAM_BITS // 8)
+
+
+def _pcm16(y: np.ndarray) -> bytes:
+    return np.clip(np.rint(y * 32768.0), -32768, 32767).astype("<i2").tobytes()
+
+
+def sound_stream(plan: P.EditPlan, sound: ReelSound, start: int, stop: int) -> Iterator[bytes]:
+    """Bytes [start, stop) of the finished sound as a 16-bit WAV file,
+    rendered as they are asked for. Closes `sound` when done or abandoned."""
+    try:
+        sr, ch = sound.sr, sound.channels
+        frames = sound_frames(plan, sr)
+        block = ch * (STREAM_BITS // 8)
+        if start < WAV_HEADER_BYTES:
+            head = wav_header(frames, sr, ch)
+            yield head[start: min(stop, WAV_HEADER_BYTES)]
+        a = max(start, WAV_HEADER_BYTES) - WAV_HEADER_BYTES  # data bytes [a, b)
+        b = max(stop, WAV_HEADER_BYTES) - WAV_HEADER_BYTES
+        if b <= a:
+            return
+        step = max(1, int(round(STREAM_BLOCK_S * sr)))
+        k = a // block
+        k_end = -(-b // block)  # first frame not needed
+        while k < k_end:
+            k1 = min(k + step, k_end)
+            raw = _pcm16(render.render(plan, sound, t0=k / sr, t1=k1 / sr))
+            lo = max(a - k * block, 0)
+            hi = min(b - k * block, len(raw))
+            yield raw[lo:hi]
+            k = k1
+    finally:
+        sound.close()
+
+
+def parse_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """A `Range: bytes=...` header as [start, stop). None when there is no
+    header or it is not one well-formed range (the whole file is sent then, as
+    HTTP allows); ValueError when the range lies outside the file."""
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", (header or "").strip())
+    if m is None or m.group(1) == m.group(2) == "":
+        return None
+    first, last = m.groups()
+    if first == "":  # the last N bytes
+        if int(last) == 0:
+            raise ValueError(f"range {header!r} is empty")
+        return max(0, size - int(last)), size
+    start = int(first)
+    if last != "" and int(last) < start:
+        return None
+    if start >= size:
+        raise ValueError(f"range {header!r} outside 0-{size - 1}")
+    return start, size if last == "" else min(int(last) + 1, size)
+
+
+# ---- warming up: decode the clips' sound before the preview needs it ----------------
+
+_warming: dict[str, threading.Thread] = {}  # by reel id
+_warming_guard = threading.Lock()
+
+
+def warm_sound(rp: ReelPlan) -> threading.Thread | None:
+    """Decode, in the background and one clip at a time, the full-quality sound
+    of every planned clip that has not been decoded yet, so that playing the
+    preview does not have to wait for it at each clip. Returns the thread that
+    does it (None: one is running for this reel already, or nothing to do)."""
+    todo = []
+    for p in rp.clips:
+        src = storage.find_source(p.id)
+        if src is not None and src.exists() and p.audio_rate is not None and not render_wav_path(src).exists():
+            todo.append(p)
+    if not todo:
+        return None
+    reel_id = rp.reel.id
+
+    def run() -> None:
+        try:
+            for p in todo:
+                try:
+                    clip_render_wav(p)
+                except Exception as exc:  # noqa: BLE001 - best effort; the preview reports it when it gets there
+                    print(f"decoding the sound of {p.id} failed: {exc}")
+        finally:
+            with _warming_guard:
+                _warming.pop(reel_id, None)
+
+    with _warming_guard:
+        if reel_id in _warming:
+            return None
+        thread = threading.Thread(target=run, name=f"sound-{reel_id}", daemon=True)
+        _warming[reel_id] = thread
+    thread.start()
+    return thread
+
+
+# ---- export ---------------------------------------------------------------------------
+
+
+def export_root() -> Path:
+    """Where exports are written: `KITCUT_EXPORT_DIR`, else `~/Movies/kitcut`."""
+    return Path(os.environ.get("KITCUT_EXPORT_DIR") or Path.home() / "Movies" / "kitcut")
+
+
+def safe_filename(name: str, fallback: str = "kitcut") -> str:
+    """A file or folder name made of `name`: letters of any language stay,
+    path separators and characters a file system may refuse do not."""
+    cleaned = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32) else c for c in name).strip(" .")
+    return cleaned[:120] or fallback
+
+
+def export_folder(reel: Reel) -> Path:
+    return export_root() / safe_filename(reel.name, reel.id)
+
+
+def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool = True,
+                     progress=None) -> dict:
+    """Write the reel as a Final Cut project into its export folder.
+
+    sound="rendered": the finished soundtrack is rendered next to the project
+    and the project plays it, piece by piece under the picture (exactly what
+    the preview plays). sound="clips": every piece plays its own clip's sound
+    with short fades at the cuts (stays editable in Final Cut; the cuts sit on
+    picture frames). Returns where the files are and what could not be
+    exported exactly as planned."""
+    from . import fcpxml_plan  # here: it imports the older exporter, which this module is imported by
+
+    if sound not in fcpxml_plan.AUDIO_MODES:
+        raise PlanError(f"unknown sound mode {sound!r}")
+
+    def step(fraction: float, message: str) -> None:
+        if progress is not None:
+            progress(fraction, message)
+
+    step(0.02, "planning the cuts")
+    rp = build(reel_id, subframe_audio=(sound == "rendered"), extract=True)
+    if not rp.plan.segments:
+        raise PlanError("there is nothing to export: the video has no clips, or everything is cut")
+    pairs: list[tuple[Project, Path]] = []
+    for p in rp.clips:
+        src = storage.find_source(p.id)
+        if src is None:
+            raise PlanError(f"“{p.name}” has no source file")
+        sources.check_exportable(p, src)
+        pairs.append((p, src))
+
+    folder = export_folder(rp.reel)
+    base = safe_filename(rp.reel.name, rp.reel.id)
+    soundtrack: Path | None = None
+    sound_info: dict | None = None
+    if sound == "rendered":
+        with ReelSound(rp.clips, draft=False) as snd:
+            # first, so that an original that cannot be read is reported before
+            # anything is written
+            snd.prepare(lambda f, m: step(0.05 + 0.45 * f, m))
+            step(0.5, "rendering the soundtrack")
+            folder.mkdir(parents=True, exist_ok=True)
+            # the tag in the name: a Final Cut project made from an earlier
+            # export keeps pointing at the sound it was made with
+            soundtrack = folder / f"{base} sound {rp.tag[:8]}.wav"
+            tmp = soundtrack.with_name(f".{soundtrack.name}.part")
+            try:
+                sound_info = render.render_to_wav(rp.plan, snd, tmp)
+                os.replace(tmp, soundtrack)
+            finally:
+                tmp.unlink(missing_ok=True)
+    step(0.9, "writing the Final Cut project")
+    options = fcpxml_plan.ExportOptions(audio=sound, fades=True, split_edits=False, transitions=transitions)
+    try:
+        result = fcpxml_plan.export_reel_from_plan(rp.reel, pairs, rp.plan, options, soundtrack=soundtrack)
+    except ValueError as exc:
+        raise PlanError(str(exc)) from exc
+    folder.mkdir(parents=True, exist_ok=True)
+    xml_path = folder / f"{base}.fcpxml"
+    tmp = xml_path.with_name(f".{xml_path.name}.part")
+    try:
+        tmp.write_text(result.xml, encoding="utf-8")
+        os.replace(tmp, xml_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    step(1.0, "done")
+    return {
+        "folder": str(folder),
+        "fcpxml": str(xml_path),
+        "soundtrack": str(soundtrack) if soundtrack is not None else None,
+        "sound": sound,
+        "transitions": transitions,
+        "duration": _f(Fraction(sum(s.n for s in rp.plan.segments)) * Fraction(*rp.plan.seq_fd)),
+        "cuts": len(rp.plan.seams),
+        "peak_db": None if sound_info is None or sound_info["peak_db"] == float("-inf")
+        else round(sound_info["peak_db"], 1),
+        "clipped": 0 if sound_info is None else sound_info["clipped"],
+        "warnings": [{"code": w.code, "message": w.message} for w in result.warnings],
+        "tag": rp.tag,
+    }
