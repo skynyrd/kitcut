@@ -1,0 +1,533 @@
+"""autoclean: transcript building, chunking, validation, lexicon, analysis,
+apply/reject, and the /autoclean endpoints. Storage lives in a temp dir and
+Claude is a stub executable (tests/stub_claude.py)."""
+
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import autoclean, llm, storage
+from app.main import app
+from app.models import Project, Reel, Segment, Word
+from tests import stub_claude
+
+
+@pytest.fixture
+def media(tmp_path, monkeypatch):
+    monkeypatch.setattr(storage, "MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr(storage, "REELS_DIR", tmp_path / "media" / "reels")
+    return tmp_path / "media"
+
+
+@pytest.fixture
+def stub(tmp_path, monkeypatch):
+    stub_claude.clean_env(monkeypatch)
+    exe = stub_claude.install(tmp_path)
+    monkeypatch.setenv("KITCUT_CLAUDE_BIN", str(exe))
+    monkeypatch.setenv("KITCUT_STUB_MODE", "ok")
+    monkeypatch.setenv("KITCUT_STUB_RECORD", str(tmp_path / "calls.jsonl"))
+    monkeypatch.setattr(llm, "_status_cache", None)
+    return tmp_path / "calls.jsonl"
+
+
+@pytest.fixture
+def no_llm(monkeypatch):
+    stub_claude.clean_env(monkeypatch)
+    monkeypatch.setenv("KITCUT_LLM", "off")
+    monkeypatch.setattr(llm, "_status_cache", None)
+
+
+def seg(sid, *words):
+    """words: (text, start, end[, removed])"""
+    ws = [Word(text=" " + w[0], start=w[1], end=w[2], removed=bool(w[3:] and w[3]))
+          for w in words]
+    return Segment(id=sid, start=ws[0].start, end=ws[-1].end,
+                   text="".join(w.text for w in ws).strip(), words=ws)
+
+
+def flow(text, t0=0.0, step=0.3, sid=0):
+    """A segment of evenly spaced words (0.25 s each, 0.05 s gaps)."""
+    words = [(w, round(t0 + i * step, 3), round(t0 + i * step + 0.25, 3))
+             for i, w in enumerate(text.split())]
+    return seg(sid, *words)
+
+
+def make_reel(reel_id, clips):
+    for p in clips:
+        storage.save_project(p)
+    storage.save_reel(Reel(id=reel_id, name="r", clip_ids=[p.id for p in clips]))
+
+
+# ---- transcript & index mapping ------------------------------------------------------
+
+
+class TestTranscript:
+    def test_global_indices_map_back_to_segment_word_pairs(self):
+        a = Project(id="a", name="a", source_filename="s", duration=20, segments=[
+            seg(0, ("bir", 0.0, 0.2), ("iki", 0.3, 0.5, True), ("üç", 0.6, 0.8)),
+            seg(1, ("dört", 1.0, 1.2), ("beş", 1.3, 1.5)),
+        ])
+        b = Project(id="b", name="b", source_filename="s", duration=20, segments=[
+            seg(5, ("altı", 0.0, 0.2), ("yedi", 0.3, 0.5)),
+        ])
+        t = autoclean.build_transcript([a, b])
+        assert t.n_clips == 2
+        assert [w.text.strip() for w in t.live] == ["bir", "üç", "dört", "beş", "altı", "yedi"]
+        assert [(w.clip_id, w.seg_id, w.word_idx) for w in t.live] == [
+            ("a", 0, 0), ("a", 0, 2), ("a", 1, 0), ("a", 1, 1), ("b", 5, 0), ("b", 5, 1),
+        ]
+        assert [w.gidx for w in t.live] == list(range(6))
+        removed = [w for w in t.clips[0].words if w.removed]
+        assert len(removed) == 1 and removed[0].gidx == -1 and removed[0].word_idx == 1
+        assert [w.clip_pos for w in t.live] == [0, 0, 0, 0, 1, 1]
+
+    def test_split_clip_windows_assign_words_by_midpoint(self):
+        segments = [seg(0, ("sol", 1.0, 2.0), ("orta", 9.5, 10.5), ("sağ", 15.0, 16.0))]
+        left = Project(id="L", name="L", source_filename="s", duration=40,
+                       src_out=10.0, segments=segments)
+        right = Project(id="R", name="R", source_filename="s", duration=40,
+                        src_in=10.0, segments=[s.model_copy(deep=True) for s in segments])
+        t = autoclean.build_transcript([left, right])
+        assert [w.text.strip() for w in t.clips[0].words] == ["sol"]
+        # midpoint 10.0 is not < src_out → belongs to the right half (merge's rule)
+        assert [w.text.strip() for w in t.clips[1].words] == ["orta", "sağ"]
+        assert [(w.clip_id, w.word_idx) for w in t.live] == [("L", 0), ("R", 1), ("R", 2)]
+
+    def test_numbered_lines_pauses_and_removed_words(self):
+        p = Project(id="a", name="a", source_filename="s", duration=20, segments=[
+            seg(0, ("Bugün", 0.0, 0.3), ("size", 0.35, 0.6),  # 0.05 gap: no marker
+                ("x", 0.6, 0.7, True), ("y", 0.75, 0.8, True),  # already cut
+                ("bugün", 1.5, 1.8),  # 0.7 s pause before it
+                ("sizlere", 1.8, 2.09), ("yeni", 2.38, 2.5)),  # 0.29 s: no marker
+        ])
+        t = autoclean.build_transcript([p])
+        lines = autoclean.numbered_lines(t.clips[0].words)
+        assert lines == [
+            "[0]Bugün [1]size (already cut)",
+            "(pause 0.7s)",
+            "[2]bugün [3]sizlere [4]yeni",
+        ]
+
+    def test_render_chunk_headers_and_readonly_context(self):
+        a = Project(id="a", name="a", source_filename="s", duration=20,
+                    segments=[flow("bir iki üç dört")])
+        b = Project(id="b", name="b", source_filename="s", duration=20,
+                    segments=[flow("beş altı yedi")])
+        t = autoclean.build_transcript([a, b])
+        chunks = autoclean.make_chunks(t, max_words=4, context_words=2)
+        assert len(chunks) == 2
+        first = autoclean.render_chunk(chunks[0], t.n_clips)
+        second = autoclean.render_chunk(chunks[1], t.n_clips)
+        assert "### Clip 1 of 2" in first and "[3]dört" in first
+        assert "READ-ONLY CONTEXT: the start of the next clip" in first
+        assert "beş altı" in first and "[4]" not in first  # context has no indices
+        assert "READ-ONLY CONTEXT: the end of the previous clip" in second
+        assert "üç dört" in second and "[2]" not in second
+        assert "### Clip 2 of 2" in second and "[4]beş" in second
+
+
+# ---- chunking -------------------------------------------------------------------------
+
+
+class TestChunking:
+    def _reel(self, sizes):
+        clips = [
+            Project(id=f"c{i}", name="c", source_filename="s", duration=999,
+                    segments=[flow(" ".join(f"w{i}_{k}" for k in range(n)))])
+            for i, n in enumerate(sizes)
+        ]
+        return autoclean.build_transcript(clips)
+
+    def test_splits_at_clip_boundaries(self):
+        t = self._reel([30, 30, 30, 30])
+        chunks = autoclean.make_chunks(t, max_words=70, context_words=5)
+        assert [[p.clip_pos for p in c.pieces] for c in chunks] == [[0, 1], [2, 3]]
+        assert (chunks[0].lo, chunks[0].hi) == (0, 59)
+        assert (chunks[1].lo, chunks[1].hi) == (60, 119)
+        assert [w.gidx for w in chunks[1].before] == list(range(55, 60))
+        assert [w.gidx for w in chunks[0].after] == list(range(60, 65))
+        assert chunks[0].before == [] and chunks[1].after == []
+
+    def test_every_live_word_in_exactly_one_chunk(self):
+        t = self._reel([10, 120, 5, 40])
+        chunks = autoclean.make_chunks(t, max_words=50, context_words=5)
+        seen = [w.gidx for c in chunks for p in c.pieces for w in p.live]
+        assert seen == list(range(len(t.live)))
+        assert all(c.n_live <= 50 for c in chunks)
+        # the 120-word clip was split into continued pieces of one clip
+        pieces_of_1 = [p for c in chunks for p in c.pieces if p.clip_pos == 1]
+        assert len(pieces_of_1) >= 3
+        assert [p.continued for p in pieces_of_1] == [False] + [True] * (len(pieces_of_1) - 1)
+
+    def test_long_clip_split_prefers_a_pause(self):
+        # 20 words, a 2 s pause before word 13 (inside the last 30% of a 16-word piece)
+        words = [(f"w{k}", k * 0.3 + (2.0 if k >= 13 else 0.0),
+                  k * 0.3 + (2.0 if k >= 13 else 0.0) + 0.25) for k in range(20)]
+        p = Project(id="c", name="c", source_filename="s", duration=99,
+                    segments=[seg(0, *words)])
+        t = autoclean.build_transcript([p])
+        pieces = autoclean._split_long(t.clips[0].words, 16)
+        assert [len(x) for x in pieces] == [13, 7]
+        assert autoclean._split_long(t.clips[0].words, 20) == [t.clips[0].words]
+
+
+# ---- validation & merging ---------------------------------------------------------------
+
+
+class TestValidation:
+    def test_strict_checks(self):
+        data = {"removals": [
+            {"start": 12, "end": 13, "kind": "retake", "confidence": 0.9, "note": "ok"},
+            {"start": 14.0, "end": 14.0, "kind": "filler", "confidence": 1.4, "note": "x"},
+            {"start": 9, "end": 12, "kind": "retake", "confidence": 0.9, "note": "out"},
+            {"start": 15, "end": 21, "kind": "retake", "confidence": 0.9, "note": "out"},
+            {"start": 16, "end": 15, "kind": "retake", "confidence": 0.9, "note": "rev"},
+            {"start": 16, "end": 16, "kind": "joke", "confidence": 0.9, "note": "k"},
+            {"start": 16, "end": 16, "kind": "filler", "confidence": "high", "note": "c"},
+            {"start": "a", "end": 16, "kind": "filler", "confidence": 0.5, "note": "c"},
+            {"start": True, "end": 16, "kind": "filler", "confidence": 0.5, "note": "c"},
+            "nonsense",
+        ]}
+        ok, bad = autoclean.validate_removals(data, 10, 20)
+        assert [(r.start, r.end, r.kind, r.confidence) for r in ok] == [
+            (12, 13, "retake", 0.9), (14, 14, "filler", 1.0),
+        ]
+        assert len(bad) == 8
+        assert autoclean.validate_removals({"nope": 1}, 0, 5) == ([], ["answer had no 'removals' list"])
+        assert autoclean.validate_removals(None, 0, 5)[0] == []
+
+    def test_merge_overlaps(self):
+        R = autoclean.Range
+        merged = autoclean.merge_ranges([
+            R(10, 20, "retake", 0.8, "take", "claude"),
+            R(15, 15, "filler", 0.95, "ııı", "lexicon"),
+            R(30, 30, "filler", 0.7, "ee", "claude"),
+            R(30, 30, "filler", 0.9, "ee", "lexicon"),
+            R(31, 32, "false_start", 0.6, "x", "claude"),
+            R(40, 44, "retake", 0.7, "a", "claude"),
+            R(43, 50, "retake", 0.9, "b", "claude"),
+        ])
+        got = [(r.start, r.end, r.kind, r.confidence, r.source) for r in merged]
+        assert got == [
+            (10, 20, "retake", 0.8, "claude+lexicon"),  # container decides
+            (30, 30, "filler", 0.9, "claude+lexicon"),  # same span: agreement → max
+            (31, 32, "false_start", 0.6, "claude"),  # adjacent, not overlapping
+            (40, 50, "retake", 0.9, "claude"),  # partial overlap → union
+        ]
+
+    def test_suggestions_split_at_clip_boundary_and_map_back(self):
+        a = Project(id="a", name="a", source_filename="s", duration=20,
+                    segments=[flow("bir iki üç dört", sid=3)])
+        b = Project(id="b", name="b", source_filename="s", duration=20,
+                    segments=[flow("üç dört beş altı", sid=7)])
+        t = autoclean.build_transcript([a, b])
+        sugg = autoclean.to_suggestions(
+            [autoclean.Range(2, 5, "retake", 0.9, "cross", "claude")], t, context=2
+        )
+        assert [(s["clip_id"], s["words"], s["text"]) for s in sugg] == [
+            ("a", [[3, 2], [3, 3]], "üç dört"),
+            ("b", [[7, 0], [7, 1]], "üç dört"),
+        ]
+        assert sugg[0]["before"] == "bir iki" and sugg[0]["after"] == ""
+        assert sugg[1]["before"] == "" and sugg[1]["after"] == "beş altı"
+        assert all(s["status"] == "suggested" and not s["flagged"] for s in sugg)
+        again = autoclean.to_suggestions(
+            [autoclean.Range(2, 5, "retake", 0.5, "other note", "claude")], t
+        )
+        assert [s["id"] for s in again] == [s["id"] for s in sugg]  # stable ids
+
+    def test_over_removal_is_flagged(self):
+        a = Project(id="a", name="a", source_filename="s", duration=20,
+                    segments=[flow("bir iki üç dört beş")])
+        b = Project(id="b", name="b", source_filename="s", duration=20,
+                    segments=[flow("altı yedi sekiz dokuz on")])
+        t = autoclean.build_transcript([a, b])
+        R = autoclean.Range
+        sugg = autoclean.to_suggestions(
+            [R(0, 3, "retake", 0.9, "", "claude"), R(5, 5, "filler", 0.9, "", "claude")], t
+        )
+        stats = autoclean.flag_over_removal(sugg, t)
+        assert [s["fraction"] for s in stats] == [0.8, 0.2]
+        assert [s["flagged"] for s in sugg] == [True, False]
+        assert "80%" in sugg[0]["flag_reason"]
+
+
+# ---- deterministic pre-pass ---------------------------------------------------------------
+
+
+class TestLexicon:
+    @pytest.mark.parametrize("text,expected", [
+        ("ııı", (0.9, True)), ("Iıı,", (0.9, True)), ("Eee...", (0.85, True)),
+        ("ee", (0.7, False)), ("hmm", (0.85, True)), ("Hım", (0.8, True)),
+        ("öööh", (0.85, True)), ("um,", (0.85, True)), ("uh", (0.85, True)),
+        ("erm", (0.8, True)), ("mmm", (0.6, False)),
+        ("II", None), ("I", None), ("him", None), ("şey", None), ("e", None),
+        ("bugün", None), ("hem", None), ("eh", None), ("...", None),
+    ])
+    def test_filler_lexicon(self, text, expected):
+        assert autoclean.filler_hit(text) == expected
+
+    def _hits(self, text, pauses=()):
+        words = []
+        t = 0.0
+        for i, w in enumerate(text.split()):
+            if i in pauses:
+                t += 0.8
+            words.append((w, round(t, 3), round(t + 0.25, 3)))
+            t += 0.3
+        p = Project(id="a", name="a", source_filename="s", duration=99,
+                    segments=[seg(0, *words)])
+        t_ = autoclean.build_transcript([p])
+        return [(r.start, r.end, r.kind, r.confidence) for r in autoclean.lexicon_pass(t_)]
+
+    def test_repeats_and_fillers(self):
+        assert self._hits("ben ben gittim") == [(0, 0, "false_start", 0.75)]
+        assert self._hits("bu bu bu kamera") == [(0, 1, "false_start", 0.75)]
+        assert self._hits("kamera kamera güzel") == [(0, 0, "false_start", 0.55)]
+        # a pause between the repeats is restart evidence
+        assert self._hits("kamera kamera güzel", pauses=(1,)) == [(0, 0, "false_start", 0.7)]
+        # deliberate reduplication / emphasis, sentence ends and numbers are not stumbles
+        assert self._hits("çok çok güzel yavaş yavaş") == []
+        assert self._hits("otomatik netleme. Netleme hızlı") == []
+        assert self._hits("2 2") == []
+        assert self._hits("ve ııı açıkçası") == [(1, 1, "filler", 0.9)]
+        # a repeated filler is reported as fillers only
+        assert self._hits("eee eee") == [(0, 0, "filler", 0.85), (1, 1, "filler", 0.85)]
+
+    def test_repeat_across_an_already_cut_word(self):
+        p = Project(id="a", name="a", source_filename="s", duration=9, segments=[
+            seg(0, ("ben", 0.0, 0.2), ("şey", 0.3, 0.5, True), ("Ben", 0.6, 0.8),
+                ("gittim", 0.9, 1.1)),
+        ])
+        hits = autoclean.lexicon_pass(autoclean.build_transcript([p]))
+        assert [(r.start, r.end) for r in hits] == [(0, 0)]
+
+
+# ---- analysis, apply, reject ------------------------------------------------------------------
+
+
+def _demo_reel(reel_id="r1"):
+    a = Project(id=f"{reel_id}_a", name="A", source_filename="s", duration=30, segments=[
+        flow("Merhaba arkadaşlar tekrar ııı bugün kamera", sid=0),
+        flow("anlatacağım ben ben aldım", t0=5.0, sid=1),
+    ])
+    b = Project(id=f"{reel_id}_b", name="B", source_filename="s", duration=30, segments=[
+        flow("Sonra tekrar görüşürüz", sid=4),
+    ])
+    a.segments[0].words[1].removed = True  # "arkadaşlar" already cut
+    make_reel(reel_id, [a, b])
+    return a, b
+
+
+class TestAnalyze:
+    def test_lexicon_only_when_claude_is_off(self, media, no_llm):
+        _demo_reel()
+        summary = autoclean.analyze_reel("r1")
+        res = autoclean.load_result("r1")
+        assert summary["engine"] == "lexicon" and res["engine"] == "lexicon"
+        assert res["llm"]["used"] is False
+        assert "KITCUT_LLM=off" in res["llm"]["error"]
+        assert any("Claude was not used" in w for w in res["warnings"])
+        assert [s["text"] for s in res["suggestions"]] == ["ııı", "ben"]
+        assert autoclean.result_path("r1").name == "r1.autoclean.json"
+        # the sidecar never parses as a reel
+        assert [r.id for r in storage.list_reels()] == ["r1"]
+
+    def test_with_claude_stub_merges_model_and_lexicon(self, media, stub, monkeypatch):
+        _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_REMOVE", "tekrar,ııı")
+        events = []
+        autoclean.analyze_reel("r1", progress=lambda v, m="": events.append(v))
+        res = autoclean.load_result("r1")
+        assert res["engine"] == "claude" and res["llm"]["used"] is True
+        assert res["llm"]["chunks"] == 1 and res["llm"]["chunks_ok"] == 1
+        assert res["llm"]["models"] == ["stub-model"]
+        got = {(s["clip_id"], s["text"]): s for s in res["suggestions"]}
+        assert set(got) == {("r1_a", "tekrar"), ("r1_a", "ııı"), ("r1_b", "tekrar")}
+        assert got[("r1_a", "ııı")]["source"] == "claude+lexicon"
+        # the weak "ben ben" hit was seen by the model and not confirmed → dropped
+        assert ("r1_a", "ben") not in got
+        assert got[("r1_a", "tekrar")]["words"] == [[0, 2]]
+        assert got[("r1_b", "tekrar")]["words"] == [[4, 1]]
+        assert events[-1] == 1.0
+        # the model saw the already-cut word only as a marker, never with an index
+        (call,) = [json.loads(x) for x in stub.read_text().splitlines()]
+        assert "(already cut)" in call["stdin"] and "arkadaşlar" not in call["stdin"]
+        assert "### Clip 2 of 2" in call["stdin"]
+
+    def test_claude_unavailable_falls_back(self, media, stub, monkeypatch):
+        _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_MODE", "is_error0")
+        autoclean.analyze_reel("r1")
+        res = autoclean.load_result("r1")
+        assert res["engine"] == "lexicon"
+        assert "not signed in" in res["llm"]["error"]
+        assert [s["text"] for s in res["suggestions"]] == ["ııı", "ben"]
+
+    def test_failed_chunk_is_reported(self, media, stub, monkeypatch):
+        _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_MODE", "garbage")
+        autoclean.analyze_reel("r1")
+        res = autoclean.load_result("r1")
+        assert res["llm"]["chunks_failed"] == 1 and res["engine"] == "lexicon"
+        assert "could not read" in res["llm"]["errors"][0]
+
+    def test_invalid_model_items_are_dropped(self, media, stub, monkeypatch):
+        _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_OUTPUT", json.dumps({"removals": [
+            {"start": 0, "end": 0, "kind": "filler", "confidence": 0.9, "note": "ok"},
+            {"start": 500, "end": 501, "kind": "retake", "confidence": 0.9, "note": "bad"},
+        ]}))
+        autoclean.analyze_reel("r1")
+        res = autoclean.load_result("r1")
+        assert res["llm"]["rejected_items"] == ["part 1: range 500-501 outside 0-11"]
+        assert "Merhaba" in [s["text"] for s in res["suggestions"]]
+
+    def test_cancel(self, media, no_llm):
+        _demo_reel()
+        with pytest.raises(autoclean.Cancelled):
+            autoclean.analyze_reel("r1", is_cancelled=lambda: True)
+        assert autoclean.load_result("r1") is None
+
+    def test_rejected_status_survives_reanalysis(self, media, no_llm):
+        _demo_reel()
+        autoclean.analyze_reel("r1")
+        first = autoclean.load_result("r1")["suggestions"][0]
+        autoclean.reject_suggestions("r1", [first["id"]])
+        autoclean.analyze_reel("r1")
+        again = {s["id"]: s["status"] for s in autoclean.load_result("r1")["suggestions"]}
+        assert again[first["id"]] == "rejected"
+
+
+class TestApply:
+    def test_apply_adds_to_removed_set_and_never_unremoves(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        sugg = {s["text"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        out = autoclean.apply_suggestions("r1", [sugg["ııı"]["id"], "ac_unknown"])
+        assert out == {"applied": [sugg["ııı"]["id"]], "skipped": [], "unknown": ["ac_unknown"]}
+        p = storage.load_project(a.id)
+        flags = [w.removed for w in p.segments[0].words]
+        assert flags == [False, True, False, True, False, False]  # earlier cut kept
+        res = autoclean.load_result("r1")
+        status = {s["text"]: s["status"] for s in res["suggestions"]}
+        assert status == {"ııı": "applied", "ben": "suggested"}
+        # applying again is reported, not repeated
+        again = autoclean.apply_suggestions("r1", [sugg["ııı"]["id"]])
+        assert again["applied"] == [] and again["skipped"][0]["reason"] == "already applied"
+
+    def test_apply_all_respects_confidence_and_flags(self, media, no_llm):
+        _demo_reel()
+        autoclean.analyze_reel("r1")
+        out = autoclean.apply_suggestions("r1", "all", min_confidence=0.8)
+        res = autoclean.load_result("r1")
+        by_text = {s["text"]: s for s in res["suggestions"]}
+        assert out["applied"] == [by_text["ııı"]["id"]]  # "ben" (0.75) is below 0.8
+        # a flagged suggestion is not part of "all"
+        res["suggestions"][1]["flagged"] = True
+        autoclean.save_result("r1", res)
+        assert autoclean.apply_suggestions("r1", "all", min_confidence=0.0)["applied"] == []
+
+    def test_stale_suggestion_is_skipped(self, media, no_llm):
+        a, _ = _demo_reel()
+        autoclean.analyze_reel("r1")
+        sid = next(s["id"] for s in autoclean.load_result("r1")["suggestions"] if s["text"] == "ııı")
+        p = storage.load_project(a.id)
+        p.segments[0].words[3].text = " eğer"  # re-edited since the analysis
+        storage.save_project(p)
+        out = autoclean.apply_suggestions("r1", [sid])
+        assert out["applied"] == [] and "changed" in out["skipped"][0]["reason"]
+        assert storage.load_project(a.id).segments[0].words[3].removed is False
+
+    def test_reject(self, media, no_llm):
+        _demo_reel()
+        autoclean.analyze_reel("r1")
+        autoclean.apply_suggestions("r1", "all", min_confidence=0.85)
+        out = autoclean.reject_suggestions("r1", "all")
+        statuses = sorted(s["status"] for s in autoclean.load_result("r1")["suggestions"])
+        assert statuses == ["applied", "rejected"]  # applied stays applied
+        assert len(out["rejected"]) == 1
+
+
+# ---- endpoints ----------------------------------------------------------------------------------
+
+
+def _wait_job(client, job_id, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snap = client.get(f"/api/jobs/{job_id}").json()
+        if snap["state"] in ("done", "error"):
+            return snap
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+class TestEndpoints:
+    def test_full_flow(self, media, stub, monkeypatch):
+        a, b = _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_REMOVE", "tekrar")
+        with TestClient(app) as client:
+            r = client.get("/api/reels/r1/autoclean")
+            assert r.status_code == 200
+            body = r.json()
+            assert body["result"] is None and body["job"] is None
+            assert body["llm"]["available"] is True and body["llm"]["version"]
+
+            r = client.post("/api/reels/r1/autoclean", json={})
+            assert r.status_code == 200
+            snap = _wait_job(client, r.json()["job_id"])
+            assert snap["state"] == "done", snap
+            # analysing changes no clip
+            assert storage.load_project(a.id) == a
+
+            body = client.get("/api/reels/r1/autoclean").json()
+            assert body["job"]["state"] == "done"
+            sugg = body["result"]["suggestions"]
+            ids = {(s["clip_id"], s["text"]): s["id"] for s in sugg}
+            assert set(ids) == {("r1_a", "tekrar"), ("r1_a", "ııı"), ("r1_b", "tekrar")}
+
+            r = client.post("/api/reels/r1/autoclean/apply",
+                            json={"ids": [ids[("r1_b", "tekrar")]]})
+            assert r.status_code == 200
+            detail = r.json()
+            assert detail["reel"]["id"] == "r1"
+            assert [c["id"] for c in detail["clips"]] == ["r1_a", "r1_b"]
+            assert detail["autoclean"]["applied"] == [ids[("r1_b", "tekrar")]]
+            assert [w.removed for w in storage.load_project(b.id).segments[0].words] == [
+                False, True, False,
+            ]
+
+            r = client.post("/api/reels/r1/autoclean/reject",
+                            json={"ids": [ids[("r1_a", "ııı")]]})
+            assert r.status_code == 200
+            status = {s["id"]: s["status"] for s in r.json()["result"]["suggestions"]}
+            assert status[ids[("r1_a", "ııı")]] == "rejected"
+
+            r = client.post("/api/reels/r1/autoclean/apply",
+                            json={"ids": "all", "min_confidence": 0.5})
+            assert r.json()["autoclean"]["applied"] == [ids[("r1_a", "tekrar")]]
+            assert storage.load_project(a.id).segments[0].words[2].removed is True
+            assert storage.load_project(a.id).segments[0].words[3].removed is False  # rejected
+
+    def test_lexicon_only_request(self, media, stub):
+        _demo_reel()
+        with TestClient(app) as client:
+            job = client.post("/api/reels/r1/autoclean", json={"use_llm": False}).json()
+            assert _wait_job(client, job["job_id"])["state"] == "done"
+            res = client.get("/api/reels/r1/autoclean").json()["result"]
+        assert res["engine"] == "lexicon" and res["llm"]["skipped"] is True
+        assert not stub.exists()  # Claude was never called
+
+    def test_errors(self, media, no_llm):
+        _demo_reel()
+        with TestClient(app) as client:
+            assert client.get("/api/reels/nope/autoclean").status_code == 404
+            assert client.post("/api/reels/nope/autoclean").status_code == 404
+            r = client.post("/api/reels/r1/autoclean/apply", json={"ids": "all"})
+            assert r.status_code == 404
+            r = client.post("/api/reels/r1/autoclean/reject", json={"ids": ["x"]})
+            assert r.status_code == 404
+            r = client.post("/api/reels/r1/autoclean/apply", json={"ids": "some"})
+            assert r.status_code == 422

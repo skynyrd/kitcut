@@ -10,6 +10,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal
 
 from fastapi import (
     FastAPI,
@@ -24,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import autoclean, llm
 from . import cuts as cutlib
 from . import fcpxml, ffmpeg_utils, peaks, storage, vad
 from .jobs import jobs
@@ -978,6 +980,71 @@ def edit_word_text(project_id: str, body: WordTextEdit) -> dict:
     seg.text = "".join(w.text for w in seg.words).strip()
     storage.save_project(project)
     return {"ok": True, "segment_id": seg.id, "text": seg.text}
+
+
+# ---- Auto clean-up: repeated takes, false starts, fillers (see autoclean.py) ----
+
+_autoclean_jobs: dict[str, str] = {}  # reel_id -> latest analysis job id
+
+
+class AutocleanStart(BaseModel):
+    use_llm: bool = True  # False: only the filler/repeat lexicon, no Claude call
+
+
+class AutocleanSelection(BaseModel):
+    ids: list[str] | Literal["all"]
+    min_confidence: float = autoclean.DEFAULT_MIN_CONFIDENCE  # used with "all"
+
+
+@app.post("/api/reels/{reel_id}/autoclean")
+async def start_autoclean(reel_id: str, body: AutocleanStart | None = None) -> dict:
+    """Analyse the reel in a background job and store suggestions. Clips are
+    not changed. A second request while one runs returns the running job."""
+    _require_reel(reel_id)
+    running = jobs.get(_autoclean_jobs.get(reel_id, ""))
+    if running is not None and running.state.value in ("pending", "running"):
+        return {"job_id": running.id, "already_running": True}
+    job = jobs.create("autoclean")
+    _autoclean_jobs[reel_id] = job.id
+    use_llm = body.use_llm if body is not None else True
+    asyncio.create_task(jobs.run(job, autoclean.make_work(reel_id, use_llm=use_llm)))
+    return {"job_id": job.id}
+
+
+@app.get("/api/reels/{reel_id}/autoclean")
+def get_autoclean(reel_id: str, refresh: bool = False) -> dict:
+    """Stored suggestions (None before the first analysis), Claude's status
+    and the latest analysis job, if any."""
+    _require_reel(reel_id)
+    job = jobs.get(_autoclean_jobs.get(reel_id, ""))
+    return {
+        "result": autoclean.load_result(reel_id),
+        "llm": llm.status(refresh=refresh),
+        "job": job.snapshot() if job is not None else None,
+    }
+
+
+@app.post("/api/reels/{reel_id}/autoclean/apply")
+def apply_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Mark the chosen suggestions' words removed (added to each clip's removed
+    set; nothing is un-removed) and return the updated reel detail."""
+    reel = _require_reel(reel_id)
+    try:
+        outcome = autoclean.apply_suggestions(reel_id, body.ids, body.min_confidence)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {**_reel_detail(reel), "autoclean": outcome}
+
+
+@app.post("/api/reels/{reel_id}/autoclean/reject")
+def reject_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Mark suggestions rejected ("all": every one still suggested)."""
+    _require_reel(reel_id)
+    try:
+        outcome = autoclean.reject_suggestions(reel_id, body.ids)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {"result": autoclean.load_result(reel_id), "autoclean": outcome}
 
 
 class TranscribeRequest(BaseModel):
