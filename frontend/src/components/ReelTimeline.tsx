@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { reelPeaksUrl, type CutRegion, type ReelPeaks, type TimelineClip } from '../api'
+import type { EditHistory } from '../editHistory'
 import { ASSET_DRAG_TYPE } from './LibraryPanel'
 import {
   clipAtTime,
@@ -83,14 +84,12 @@ type Seam =
   | { kind: 'cut'; clipId: string; cutId: string; on: boolean }
   | { kind: 'junction'; leftId: string; on: boolean }
 
-// One reversible step. Clip removal is intentionally NOT undoable (it drops a
-// whole video from the reel — a deliberate, heavier action).
-type UndoEntry =
-  | { kind: 'cuts'; clipId: string; prev: CutRegion[] } // restore a clip's cut list
-  | { kind: 'cuts-multi'; clips: { clipId: string; prev: CutRegion[] }[] } // one cross-clip gesture
-  | { kind: 'junction'; leftId: string; prev: boolean } // restore a junction's enabled state
-  | { kind: 'split-undo'; leftId: string; t: number } // applying merges the halves back
-  | { kind: 'split-redo'; leftId: string; t: number } // applying re-splits at source t
+// One reversible gesture's effect on one clip's cut list (a cross-clip drag
+// touches several). Clip removal is intentionally NOT undoable (it drops a whole
+// video from the reel — a deliberate, heavier action).
+type CutsChange = { clipId: string; before: CutRegion[]; after: CutRegion[] }
+
+const copyCuts = (list: CutRegion[]): CutRegion[] => list.map((c) => ({ ...c }))
 
 const newCutId = () => `manual-${Math.random().toString(36).slice(2, 10)}`
 
@@ -117,17 +116,25 @@ interface Props {
   audioRev: number
   disabledJunctions: string[]
   onScrub: (globalTime: number) => void
-  onClipCutsChange: (clipId: string, cuts: CutRegion[]) => void
+  /** Persist a clip's cut list (debounced); `immediate` saves now, superseding a
+   *  pending save — used by undo/redo so steps land in order. */
+  onClipCutsChange: (
+    clipId: string,
+    cuts: CutRegion[],
+    immediate?: boolean,
+  ) => void | Promise<void>
   onRemoveClip: (clipId: string) => void
-  onToggleJunction: (leftClipId: string, enabled: boolean) => void
+  onToggleJunction: (leftClipId: string, enabled: boolean) => void | Promise<void>
   /** Drop a library asset at a clip junction; `index` is the PAGE-local insert
    *  position (0..clips.length) — the caller rebases it to the whole reel. */
   onInsertAsset?: (assetId: string, index: number) => void
   /** Split a clip at SOURCE time t (context menu / S at the playhead). */
-  onSplitClip?: (clipId: string, srcT: number) => void
+  onSplitClip?: (clipId: string, srcT: number) => void | Promise<void>
   /** Merge a clip with the one after it (split undo). */
-  onMergeClips?: (leftClipId: string) => void
+  onMergeClips?: (leftClipId: string) => void | Promise<void>
   videoRef: RefObject<HTMLVideoElement | null>
+  /** the editor-wide undo history (shared with the transcript; ⌘Z lives in App) */
+  history: EditHistory
 }
 
 interface Peaks {
@@ -173,6 +180,7 @@ export const ReelTimeline = memo(function ReelTimeline({
   onSplitClip,
   onMergeClips,
   videoRef,
+  history,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -228,6 +236,8 @@ export const ReelTimeline = memo(function ReelTimeline({
   onSplitClipRef.current = onSplitClip
   const onMergeClipsRef = useRef(onMergeClips)
   onMergeClipsRef.current = onMergeClips
+  const historyRef = useRef(history)
+  historyRef.current = history
   const dropIdxRef = useRef<number | null>(null) // page-local junction index while dragging an asset
   const peaksRef = useRef<Peaks | null>(null)
   const cursorRef = useRef<number | null>(null) // page-local seconds, or null = off page
@@ -237,9 +247,7 @@ export const ReelTimeline = memo(function ReelTimeline({
   const editsRef = useRef<Map<string, CutRegion[]>>(new Map())
   const selectedRef = useRef<{ clipId: string; cutId: string } | null>(null)
   const dragRef = useRef<Drag | null>(null)
-  const undoRef = useRef<UndoEntry[]>([])
-  const redoRef = useRef<UndoEntry[]>([])
-  // snapshot taken at drag start, pushed to the undo stack only if the drag commits
+  // snapshot taken at drag start, recorded in the history only if the drag commits
   const pendingUndoRef = useRef<{ clipId: string; prev: CutRegion[] } | null>(null)
   // per-clip pre-drag snapshots for an in-progress cross-clip create gesture, taken
   // lazily as the span grows onto each clip (keyed by clipId)
@@ -528,79 +536,32 @@ export const ReelTimeline = memo(function ReelTimeline({
     draw()
   }
 
-  // ─── Undo / redo (cut edits + junction toggles; not clip removal) ────────
+  // ─── Undo / redo (cut edits + junction toggles + split/merge; not clip
+  // removal). Entries go into the editor-wide history and carry both states, so
+  // they apply to their own clip even after the page or active clip changed. ──
   const cutsForClipId = (clipId: string): CutRegion[] => {
     const clip = clipsRef.current.find((c) => c.id === clipId)
     return clip ? cutsFor(clip) : []
   }
-  /** Snapshot the CURRENT state of the same target an entry points at — the inverse
-   *  step, used to fill the opposite stack when undoing/redoing. */
-  function captureState(e: UndoEntry): UndoEntry {
-    if (e.kind === 'cuts')
-      return { kind: 'cuts', clipId: e.clipId, prev: cutsForClipId(e.clipId).map((c) => ({ ...c })) }
-    if (e.kind === 'cuts-multi')
-      return {
-        kind: 'cuts-multi',
-        clips: e.clips.map(({ clipId }) => ({
-          clipId,
-          prev: cutsForClipId(clipId).map((c) => ({ ...c })),
-        })),
-      }
-    // split entries invert into each other: undoing a split merges; redoing re-splits
-    if (e.kind === 'split-undo') return { kind: 'split-redo', leftId: e.leftId, t: e.t }
-    if (e.kind === 'split-redo') return { kind: 'split-undo', leftId: e.leftId, t: e.t }
-    return { kind: 'junction', leftId: e.leftId, prev: !disabledJunctionsRef.current.includes(e.leftId) }
+  /** Put a clip's cut list back to `list` (an undo/redo step): it becomes the
+   *  working draft (so the lane shows it at once) and is saved right away. Only
+   *  touches refs, so it stays valid from any later render. */
+  function restoreCuts(clipId: string, list: CutRegion[]) {
+    editsRef.current.set(clipId, copyCuts(list))
+    const sel = selectedRef.current
+    if (sel && sel.clipId === clipId && !list.some((c) => c.id === sel.cutId))
+      selectedRef.current = null
+    draw()
+    return onCutsRef.current(clipId, copyCuts(list), true)
   }
-  function applyEntry(e: UndoEntry) {
-    if (e.kind === 'split-undo') {
-      onMergeClipsRef.current?.(e.leftId)
-    } else if (e.kind === 'split-redo') {
-      onSplitClipRef.current?.(e.leftId, e.t)
-    } else if (e.kind === 'cuts') {
-      editsRef.current.set(e.clipId, e.prev.map((c) => ({ ...c })))
-      const sel = selectedRef.current
-      if (sel && sel.clipId === e.clipId && !e.prev.some((c) => c.id === sel.cutId))
-        selectedRef.current = null
-      commitClip(e.clipId)
-      draw()
-    } else if (e.kind === 'cuts-multi') {
-      const sel = selectedRef.current
-      for (const { clipId, prev } of e.clips) {
-        editsRef.current.set(clipId, prev.map((c) => ({ ...c })))
-        if (sel && sel.clipId === clipId && !prev.some((c) => c.id === sel.cutId))
-          selectedRef.current = null
-        commitClip(clipId)
-      }
-      draw()
-    } else {
-      onToggleJunctionRef.current(e.leftId, e.prev)
-    }
-  }
-  /** Record a new reversible action; a fresh action invalidates the redo branch. */
-  function recordUndo(entry: UndoEntry) {
-    undoRef.current.push(entry)
-    if (undoRef.current.length > 50) undoRef.current.shift()
-    redoRef.current = []
-  }
-  function pushCutsUndo(clipId: string) {
-    recordUndo({ kind: 'cuts', clipId, prev: cutsForClipId(clipId).map((c) => ({ ...c })) })
-  }
-  function pushPendingUndo() {
-    if (!pendingUndoRef.current) return
-    recordUndo({ kind: 'cuts', ...pendingUndoRef.current })
-    pendingUndoRef.current = null
-  }
-  function undo() {
-    const entry = undoRef.current.pop()
-    if (!entry) return
-    redoRef.current.push(captureState(entry)) // current state → redo
-    applyEntry(entry)
-  }
-  function redo() {
-    const entry = redoRef.current.pop()
-    if (!entry) return
-    undoRef.current.push(captureState(entry)) // current state → undo
-    applyEntry(entry)
+  /** Record one gesture's cut-list changes (one or several clips) as one step. */
+  function recordCuts(label: string, changes: CutsChange[]) {
+    if (!changes.length) return
+    historyRef.current.record({
+      label,
+      undo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.before))),
+      redo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.after))),
+    })
   }
 
   /** Scrub, snapping the target to a nearby edge (clip boundary / cut / transcript),
@@ -610,11 +571,12 @@ export const ReelTimeline = memo(function ReelTimeline({
   }
 
   function deleteCut(sel: { clipId: string; cutId: string }) {
-    pushCutsUndo(sel.clipId)
+    const before = copyCuts(cutsForClipId(sel.clipId))
     const list = beginEdit(sel.clipId).filter((c) => c.id !== sel.cutId)
     editsRef.current.set(sel.clipId, list)
     if (selectedRef.current?.cutId === sel.cutId) selectedRef.current = null
     commitClip(sel.clipId)
+    recordCuts('delete cut', [{ clipId: sel.clipId, before, after: copyCuts(list) }])
     draw()
   }
   function deleteSelected() {
@@ -652,16 +614,32 @@ export const ReelTimeline = memo(function ReelTimeline({
     const win0 = clip.src_in ?? 0
     const win1 = win0 + (clip.duration || 0)
     if (srcT < win0 + SPLIT_GUARD || srcT > win1 - SPLIT_GUARD) return // degenerate sliver
-    recordUndo({ kind: 'split-undo', leftId: clip.id, t: srcT })
-    onSplitClipRef.current(clip.id, srcT)
+    const leftId = clip.id
+    const applied = onSplitClipRef.current(leftId, srcT)
+    historyRef.current.record(
+      {
+        label: `split ${leftId}`,
+        undo: () => onMergeClipsRef.current?.(leftId),
+        redo: () => onSplitClipRef.current?.(leftId, srcT),
+      },
+      applied,
+    )
   }
 
   /** Merge `leftClip` with the half after it; undo re-splits at the old seam. */
   function requestMerge(leftClip: TimelineClip) {
     if (!onMergeClipsRef.current) return
+    const leftId = leftClip.id
     const t = (leftClip.src_in ?? 0) + (leftClip.duration || 0)
-    recordUndo({ kind: 'split-redo', leftId: leftClip.id, t })
-    onMergeClipsRef.current(leftClip.id)
+    const applied = onMergeClipsRef.current(leftId)
+    historyRef.current.record(
+      {
+        label: `merge ${leftId}`,
+        undo: () => onSplitClipRef.current?.(leftId, t),
+        redo: () => onMergeClipsRef.current?.(leftId),
+      },
+      applied,
+    )
   }
 
   /** The clip id to offer "merge with next" for: this clip and its neighbor look
@@ -677,16 +655,25 @@ export const ReelTimeline = memo(function ReelTimeline({
 
   function toggleSeam(s: Seam) {
     if (s.kind === 'cut') {
-      pushCutsUndo(s.clipId)
+      const before = copyCuts(cutsForClipId(s.clipId))
       const list = beginEdit(s.clipId).map((c) =>
         c.id === s.cutId ? { ...c, transition: !c.transition } : c,
       )
       editsRef.current.set(s.clipId, list)
       commitClip(s.clipId)
+      recordCuts('toggle transition', [{ clipId: s.clipId, before, after: copyCuts(list) }])
       draw()
     } else {
-      recordUndo({ kind: 'junction', leftId: s.leftId, prev: s.on })
-      onToggleJunctionRef.current(s.leftId, !s.on)
+      const { leftId, on } = s
+      const applied = onToggleJunctionRef.current(leftId, !on)
+      historyRef.current.record(
+        {
+          label: `junction ${leftId}`,
+          undo: () => onToggleJunctionRef.current(leftId, on),
+          redo: () => onToggleJunctionRef.current(leftId, !on),
+        },
+        applied,
+      )
     }
   }
 
@@ -841,17 +828,7 @@ export const ReelTimeline = memo(function ReelTimeline({
         setMenu(null)
         return
       }
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z')) {
-        e.preventDefault()
-        if (e.shiftKey) redo()
-        else undo()
-        return
-      }
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'y' || e.key === 'Y')) {
-        e.preventDefault()
-        redo()
-        return
-      }
+      // ⌘Z / ⇧⌘Z / ⌘Y: App's single history handler
       if (e.key === 'Backspace' || e.key === 'Delete') {
         if (!selectedRef.current) return
         e.preventDefault()
@@ -1114,7 +1091,7 @@ export const ReelTimeline = memo(function ReelTimeline({
         return
       }
       // discard any per-clip piece below MIN_CUT; the survivors commit as ONE undo step
-      const committed: { clipId: string; prev: CutRegion[] }[] = []
+      const committed: CutsChange[] = []
       for (const [cid, cutId] of d.cutIds) {
         const l = editsRef.current.get(cid)
         const cut = l?.find((x) => x.id === cutId)
@@ -1122,13 +1099,13 @@ export const ReelTimeline = memo(function ReelTimeline({
           if (l) editsRef.current.set(cid, l.filter((x) => x.id !== cutId))
           continue
         }
-        committed.push({ clipId: cid, prev: createUndoRef.current.get(cid) ?? [] })
+        committed.push({ clipId: cid, before: createUndoRef.current.get(cid) ?? [], after: copyCuts(l) })
       }
       if (committed.length) {
-        recordUndo({ kind: 'cuts-multi', clips: committed })
         const anchor = committed.find((c) => c.clipId === d.anchorClipId) ?? committed[0]
         selectCut({ clipId: anchor.clipId, cutId: d.cutIds.get(anchor.clipId)! })
         for (const { clipId } of committed) commitClip(clipId)
+        recordCuts('create cut', committed)
       }
       // clips whose piece was discarded end up unchanged → drop their clean drafts
       for (const cid of createUndoRef.current.keys()) dropEditIfClean(cid)
@@ -1139,8 +1116,13 @@ export const ReelTimeline = memo(function ReelTimeline({
 
     // move / resize
     if (d.moved) {
-      pushPendingUndo()
+      const pending = pendingUndoRef.current
+      pendingUndoRef.current = null
       commitClip(d.clipId)
+      if (pending)
+        recordCuts(d.mode === 'move' ? 'move cut' : 'resize cut', [
+          { clipId: pending.clipId, before: pending.prev, after: copyCuts(cutsForClipId(d.clipId)) },
+        ])
     } else {
       // a click on a cut: no edit to save, but still move the playhead there
       pendingUndoRef.current = null

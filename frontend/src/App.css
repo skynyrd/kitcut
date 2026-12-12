@@ -1049,16 +1049,36 @@ header {
   box-shadow: 0 0 0 1px #5b8fd6;
 }
 
-/* selection action bar (appears while words are selected) */
-.rt-selbar {
+/* Top slot of the transcript: the hint, which the selection action bar covers
+   while something is selected. The bar is absolutely positioned inside the slot,
+   so showing/hiding it never moves the words (it appears on mousedown; pushing
+   the text down under the pointer made a plain click select a range). Sticky
+   only while the bar shows; sticky positioning doesn't move other content. */
+.rt-selslot {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.rt-selslot.active {
   position: sticky;
   top: 0;
   z-index: 2;
+}
+
+.rt-selslot.active .hint {
+  visibility: hidden;
+}
+
+/* selection action bar (covers the hint slot while words are selected) */
+.rt-selbar {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 8px;
-  margin-bottom: 6px;
+  padding: 0 8px;
+  line-height: 1.2;
   border-radius: 6px;
   background: #16243d;
   border: 1px solid #2a3a4a;
@@ -1066,8 +1086,9 @@ header {
 }
 
 .rt-selbar button {
-  font-size: 0.78rem;
-  padding: 3px 12px;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  padding: 1px 12px;
   border-radius: 5px;
   border: 1px solid #1e3a5f;
   background: #1e3a5f;

@@ -58,6 +58,7 @@ import { ReelSwitcher } from './components/ReelSwitcher'
 import { ReelTimeline } from './components/ReelTimeline'
 import { ReelTranscript } from './components/ReelTranscript'
 import { SilenceControls } from './components/SilenceControls'
+import { EditHistory, historyAction, isTypingTarget } from './editHistory'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
@@ -96,6 +97,9 @@ function App() {
   const [currentTime, setCurrentTime] = useState(0)
   // phase 19: reel-wide transcript (the only transcript editor)
   const [reelTranscript, setReelTranscript] = useState<ReelTranscriptData | null>(null)
+  // ONE undo/redo history for the whole editor: the transcript and the timeline
+  // both record into it; the ⌘Z handler below is the only one
+  const [history] = useState(() => new EditHistory(100, (e) => setError(String(e))))
 
   const paramTimer = useRef<number | null>(null)
   // per-clip debounce timers: a single cross-clip cut commits several clips in one
@@ -210,6 +214,7 @@ function App() {
   // Open a reel: swap in its clips/timeline/player and persist it as the active
   // project. Shared by bootstrap, the switcher, and post-create/-delete flows.
   async function openReel(detail: ReelDetail) {
+    history.clear() // entries point at the previous project's clips
     setReel(detail.reel)
     setClips(detail.clips)
     reelRef.current = detail.reel
@@ -331,6 +336,18 @@ function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // ⌘Z / ⇧⌘Z (and ⌘Y): undo/redo the most recent edit, whichever panel made it
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const action = historyAction(e)
+      if (!action || isTypingTarget(document.activeElement)) return
+      e.preventDefault()
+      void (action === 'undo' ? history.undo() : history.redo())
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [history])
+
   // The active clip's playback proxy may still be building. Drive the player off
   // the proxy URL (which falls back to the original) and track readiness so we can
   // upgrade original→proxy the moment it lands.
@@ -414,14 +431,14 @@ function App() {
   }, [timeline, activeId, currentPage])
 
   // Load a clip's heavy editing state (transcript + cuts). Guarded so results for
-  // a clip you've already scrubbed past are dropped.
+  // a clip you've already scrubbed past are dropped. Project and kept land in the
+  // same render: a render with the new project but the previous clip's kept would
+  // make the preview skip the wrong spans of the clip that's playing.
   async function loadEditingState(id: string) {
     try {
-      const p = await getProject(id)
+      const [p, payload] = await Promise.all([getProject(id), getCuts(id)])
       if (id !== activeIdRef.current) return
       setProject(p)
-      const payload = await getCuts(id)
-      if (id !== activeIdRef.current) return
       setCutParams(payload.cut_params)
       setKept(payload.kept)
       setStats(payload.stats)
@@ -826,31 +843,39 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // persist a cut edit to its owning clip (active or not); refresh the timeline
+  // persist a cut edit to its owning clip (active or not); refresh the timeline.
+  // Debounced per clip; `immediate` (undo/redo) saves now and drops a pending save
+  // for that clip, so the most recently requested list is the one that sticks.
   const onClipCutsChange = useCallback(function onClipCutsChange(
     clipId: string,
     next: CutRegion[],
-  ) {
+    immediate = false,
+  ): Promise<void> | void {
     // keep the active project's cuts in sync so transcript-gap edits read a current
     // list (the debounced save below is the source of truth for kept/timeline)
     setProject((prev) => (prev && prev.id === clipId ? { ...prev, cuts: next } : prev))
     const timers = cutTimers.current
     const existing = timers.get(clipId)
     if (existing) clearTimeout(existing)
+    timers.delete(clipId)
+    const save = async () => {
+      try {
+        const payload = await replaceCuts(clipId, next)
+        if (clipId === activeIdRef.current) {
+          setKept(payload.kept)
+          setStats(payload.stats)
+        }
+        await refreshTimeline()
+      } catch (e) {
+        setError(String(e))
+      }
+    }
+    if (immediate) return save()
     timers.set(
       clipId,
-      window.setTimeout(async () => {
+      window.setTimeout(() => {
         timers.delete(clipId)
-        try {
-          const payload = await replaceCuts(clipId, next)
-          if (clipId === activeIdRef.current) {
-            setKept(payload.kept)
-            setStats(payload.stats)
-          }
-          await refreshTimeline()
-        } catch (e) {
-          setError(String(e))
-        }
+        void save()
       }, 200),
     )
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -995,33 +1020,99 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reel?.id, timeline])
 
+  /** Preview: if source time `t` of `v` is inside a removed span — or within
+   *  `lead` seconds before one — seek past it (or hop to the next clip when it
+   *  runs to the clip's end). Returns true when it moved the playhead. Reads
+   *  refs only, so it is safe to call from a per-frame callback. */
+  function skipRemoved(v: HTMLVideoElement, lead: number): boolean {
+    if (!previewRef.current) return false
+    // an element of a clip we already left (the swap hasn't rendered yet)
+    if (v.dataset.clip !== activeIdRef.current) return false
+    const t = v.currentTime
+    // full SOURCE duration (removesRef is complemented against it, so an
+    // end-of-clip remove for a trimmed clip runs to the source end, not the
+    // window end); `project` is the active clip whenever removesRef is nonempty
+    const p = projectRef.current
+    const dur = (p && p.id === activeIdRef.current ? p.duration : null) ?? v.duration ?? Infinity
+    for (const [s, end] of removesRef.current) {
+      if (t >= s - lead && t < end - 0.02) {
+        // a cut that runs to the clip's end: hop straight to the next clip instead of
+        // seeking to (and flashing) this clip's own last frame — that stray frame at
+        // the junction is exactly the "single frame between two clips" artifact
+        if (end >= dur - 0.05 && advanceToNextClip()) return true
+        v.currentTime = end + 0.001
+        return true
+      }
+    }
+    return false
+  }
+
   function onTimeUpdate(e: SyntheticEvent<HTMLVideoElement>) {
     const v = e.currentTarget
+    if (v.dataset.clip !== activeIdRef.current) return // stale element mid-swap
     const t = v.currentTime
     setCurrentTime(t)
     // While PLAYING the timeline playhead is driven by its own rAF loop off the
     // video element — per-tick globalTime updates would only churn the memoized
     // timeline's props (phase 22.4). Paused seeks still keep the prop fresh.
     if (v.paused) setGlobalTime(activeBias() + t)
-    if (!previewRef.current) return
-    // full SOURCE duration (removesRef is complemented against it, so an
-    // end-of-clip remove for a trimmed clip runs to the source end, not the
-    // window end); `project` is the active clip whenever removesRef is nonempty
-    const dur =
-      (project && project.id === activeIdRef.current ? project.duration : null) ??
-      v.duration ??
-      Infinity
-    for (const [s, end] of removesRef.current) {
-      if (t >= s && t < end - 0.02) {
-        // a cut that runs to the clip's end: hop straight to the next clip instead of
-        // seeking to (and flashing) this clip's own last frame — that stray frame at
-        // the junction is exactly the "single frame between two clips" artifact
-        if (end >= dur - 0.05 && advanceToNextClip()) return
-        v.currentTime = end + 0.001
-        break
-      }
-    }
+    // While playing, the per-frame loop below does the skipping (~4 timeupdates/s
+    // are far too coarse); this catches seeks into a removed span, e.g. paused.
+    skipRemoved(v, 0)
   }
+
+  // The player element, re-created per clip (and on the original→proxy upgrade).
+  const playerKey = project ? `${activeId ?? project.id}:${proxyReady}` : null
+
+  // Preview skip, per frame: while the video plays, check on every presented
+  // frame (requestVideoFrameCallback; requestAnimationFrame where that's missing)
+  // and seek as soon as the playhead is within half a step of a removed span, so
+  // the removed material isn't shown or heard. No React state is touched here.
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    const v: HTMLVideoElement = el
+    const vfc = typeof v.requestVideoFrameCallback === 'function'
+    let handle = 0
+    let scheduled = false
+    let lastT = -1
+    let step = 1 / 30 // media seconds between two checks, measured while playing
+    const cancel = () => {
+      if (!scheduled) return
+      scheduled = false
+      if (vfc) v.cancelVideoFrameCallback(handle)
+      else cancelAnimationFrame(handle)
+    }
+    const schedule = () => {
+      scheduled = true
+      handle = vfc ? v.requestVideoFrameCallback(tick) : requestAnimationFrame(tick)
+    }
+    function tick() {
+      scheduled = false
+      if (v.paused || v.ended) return // 'play' restarts the loop
+      const t = v.currentTime
+      const d = t - lastT
+      if (lastT >= 0 && d > 0 && d < 0.25) step = d
+      lastT = t
+      if (skipRemoved(v, step / 2)) {
+        lastT = -1 // that was a seek, not playback
+        if (v.dataset.clip !== activeIdRef.current) return // hopped to the next clip
+      }
+      schedule()
+    }
+    const onPlay = () => {
+      cancel()
+      lastT = -1
+      schedule()
+    }
+    v.addEventListener('play', onPlay)
+    if (!v.paused) onPlay()
+    return () => {
+      cancel()
+      v.removeEventListener('play', onPlay)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playerKey])
 
   function onModel(e: ChangeEvent<HTMLSelectElement>) {
     setModel(e.target.value)
@@ -1157,7 +1248,8 @@ function App() {
                       className="video"
                       controls
                       src={proxyUrl(activeId ?? project.id)}
-                      key={`${activeId ?? project.id}:${proxyReady}`}
+                      key={playerKey}
+                      data-clip={activeId ?? project.id}
                       onTimeUpdate={onTimeUpdate}
                       onLoadedMetadata={onVideoLoaded}
                       onEnded={onVideoEnded}
@@ -1194,6 +1286,7 @@ function App() {
                     onApplyEdit={onApplyClipEdit}
                     onSetHiddenWords={onSetClipHiddenWords}
                     onEditWord={onEditClipWord}
+                    history={history}
                   />
                 </section>
               </div>
@@ -1274,6 +1367,7 @@ function App() {
                     onSplitClip={onSplitClip}
                     onMergeClips={onMergeClips}
                     videoRef={videoRef}
+                    history={history}
                   />
                   {transcribed && cutParams && (
                     <SilenceControls
