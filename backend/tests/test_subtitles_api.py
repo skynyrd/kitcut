@@ -243,7 +243,10 @@ class TestBuild:
         demo_reel()
         set_languages(client, ["tr", "en"])
         r = build(client)
-        assert "English subtitles need Claude" in r["warning"]
+        assert r["warning"] == (
+            "English subtitles need Claude, which is not available: Claude is turned off for kitcut "
+            "(KITCUT_LLM=off). Only the Turkish subtitles (and earlier translations) will be built."
+        )
         body = get(client)
         assert body["tracks"]["tr"]["counts"]["cues"] >= 8
         en = body["tracks"]["en"]

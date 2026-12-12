@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { ClipSummary, LibraryAsset, Reel } from '../api'
 import { LibraryPanel } from '../components/LibraryPanel'
 import { historyAction, isTypingTarget } from '../editHistory'
-import { leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
+import { cutFilterLeft, leaveCutFilter, leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
 import { loadChecked, saveChecked, toggled } from './checked'
 import { CutFixer } from './CutFixer'
 import { CutList } from './CutList'
@@ -73,7 +73,7 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
   const [selectedKey, setSelectedKey] = useState<string | null>(() => selectionLeft('review', reel.id))
   const [currentKey, setCurrentKey] = useState<string | null>(null)
   const [playheadClip, setPlayheadClip] = useState('')
-  const [filter, setFilter] = useState<CutFilter>('all')
+  const [filter, setFilter] = useState<CutFilter>(() => cutFilterLeft(reel.id))
   const [checked, setChecked] = useState<Set<string>>(() => loadChecked(reel.id))
   const [selectedOverlay, setSelectedOverlay] = useState<string | null>(null)
   const [inserting, setInserting] = useState(false)
@@ -105,10 +105,16 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
     setSelectedKey(key)
     leaveSelection('review', reelNow.current, key)
   }, [])
-  // a new reel: its own checked cuts, the cut and the place it was left at (first time: its start)
+  // which cuts the list shows, here and for the next time this screen shows the video
+  const chooseFilter = useCallback((f: CutFilter) => {
+    setFilter(f)
+    leaveCutFilter(reelNow.current, f)
+  }, [])
+  // a new reel: its own checked cuts, the cut, the list and the place it was left at (first time: its start)
   useEffect(() => {
     setChecked(loadChecked(reel.id))
     setSelectedKey(selectionLeft('review', reel.id))
+    setFilter(cutFilterLeft(reel.id))
     setSelectedOverlay(null)
     setNotes([])
     setSoundProblem(null)
@@ -750,7 +756,7 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
           total={seams.length}
           toCheck={toCheck}
           filter={filter}
-          onFilter={setFilter}
+          onFilter={chooseFilter}
           checked={checked}
           selectedKey={selectedKey}
           currentKey={currentKey}

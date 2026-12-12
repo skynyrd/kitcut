@@ -101,9 +101,9 @@ async def build_subtitles(reel_id: str, body: BuildBody | None = None) -> dict:
         status = llm.status()
         if not status.get("available"):
             names = ", ".join(lang_name(t) for t in targets)
+            reason = (status.get("message") or "unknown reason").strip().rstrip(".")
             out["warning"] = (
-                f"{names} subtitles need Claude, which is not available: "
-                f"{status.get('message') or 'unknown reason'}. Only the "
+                f"{names} subtitles need Claude, which is not available: {reason}. Only the "
                 f"{lang_name(spoken)} subtitles (and earlier translations) will be built."
             )
     job = jobs.create("subtitles")

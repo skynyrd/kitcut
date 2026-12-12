@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { forgetPlaces, leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
+import { cutFilterLeft, forgetPlaces, leaveCutFilter, leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
 
 describe('where a video was left', () => {
   it('keeps the playhead of each video; its start is nowhere to come back to', () => {
@@ -27,11 +27,22 @@ describe('where a video was left', () => {
     expect(selectionLeft('shorts', 'r1')).toBe('short-2')
   })
 
+  it('keeps which cuts the list of each video showed', () => {
+    expect(cutFilterLeft('r1')).toBe('all')
+    leaveCutFilter('r1', 'check')
+    expect(cutFilterLeft('r1')).toBe('check')
+    expect(cutFilterLeft('r2')).toBe('all')
+    leaveCutFilter('r1', 'all')
+    expect(cutFilterLeft('r1')).toBe('all')
+  })
+
   it('forgets all of it', () => {
     leavePlayhead('r1', 9)
     leaveSelection('shorts', 'r1', 's')
+    leaveCutFilter('r1', 'check')
     forgetPlaces()
     expect(playheadLeft('r1')).toBe(0)
     expect(selectionLeft('shorts', 'r1')).toBeNull()
+    expect(cutFilterLeft('r1')).toBe('all')
   })
 })

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { Reel } from '../api'
-import { leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
+import { cutFilterLeft, leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
 import type { Plan, PlanOverlay, PlanSeam } from '../review/planApi'
 import { ReviewScreen } from '../review/ReviewScreen'
 import { clip, json, plan, stubFetch } from './shortsFixtures'
@@ -159,6 +159,28 @@ describe('coming back', () => {
     expect(selectedCut()).toBe('k3')
     expect(playheadLeft('r2')).toBe(9)
     expect(selectionLeft('review', 'r2')).toBe('m2')
+  })
+
+  it('shows the cuts the list was showing: all of them, or the ones to check', async () => {
+    serve()
+    const shown = () => screen.getByRole('group', { name: 'Show' }).querySelector('button.active')?.textContent?.trim()
+    const view = render(show())
+    await cutRow('k1')
+    expect(shown()).toBe('All')
+    fireEvent.click(screen.getByRole('button', { name: 'To check' }))
+    expect(shown()).toBe('To check')
+
+    view.rerender(show(OTHER)) // another video has its own list
+    await cutRow('m1')
+    expect(shown()).toBe('All')
+    view.unmount()
+
+    render(show())
+    await waitFor(() => expect(audio().getAttribute('src')).toBeTruthy())
+    expect(shown()).toBe('To check')
+    fireEvent.click(screen.getByRole('button', { name: 'All' }))
+    await cutRow('k1')
+    expect(cutFilterLeft('r1')).toBe('all')
   })
 
   it('forgets a cut that is no longer in the video', async () => {
