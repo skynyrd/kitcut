@@ -48,6 +48,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(__import__(f"{__package__}.subtitles_api", fromlist=["router"]).router)  # /api/reels/{id}/subtitles...
 
 
 @app.on_event("startup")

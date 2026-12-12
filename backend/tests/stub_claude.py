@@ -10,6 +10,10 @@ app passes through to the child:
                          cwd, ANTHROPIC_* variable names, pid)
     KITCUT_STUB_EVENTS   file to append "start"/"end" timestamps (slow mode)
     KITCUT_STUB_OUTPUT   JSON to return as structured_output
+    KITCUT_STUB_SCRIPT   Python file defining `answer(stdin, args)`: its
+                         return value is the structured_output (wins over
+                         KITCUT_STUB_OUTPUT; for answers that depend on the
+                         request, e.g. one translation per numbered cue)
     KITCUT_STUB_REMOVE   comma-separated words: return a removal for every
                          numbered word "[N]word" on stdin with that text
     KITCUT_STUB_FIX      proofreading requests (schema with "corrections"):
@@ -92,6 +96,12 @@ def envelope(**kw):
 
 
 def answer():
+    script = os.environ.get("KITCUT_STUB_SCRIPT")
+    if script:
+        ns = {}
+        with open(script, encoding="utf-8") as f:
+            exec(compile(f.read(), script, "exec"), ns)
+        return ns["answer"](stdin, args)
     out = os.environ.get("KITCUT_STUB_OUTPUT")
     if out:
         return json.loads(out)
