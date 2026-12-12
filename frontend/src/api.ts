@@ -81,6 +81,10 @@ export type ProjectStatus =
   | 'transcribed'
   | 'error'
 
+/** A clip silent by nature (no sound stream, or a sound stream that is
+ *  digital silence throughout): nothing to transcribe, kept whole. */
+export type NoSound = 'no_track' | 'silent_track'
+
 export interface Project {
   id: string
   name: string
@@ -95,6 +99,7 @@ export interface Project {
   proxy_ready: boolean
   status: ProjectStatus
   error: string | null
+  no_sound?: NoSound | null
   segments: Segment[]
   silences: unknown[]
   cuts: CutRegion[]
@@ -110,7 +115,8 @@ export interface ClipSummary {
   fps: number | null
   status: ProjectStatus
   language: string | null
-  transcribed: boolean
+  transcribed: boolean // has words, or is silent by nature (no_sound) and processed
+  no_sound?: NoSound | null
   proxy_ready: boolean
   asset_id?: string | null // set when the clip is an inserted library asset
   source_missing?: boolean // the original's drive is unplugged (or the file moved)
@@ -345,6 +351,7 @@ export interface TranscriptClip {
   src_in: number // trim-window start in source seconds
   fps: number | null
   transcribed: boolean
+  no_sound?: NoSound | null
   asset_id?: string | null
   segments: Segment[]
   silences: { start: number; end: number; kind: SilenceKind }[]
@@ -953,6 +960,7 @@ export interface ProcessClip {
   message: string
   error: string | null
   note: string | null // why it was skipped / what is left
+  no_sound?: NoSound | null
   proxy: 'ready' | 'building' | 'none'
 }
 

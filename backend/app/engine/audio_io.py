@@ -451,6 +451,32 @@ def prepend_silence(path: str | Path, frames: int) -> None:
         raise
 
 
+def write_silence(path: str | Path, frames: int, sr: int, *, channels: int = 1, bits: int = 16) -> None:
+    """A WAV file of exactly ``frames`` sample frames of digital silence."""
+    frames = max(0, int(frames))
+    with WavWriter(path, sr, channels, bits=bits, frames=frames) as w:
+        step = max(1, (1 << 20) // w.block_align)
+        zeros = bytes(min(frames, step) * w.block_align)
+        for k in range(0, frames, step):
+            w.write_bytes(zeros[: min(step, frames - k) * w.block_align])
+
+
+def is_digital_silence(path: str | Path) -> bool:
+    """Is every sample of the WAV file exactly zero (an empty file counts)?
+    Read block by block and stops at the first sample that is not, which in
+    any recording with sound comes within the first block."""
+    with WavReader(path) as r:
+        step = max(1, (1 << 20) // r.block_align)
+        for k in range(0, r.frames, step):
+            n = min(step, r.frames - k)
+            raw = r._pread(n * r.block_align, r.data_offset + k * r.block_align)
+            if np.frombuffer(raw, dtype=np.uint8).any():
+                # integer PCM: zero is all zero bytes; a float file may hold -0.0
+                if not r.float_format or np.any(r.read(k, k + n)):
+                    return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # Time zero: decoded sound starts with the first video frame
 # --------------------------------------------------------------------------

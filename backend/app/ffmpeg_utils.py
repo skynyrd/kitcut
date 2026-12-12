@@ -189,22 +189,93 @@ def extract_audio(src: Path, dst: Path, sample_rate: int = 16000) -> Path:
     its render audio (made the new way) is off from them by the offset; its
     export is no worse than before.
 
+    A video without any sound stream (a screen recording, b-roll from a
+    camera set not to record sound) is silent: it gets digital silence as long
+    as its picture (`picture_length`), rounded to the nearest sample. A file
+    that has a sound stream ffmpeg cannot decode is an error, as before.
+
     Written under a temporary name and renamed into place, so a reader (the
     waveform, speech detection) never sees a half-written file and a failed
     run leaves no truncated WAV behind."""
-    from .engine.audio_io import AudioIOError, decode_from_first_frame
+    from .engine.audio_io import AudioIOError, decode_from_first_frame, write_silence
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     # still ends in the destination's suffix: ffmpeg picks the container by it
     tmp = dst.with_name(f"{dst.stem}.{uuid.uuid4().hex[:8]}.part{dst.suffix}")
     try:
-        decode_from_first_frame(src, tmp, ["-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"])
+        try:
+            decode_from_first_frame(src, tmp, ["-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"])
+        except AudioIOError as e:
+            # looked at only once decoding failed: files with sound pay nothing for it
+            length = picture_length(src) if not has_sound_stream(src) else None
+            if length is None:
+                raise FFmpegError(str(e) or "ffmpeg audio extraction failed") from e
+            write_silence(tmp, round(length * sample_rate), sample_rate)
         os.replace(tmp, dst)
-    except AudioIOError as e:
-        raise FFmpegError(str(e) or "ffmpeg audio extraction failed") from e
     finally:
         tmp.unlink(missing_ok=True)
     return dst
+
+
+def has_sound_stream(path: Path) -> bool:
+    """Does the file have a sound stream (decodable or not)? True when that
+    cannot be told (ffprobe fails): only a file known to have none is silent."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0",
+         str(path)], capture_output=True, text=True)
+    return out.returncode != 0 or bool(out.stdout.strip())
+
+
+def picture_length(path: Path) -> Fraction | None:
+    """Seconds the file's picture lasts: its frames (`video_frame_count`)
+    times the duration of a frame at the video stream's average frame rate;
+    the stream's own duration, then the file's, when the frames cannot be
+    counted. None without a video stream (cover art does not count)."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,avg_frame_rate,duration:stream_disposition=attached_pic:format=duration",
+         "-of", "json", str(path)], capture_output=True, text=True)
+    try:
+        info = json.loads(out.stdout or "{}")
+    except ValueError:
+        return None
+    video = next((s for s in info.get("streams") or [] if s.get("codec_type") == "video"
+                  and not int((s.get("disposition") or {}).get("attached_pic", 0))), None)
+    if out.returncode != 0 or video is None:
+        return None
+    frames = video_frame_count(path)
+    try:
+        rate = Fraction(str(video.get("avg_frame_rate")))
+    except (ValueError, ZeroDivisionError):
+        rate = Fraction(0)
+    if frames and rate > 0:
+        return frames / rate
+    for value in (video.get("duration"), (info.get("format") or {}).get("duration")):
+        try:
+            if value is not None and Fraction(str(value)) > 0:
+                return Fraction(str(value))
+        except (ValueError, ZeroDivisionError):
+            continue
+    return None
+
+
+def ffmpeg_reason(message: str) -> str:
+    """The line of an ffmpeg error output that says what went wrong: the last
+    one that is not one of the generic closing lines ("Conversion failed!",
+    "Error opening output files: ...") or a stream description, without the
+    "[aist#0:1/none @ 0x...]" prefix. The last line when none is left."""
+    lines = [ln for ln in message.strip().splitlines() if ln.strip()]
+    generic = ("Conversion failed", "Error opening output file", "Error initializing", "Error while opening",
+               "Error while filtering", "Error opening input file", "Consider increasing")
+    for line in reversed(lines):
+        text = line.strip()
+        if line[:1].isspace() or text.startswith(("Stream #", "Input #", "Output #", "Metadata", "Duration")):
+            continue
+        if text.startswith("[") and "] " in text:
+            text = text.split("] ", 1)[1].strip()
+        if text and not text.startswith(generic):
+            return text
+    return lines[-1].strip() if lines else "ffmpeg failed"
 
 
 # ---- Playback proxies -------------------------------------------------------------

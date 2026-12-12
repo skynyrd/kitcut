@@ -125,6 +125,22 @@ describe('ProcessingPanel', () => {
     expect(onCancel).toHaveBeenCalled()
   })
 
+  it('names a clip without sound as kept whole, without error styling', () => {
+    const { container } = render(
+      <ProcessingPanel
+        status={status([clip('a', 'done', { no_sound: 'no_track' }), clip('b', 'transcribing', { progress: 0.3 })])}
+        cleanup={null}
+        onCancel={noop}
+        onRetry={noop}
+      />,
+    )
+    const stage = screen.getByText('No sound: kept whole')
+    expect(stage.closest('li')).toHaveClass('st-done')
+    expect(stage.closest('li')?.getAttribute('title')).toMatch(/nothing to transcribe/)
+    expect(container.querySelector('.proc-errors')).toBeNull()
+    expect(screen.queryByText('failed')).toBeNull()
+  })
+
   it('lists failures with a retry, and the clean-up line, once finished', () => {
     const onRetry = vi.fn()
     const s = status(

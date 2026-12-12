@@ -64,7 +64,7 @@ import { SilenceControls } from './components/SilenceControls'
 import { EditHistory, historyAction, isTypingTarget } from './editHistory'
 import { useMediaRef } from './media'
 import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
-import { busyClipIds, isRunning, stageTextById } from './processing'
+import { busyClipIds, isRunning, NO_SOUND_LABEL, noSoundHint, stageTextById } from './processing'
 import { startReel } from './startReel'
 import { useReelProcessing, type ReelProcessing } from './useReelProcessing'
 import { ReviewScreen } from './review/ReviewScreen'
@@ -1555,7 +1555,8 @@ function App() {
                   <div className="meta">
                     {project.asset_id && <span title="library asset">★ </span>}
                     <strong>{project.name}</strong> · {project.duration?.toFixed(1)}s ·{' '}
-                    {project.width}×{project.height} · {project.status}
+                    {project.width}×{project.height} ·{' '}
+                    {project.no_sound ? <span title={noSoundHint(project.no_sound)}>{NO_SOUND_LABEL}</span> : project.status}
                     {project.language && ` · ${project.language}`}
                   </div>
                 </section>

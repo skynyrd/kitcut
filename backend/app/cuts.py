@@ -11,6 +11,7 @@ from .models import (
     CutRegion,
     CutSource,
     Project,
+    ProjectStatus,
     Reel,
     Segment,
     SilenceGap,
@@ -246,7 +247,12 @@ def recompute_auto(
     ones), judged within the clip's source window; `meter` (the clip's sound,
     see `deadair.py`) tells dead air from b-roll. A clip from the library
     keeps the trim it was inserted with: its edges and long gaps are classified
-    by length alone."""
+    by length alone. A clip that is silent by nature (`Project.no_sound`)
+    has no gaps: there is nothing to tell its pauses from the rest, so it is
+    kept whole under any settings (cuts made by hand stay, see
+    `reconcile_cuts`)."""
+    if project.no_sound is not None:
+        return []
     gaps = nonspeech_gaps(speech, project.duration)
     params = params or project.cut_params
     if project.asset_id:
@@ -743,6 +749,12 @@ def cuts_payload(project: Project) -> dict:
     }
 
 
+def is_transcribed(project: Project) -> bool:
+    """Has the clip been through the recogniser (it has words), or found to
+    be silent by nature (nothing to recognise: it is done all the same)?"""
+    return bool(project.segments) or (project.no_sound is not None and project.status == ProjectStatus.transcribed)
+
+
 def merge_split_cuts(
     left: list[CutRegion], right: list[CutRegion], t: float
 ) -> list[CutRegion]:
@@ -812,7 +824,8 @@ def reel_transcript(reel: Reel, clips: list[Project]) -> dict:
                 "duration": dur,
                 "src_in": round(lo, 3),
                 "fps": p.fps,
-                "transcribed": bool(p.segments),
+                "transcribed": is_transcribed(p),
+                "no_sound": p.no_sound,
                 "asset_id": p.asset_id,
                 "segments": [s.model_dump() for s in p.segments],
                 "silences": [g.model_dump() for g in p.silences],
@@ -858,7 +871,8 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
                 "fps": p.fps,
                 "status": p.status.value,
                 "language": p.language,
-                "transcribed": bool(p.segments),
+                "transcribed": is_transcribed(p),
+                "no_sound": p.no_sound,
                 "asset_id": p.asset_id,
                 "cuts": [c.model_dump() for c in p.cuts],
                 "word_cuts": [

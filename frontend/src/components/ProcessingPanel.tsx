@@ -1,6 +1,6 @@
 import { memo, useState } from 'react'
 import type { AutocleanCounts, ProcessStatus } from '../api'
-import { cleanupLine, formatDuration, runHeadline, stageLabel, stepLine } from '../processing'
+import { cleanupLine, formatDuration, noSoundHint, runHeadline, stageLabel, stepLine } from '../processing'
 import '../processing.css'
 
 interface Props {
@@ -67,7 +67,7 @@ export const ProcessingPanel = memo(function ProcessingPanel({
       {running && (
         <ol className="proc-clips">
           {status.clips.map((c, i) => (
-            <li key={c.id} className={`proc-clip st-${c.stage}`} title={c.error ?? c.note ?? undefined}>
+            <li key={c.id} className={`proc-clip st-${c.stage}`} title={c.error ?? c.note ?? noSoundHint(c.no_sound)}>
               <span className="proc-i">{i + 1}</span>
               <span className="proc-name">{c.name}</span>
               <span className="proc-dur">{formatDuration(c.duration)}</span>

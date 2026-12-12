@@ -7,6 +7,8 @@ import {
   formatDuration,
   justFinished,
   newlyReady,
+  NO_SOUND_LABEL,
+  noSoundHint,
   orderFromFileDates,
   runHeadline,
   scanSummary,
@@ -99,6 +101,15 @@ describe('stages', () => {
     expect(stageLabel(clip('a', 'skipped', { note: 'already processed' }))).toBe(
       'already processed',
     )
+  })
+
+  it('names a finished clip without sound plainly', () => {
+    expect(stageLabel(clip('a', 'done', { no_sound: 'no_track' }))).toBe('No sound: kept whole')
+    expect(stageLabel(clip('a', 'done', { no_sound: 'silent_track' }))).toBe(NO_SOUND_LABEL)
+    expect(stageLabel(clip('a', 'done', { no_sound: null }))).toBe('ready')
+    expect(noSoundHint('no_track')).toMatch(/^This video has no sound\./)
+    expect(noSoundHint('silent_track')).toMatch(/^The sound of this video is silent from start to end\./)
+    expect(noSoundHint(null)).toBeUndefined()
   })
 
   it('treats unfinished clips of a running run as busy', () => {

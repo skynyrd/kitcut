@@ -4,6 +4,7 @@ model, or the `claude` CLI."""
 
 from __future__ import annotations
 
+import struct
 import threading
 import time
 import wave
@@ -25,13 +26,19 @@ def isolate_storage(monkeypatch, tmp_path: Path) -> Path:
     return media
 
 
-def write_wav(path: Path, seconds: float = 1.0) -> Path:
+def write_wav(path: Path, seconds: float = 1.0, *, sound: bool = False) -> Path:
+    """A 16 kHz mono WAV: digital silence, or with `sound` a faint hiss a few
+    steps above it (the quietest a clip with sound gets: only a clip without
+    any sound is all zeros, see `sources.no_sound`)."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    n = int(16000 * seconds)
+    hiss = struct.pack("<6h", 3, -2, 1, -3, 2, -1)
+    data = (hiss * (n // 6 + 1))[: 2 * n] if sound else b"\x00\x00" * n
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(16000)
-        w.writeframes(b"\x00\x00" * int(16000 * seconds))
+        w.writeframes(data)
     return path
 
 
@@ -66,7 +73,7 @@ def fake_media(monkeypatch, *, audio_s: float = 0.05, probe=None):
         t0 = audio.enter(Path(dst).parent.name)
         try:
             time.sleep(audio_s)
-            write_wav(Path(dst))
+            write_wav(Path(dst), sound=True)
         finally:
             audio.leave(Path(dst).parent.name, t0)
         return dst

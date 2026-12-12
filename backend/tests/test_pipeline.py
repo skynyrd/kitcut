@@ -31,7 +31,7 @@ from tests.fakes import FakeASR, Tracker, fake_media, isolate_storage, segments,
 @pytest.fixture
 def base(tmp_path, monkeypatch):
     """Fake media and recogniser; the real reel-wide steps (Claude off). The
-    fake sound is a second of silence, too little to plan an edit on: the
+    fake sound is a second of faint hiss, too little to plan an edit on: the
     subtitles are timed on the cut list's layout instead (what they fall
     back to when a reel has no plan)."""
     isolate_storage(monkeypatch, tmp_path)

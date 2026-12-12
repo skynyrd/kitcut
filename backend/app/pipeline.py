@@ -7,7 +7,9 @@ Per clip, in the reel's running order:
                  once, running ahead of the recogniser)
   transcribing   speech recognition + speech detection (`main.transcribe_clip`,
                  the same code the per-clip "Transcribe" button runs). The
-                 bottleneck: one clip at a time across the whole server.
+                 bottleneck: one clip at a time across the whole server. A
+                 clip silent by nature (`sources.no_sound`) has nothing to
+                 recognise and does not wait for it.
   cutting        apply the reel's cut settings (`main._apply_cut_params`, which
                  the editor used to trigger from the browser after each
                  transcription; it keeps hand edits)
@@ -117,6 +119,7 @@ class ClipRun:
     error: str | None = None
     note: str | None = None  # why it was skipped, or what is left to do
     needs: str = "all"  # "all": audio→transcribe→cut; "cut": already transcribed
+    no_sound: str | None = None  # silent by nature (`Project.no_sound`): nothing to transcribe
 
     def fraction(self) -> float:
         """How much of this clip's work is behind it, for the overall bar."""
@@ -528,6 +531,7 @@ class ReelRun:
                 "message": c.message,
                 "error": c.error,
                 "note": c.note,
+                "no_sound": c.no_sound,
                 "proxy": _proxy_state(main, c.id),
             })
         counts = {s: 0 for s in CLIP_STAGES}
@@ -629,7 +633,7 @@ class ReelRun:
             stage, note, needs = _classify(p)
             self.clips[cid] = ClipRun(
                 id=cid, name=p.name, duration=float(p.effective_duration() or 0.0),
-                stage=stage, note=note, needs=needs,
+                stage=stage, note=note, needs=needs, no_sound=p.no_sound,
             )
             added.append(cid)
         present = set(reel.clip_ids)
@@ -695,19 +699,20 @@ async def _audio_stage(run: ReelRun, c: ClipRun) -> None:
         if not finished and c.stage == "queued":
             run.set_stage(c, "audio", message="extracting audio")
 
-    def work() -> bool:
+    def work() -> tuple[bool, str | None]:
         if run.cancelled():  # queued work after a cancel ends here at once
-            return False
+            return False, None
         if not _in_reel(run.reel_id, c.id):
             raise _Removed()
         run.post(show_extracting)
-        sources.ensure_audio(c.id, fresh=True)
+        audio = sources.ensure_audio(c.id, fresh=True)
         _remember_export_probe(c.id)
         _measure_sound(c.id)
-        return True
+        p = storage.load_project(c.id)
+        return True, (sources.no_sound(p, audio) if p is not None else None)
 
     try:
-        ready = await run.loop.run_in_executor(_AUDIO_POOL, work)
+        ready, c.no_sound = await run.loop.run_in_executor(_AUDIO_POOL, work)
     except _Removed:
         run.set_stage(c, "skipped", note="removed from the reel")
         return
@@ -717,7 +722,7 @@ async def _audio_stage(run: ReelRun, c: ClipRun) -> None:
     finally:
         finished = True
     if ready and c.stage in ("queued", "audio"):
-        run.set_stage(c, "queued", message="audio ready")
+        run.set_stage(c, "queued", message="no sound: nothing to transcribe" if c.no_sound else "audio ready")
 
 
 async def _transcribe_stage(run: ReelRun, c: ClipRun) -> bool:
@@ -726,7 +731,8 @@ async def _transcribe_stage(run: ReelRun, c: ClipRun) -> bool:
     if not _in_reel(run.reel_id, c.id):
         run.set_stage(c, "skipped", note="removed from the reel")
         return False
-    run.set_stage(c, "transcribing", message="starting")
+    if c.no_sound is None:  # a silent clip is not shown as transcribing: it is done in a moment
+        run.set_stage(c, "transcribing", message="starting")
 
     def progress(value: float, message: str = "") -> None:
         def apply() -> None:
@@ -747,7 +753,8 @@ async def _transcribe_stage(run: ReelRun, c: ClipRun) -> bool:
         )
 
     try:
-        result = await run.loop.run_in_executor(_ASR_POOL, work)
+        # a clip that is silent by nature does not wait in line for the recogniser
+        result = await run.loop.run_in_executor(_CUT_POOL if c.no_sound else _ASR_POOL, work)
     except Exception as exc:  # noqa: BLE001
         if not _in_reel(run.reel_id, c.id):
             run.set_stage(c, "skipped", note="removed from the reel")
@@ -757,6 +764,7 @@ async def _transcribe_stage(run: ReelRun, c: ClipRun) -> bool:
     if result.get("removed"):
         run.set_stage(c, "skipped", note="removed from the reel")
         return False
+    c.no_sound = result.get("no_sound")
     run.processed[c.id] = time.time()
     return True
 
@@ -870,11 +878,17 @@ async def _wait_for_job(job: Job, cancelled: CancelledFn) -> None:
 
 async def _reel_steps(run: ReelRun) -> None:
     ready = []
+    silent = set()  # clips silent by nature: no words, nothing for these steps to read
     for cid, c in run.clips.items():
         p = storage.load_project(cid)
-        if p is not None and p.status == ProjectStatus.transcribed and not p.asset_id:
+        if p is None or p.status != ProjectStatus.transcribed or p.asset_id:
+            continue
+        if p.no_sound is not None:
+            silent.add(cid)
+        else:
             ready.append(cid)
-    ctx = RunContext(run.reel_id, run.options, dict(run.processed), ready)
+    processed = {cid: t for cid, t in run.processed.items() if cid not in silent}
+    ctx = RunContext(run.reel_id, run.options, processed, ready)
     for step, st in zip(REEL_STEPS, run.steps):
         if run.cancelled():
             st.state = "cancelled"
@@ -1037,7 +1051,7 @@ def status(reel_id: str) -> dict:
             "id": cid, "name": p.name, "duration": p.effective_duration(),
             "stage": stage, "progress": 1.0 if stage == "done" else 0.0,
             "message": "", "error": p.error if stage == "error" else None,
-            "note": note, "proxy": _proxy_state(main, cid),
+            "note": note, "no_sound": p.no_sound, "proxy": _proxy_state(main, cid),
         })
     counts["total"] = len(clips)
     return {

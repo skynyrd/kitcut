@@ -5,6 +5,7 @@ import type {
   AutocleanCounts,
   ClipStage,
   FolderScan,
+  NoSound,
   ProcessClip,
   ProcessStatus,
   ProcessStep,
@@ -46,8 +47,18 @@ export function orderFromFileDates(scan: Pick<FolderScan, 'files'>): boolean {
   return scan.files.some((f) => f.recorded_at_source === 'mtime')
 }
 
+/** What a clip silent by nature is, wherever a clip's state is named. */
+export const NO_SOUND_LABEL = 'No sound: kept whole'
+
+/** The longer word on it, for a tooltip. */
+export function noSoundHint(kind: NoSound | null | undefined): string | undefined {
+  if (!kind) return undefined
+  const what = kind === 'no_track' ? 'This video has no sound.' : 'The sound of this video is silent from start to end.'
+  return `${what} There is nothing to transcribe and no pause to cut, so it stays whole unless you cut it by hand.`
+}
+
 /** What the clip is doing, for one line in the panel / sidebar. */
-export function stageLabel(c: Pick<ProcessClip, 'stage' | 'progress' | 'note'>): string {
+export function stageLabel(c: Pick<ProcessClip, 'stage' | 'progress' | 'note' | 'no_sound'>): string {
   switch (c.stage) {
     case 'queued':
       return 'waiting'
@@ -58,7 +69,7 @@ export function stageLabel(c: Pick<ProcessClip, 'stage' | 'progress' | 'note'>):
     case 'cutting':
       return 'cutting silences'
     case 'done':
-      return 'ready'
+      return c.no_sound ? NO_SOUND_LABEL : 'ready'
     case 'error':
       return 'failed'
     case 'skipped':

@@ -746,6 +746,7 @@ def payload(rp: ReelPlan) -> dict:
             "pieces": len(mine),
             "frame": list(plan.fds[p.id]) if p.id in plan.fds else None,
             "source_missing": sources.is_missing(p.id),
+            "no_sound": p.no_sound,
             "picture": pictures[p.id],
         })
 
@@ -866,14 +867,14 @@ def clip_render_wav(p: Project) -> Path | None:
     src = storage.find_source(p.id)
     if src is None:
         raise sources.SourceError(status_code=404, detail="source not found")
+    if p.audio_rate is None:  # read when the clip was added: no sound stream (silence needs no original)
+        return None
     dst = render_wav_path(src)
     with _decode_lock(dst):
         if not src.exists():
             if dst.exists():
                 return dst
             raise sources.SourceMissing(src)
-        if p.audio_rate is None:  # read when the clip was added: no sound stream
-            return None
         try:
             return render.ensure_render_wav(src, dst, SOUND_SR)
         except audio_io.AudioIOError as exc:
@@ -881,8 +882,11 @@ def clip_render_wav(p: Project) -> Path | None:
 
 
 def full_sound_possible(clips: list[Project]) -> bool:
-    """Every clip's original can be read, or was decoded earlier."""
+    """Every clip's original can be read, or was decoded earlier (a clip
+    without a sound stream needs neither)."""
     for p in clips:
+        if p.audio_rate is None:
+            continue
         src = storage.find_source(p.id)
         if src is None or not (src.exists() or render_wav_path(src).exists()):
             return False

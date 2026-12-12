@@ -146,8 +146,35 @@ def ensure_audio(project_id: str, fresh: bool = False) -> Path:
             raise SourceMissing(src)
         if audio.exists() and (not fresh or audio_fresh(audio, src)):
             return audio
-        ffmpeg_utils.extract_audio(src, audio)
+        try:
+            ffmpeg_utils.extract_audio(src, audio)
+        except ffmpeg_utils.FFmpegError as exc:
+            # a sound stream that cannot be decoded: said in plain words, on one line
+            p = storage.load_project(project_id)
+            name = p.name if p is not None else src.name
+            raise ffmpeg_utils.FFmpegError(
+                f"The sound of “{name}” cannot be read: {ffmpeg_utils.ffmpeg_reason(str(exc))}") from exc
         return audio
+
+
+def no_sound(project, audio: Path) -> str | None:
+    """What a clip that is silent by nature is: "no_track" (its original has
+    no sound stream: `audio_rate` was read as None when it was added, and its
+    extracted sound is digital silence), "silent_track" (its sound stream is
+    digital silence from start to end, a camera with its microphone off), or
+    None for every clip with sound in it, however quiet. A clip that is silent
+    by nature has nothing to recognise and nothing to tell a cut by: it is
+    kept whole. A sound file that cannot be read counts as sound (whatever
+    reads it next reports why)."""
+    from .engine import audio_io
+
+    try:
+        silent = audio_io.is_digital_silence(audio)
+    except (audio_io.AudioIOError, OSError):
+        return None
+    if not silent:
+        return None
+    return "no_track" if project.audio_rate is None else "silent_track"
 
 
 def audio_if_available(project_id: str) -> Path | None:

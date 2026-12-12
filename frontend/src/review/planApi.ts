@@ -1,6 +1,6 @@
 /** The edit plan of a reel and what the Review screen does with it (backend:
  *  plan_api.py, planning.py, library_api.py). */
-import type { AssetKind, JobEvent, ReelOverlay } from '../api'
+import type { AssetKind, JobEvent, NoSound, ReelOverlay } from '../api'
 
 /** A duration as an exact fraction of a second: [num, den]. */
 export type FrameDuration = [number, number]
@@ -72,6 +72,7 @@ export interface PlanClip {
   pieces: number
   frame: FrameDuration | null
   source_missing: boolean
+  no_sound?: NoSound | null
   picture: ClipPicture | null
 }
 

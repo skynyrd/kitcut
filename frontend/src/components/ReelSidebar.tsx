@@ -1,5 +1,6 @@
 import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ClipSummary } from '../api'
+import { NO_SOUND_LABEL, noSoundHint } from '../processing'
 
 interface Props {
   clips: ClipSummary[]
@@ -74,6 +75,7 @@ export const ReelSidebar = memo(function ReelSidebar({
     if (stageText?.[c.id]) return stageText[c.id]
     if (busyIds.includes(c.id)) return 'transcribing…'
     if (c.asset_id) return 'library'
+    if (c.no_sound) return NO_SOUND_LABEL
     if (c.transcribed) return c.language ?? 'transcribed'
     return c.status
   }
@@ -123,7 +125,7 @@ export const ReelSidebar = memo(function ReelSidebar({
                 )}
                 {c.name}
               </span>
-              <span className="clip-sub">
+              <span className="clip-sub" title={noSoundHint(c.no_sound)}>
                 {c.duration != null ? `${c.duration.toFixed(1)}s` : '—'} · {statusText(c)}
                 {c.width != null && !c.proxy_ready && ' · optimizing…'}
               </span>

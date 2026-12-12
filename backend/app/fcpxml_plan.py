@@ -587,7 +587,8 @@ def export_reel_from_plan(
     if rendered:
         _soundtrack_children(pieces, trans, sd, half, soundtrack)
     else:
-        _clip_sound(pieces, seam_after, trans, sd, rate, options, warnings)
+        _clip_sound(pieces, seam_after, trans, sd, rate, options, warnings,
+                    silent={i for i, (c, _src) in enumerate(clips) if c.audio_rate is None})
 
     # ── subtitles: on the timeline grid, on the piece that carries them ──
     if titles is not None:
@@ -638,14 +639,17 @@ def export_reel_from_plan(
     # ── resources ──
     resources: list[str] = []
     for idx, ((clip, src), g) in enumerate(zip(clips, grids)):
+        if clip.audio_rate is None:  # an original without a sound stream: no audio here either
+            sound = f'hasAudio="0" format="f{idx}"'
+        else:
+            sound = (f'hasAudio="1" format="f{idx}" audioSources="1" audioChannels="2" '
+                     f'audioRate="{clip.audio_rate or 48000}"')
         resources.append(
             f'    <format id="f{idx}" name="FFVideoFormatRateUndefined" '
             f'frameDuration="{g.fd[0]}/{g.fd[1]}s" width="{clip.width or 1920}" '
             f'height="{clip.height or 1080}" colorSpace="1-1-1 (Rec. 709)"/>\n'
             f'    <asset id="a{idx}" name="{escape(clip.name)}" start="{_tf(g.t0, g.fd)}" '
-            f'duration="{_tf(g.n_frames, g.fd)}" hasVideo="1" hasAudio="1" '
-            f'format="f{idx}" audioSources="1" audioChannels="2" '
-            f'audioRate="{clip.audio_rate or 48000}">\n'
+            f'duration="{_tf(g.n_frames, g.fd)}" hasVideo="1" {sound}>\n'
             f'      <media-rep kind="original-media" src="{"file://" + quote(str(src.resolve()))}"/>\n'
             "    </asset>\n"
         )
@@ -788,8 +792,11 @@ def _cue_titles(pieces: list[_Piece], track: TitleTrack, seq_fd: tuple[int, int]
 
 
 def _clip_sound(pieces: list[_Piece], seam_after: dict[int, tuple[int, P.Seam]], trans: list[bool],
-                sd: Fraction, rate: int, options: ExportOptions, warnings: list[ExportWarning]) -> None:
-    """Fades and split edits for "clips" mode (see the module docstring)."""
+                sd: Fraction, rate: int, options: ExportOptions, warnings: list[ExportWarning],
+                silent: frozenset[int] | set[int] = frozenset()) -> None:
+    """Fades and split edits for "clips" mode (see the module docstring).
+    Pieces of the clips in ``silent`` (by index: originals without a sound
+    stream) have no sound to fade or to move: they get neither."""
     nseg = len(pieces)
     min_fade = _ceil_to(MIN_FADE_S, rate)
     split, fades = options.split_edits, options.fades
@@ -819,6 +826,8 @@ def _clip_sound(pieces: list[_Piece], seam_after: dict[int, tuple[int, P.Seam]],
             ext[i] = e
 
     for pc in pieces:
+        if pc.clip_idx in silent:
+            continue
         k = pc.k
         g = pc.grid
         cd = _frame_s(g.fd)

@@ -1,6 +1,7 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CutRegion, ReelTranscript as ReelTranscriptData, TranscriptClip } from '../api'
 import type { EditHistory } from '../editHistory'
+import { NO_SOUND_LABEL, noSoundHint } from '../processing'
 import { silenceRows, type SilenceRow } from './transcriptSilences'
 
 function fmt(seconds: number): string {
@@ -446,7 +447,11 @@ export const ReelTranscript = memo(function ReelTranscript({
                 {fmt(clip.offset)}
               </button>
             </div>
-            {clip.transcribed ? (
+            {clip.no_sound ? (
+              <p className="muted rt-row" title={noSoundHint(clip.no_sound)}>
+                {NO_SOUND_LABEL}
+              </p>
+            ) : clip.transcribed ? (
               items.map((it, i) => <Fragment key={i}>{it.node}</Fragment>)
             ) : (
               <p className="muted rt-row">not transcribed yet</p>

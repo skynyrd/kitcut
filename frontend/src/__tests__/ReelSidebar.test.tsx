@@ -109,4 +109,23 @@ describe("ReelSidebar Component", () => {
     expect(screen.getByText(/transcribing 40%/)).toBeInTheDocument();
     expect(screen.getByText("Stop transcribing")).toBeInTheDocument();
   });
+
+  it("says once and plainly that a clip without sound is kept whole", () => {
+    const silent: ClipSummary = {
+      ...mockClips[1],
+      id: "clip-3",
+      name: "broll.mp4",
+      status: "transcribed",
+      transcribed: true,
+      no_sound: "no_track",
+    };
+    const { container } = render(<ReelSidebar {...mockProps} clips={[mockClips[0], silent]} />);
+    const line = screen.getByText(/No sound: kept whole/);
+    expect(line).toHaveTextContent("200.0s · No sound: kept whole");
+    expect(line.getAttribute("title")).toMatch(/has no sound.*stays whole unless you cut it by hand/);
+    expect(container.querySelectorAll(".bad, .error, .error-box")).toHaveLength(0);
+    expect(screen.getAllByText(/No sound/)).toHaveLength(1);
+    // processed: nothing left to transcribe
+    expect(screen.getByText("Transcribe all")).toBeDisabled();
+  });
 });

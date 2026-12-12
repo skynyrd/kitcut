@@ -298,6 +298,74 @@ def test_rendered_mode_exact(tmp_path):
     assert root.find(".//format[@id='rSndF']") is not None
 
 
+def silent_reel():
+    """a (sound), b (an original without any sound stream), a again: two
+    junctions with a sub-frame offset and a crossfade each."""
+    a = clip("a", 25.0, tc="01:00:00:00")
+    b = clip("b", 25.0)
+    b.audio_rate = None
+    plan = make_plan([("a", 0, 100), ("b", 0, 150), ("a", 175, 60)], {"a": FD25, "b": FD25},
+                     deltas=(0.007, -0.004), xfades=(0.02, 0.05))
+    return pairs(a, b), plan
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_a_clip_without_sound_claims_none_in_clips_mode(split):
+    rc, plan = silent_reel()
+    out = export(rc, plan, split_edits=split, transitions=False)
+    root = ET.fromstring(out.xml)
+    a, b = root.find(".//asset[@id='a0']"), root.find(".//asset[@id='a1']")
+    assert (a.get("hasAudio"), a.get("audioSources"), a.get("audioChannels"), a.get("audioRate")) == (
+        "1", "1", "2", "48000")
+    assert b.get("hasVideo") == "1" and b.get("hasAudio") == "0"
+    assert {"audioSources", "audioChannels", "audioRate"}.isdisjoint(b.attrib)
+    els = spine_clips(out.xml)
+    assert [e.get("ref") for e in els] == ["a0", "a1", "a0"]
+    # its piece has no sound to fade, to move or to give a role
+    silent = els[1]
+    assert len(silent) == 0 and {"audioStart", "audioDuration", "audioRole", "srcEnable"}.isdisjoint(silent.attrib)
+    # its neighbours keep theirs, exactly as next to a clip with sound
+    rc2, plan2 = silent_reel()
+    rc2[1][0].audio_rate = RATE
+    with_sound = spine_clips(export(rc2, plan2, split_edits=split, transitions=False).xml)
+    for k in (0, 2):
+        assert fades(els[k])[:2] == fades(with_sound[k])[:2] != (0, 0)
+        assert (els[k].get("audioStart"), els[k].get("audioDuration")) == (
+            with_sound[k].get("audioStart"), with_sound[k].get("audioDuration"))
+    assert (els[0].get("audioStart") is not None) == split
+
+
+def test_a_clip_without_sound_in_rendered_mode_is_the_soundtracks_silence(tmp_path):
+    rc, plan = silent_reel()
+    total = sum(s.n for s in plan.segments) * Fraction(1, 25)
+    wav = write_wav(tmp_path / "s.wav", total)
+    out = export(rc, plan, soundtrack=wav, audio="rendered", transitions=True)
+    assert out.warnings == []
+    root = ET.fromstring(out.xml)
+    b = root.find(".//asset[@id='a1']")
+    assert b.get("hasAudio") == "0" and {"audioSources", "audioChannels", "audioRate"}.isdisjoint(b.attrib)
+    els = spine_clips(out.xml)
+    # like every piece: picture only, the soundtrack under it
+    assert all(e.get("srcEnable") == "video" and e.find("asset-clip").get("ref") == "rSnd" for e in els)
+    # the reel's timeline rate does not come from a clip without sound
+    first_silent = [(rc[1][0], rc[1][1]), (rc[0][0], rc[0][1])]
+    plan = make_plan([("b", 0, 150), ("a", 175, 60)], {"a": FD25, "b": FD25})
+    out = export(first_silent, plan, transitions=False)
+    assert ET.fromstring(out.xml).find(".//sequence").get("audioRate") == "48k"
+
+
+def test_a_clip_without_sound_passes_the_dtd(tmp_path):
+    require_dtd()
+    rc, plan = silent_reel()
+    total = sum(s.n for s in plan.segments) * Fraction(1, 25)
+    wav = write_wav(tmp_path / "s.wav", total)
+    for audio in ("clips", "rendered"):
+        for split in (False, True):
+            for tr in (True, False):
+                out = export(rc, plan, soundtrack=wav, audio=audio, split_edits=split, transitions=tr)
+                assert 'hasAudio="0"' in out.xml
+
+
 def test_version_is_declared_as_asked():
     rc, plan = small_plan()
     assert '<fcpxml version="1.11">' in export(rc, plan, version="1.11").xml

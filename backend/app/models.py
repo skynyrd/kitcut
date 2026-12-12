@@ -183,6 +183,11 @@ class Project(BaseModel):
     align_error: str | None = None
     status: ProjectStatus = ProjectStatus.created
     error: str | None = None
+    # silent by nature (`sources.no_sound`), found when the clip is processed:
+    # "no_track" (the original has no sound stream) or "silent_track" (its
+    # sound is digital silence throughout). Nothing is recognised in it and
+    # nothing cuts it automatically: it is kept whole unless cut by hand.
+    no_sound: Literal["no_track", "silent_track"] | None = None
     # Source-window trim (phase 21): only [src_in, src_out] of the source is
     # visible/kept. All per-clip data (words, cuts, silences, speech_regions)
     # stays in SOURCE time — the window just clamps it. A split duplicates the

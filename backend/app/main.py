@@ -264,7 +264,8 @@ def _clip_summary(p: Project) -> dict:
         "fps": p.fps,
         "status": p.status.value,
         "language": p.language,
-        "transcribed": bool(p.segments),
+        "transcribed": cutlib.is_transcribed(p),
+        "no_sound": p.no_sound,  # silent by nature: kept whole
         "proxy_ready": storage.proxy_path(p.id).exists(),
         "asset_id": p.asset_id,
         "source_missing": sources.is_missing(p.id),  # original's drive unplugged
@@ -896,16 +897,22 @@ def _apply_cut_params(project: Project, params: CutParams, reset: bool = False) 
     VAD speech is the keep-signal; runs only for unseen thresholds (memoized).
     The clip's sound measurements tell quiet long gaps (dead air) from b-roll
     and keep the trimming of the clip's ends off speech the detector missed.
+    A clip that is silent by nature (`Project.no_sound`) has neither: it gets
+    no automatic cuts.
     """
     audio = _ensure_audio(project.id)
+    if project.no_sound is None and not project.segments and not project.asset_id:
+        project.no_sound = sources.no_sound(project, audio)  # not processed yet, or words never found
 
-    if not project.speech_regions or project.speech_threshold != params.vad_threshold:
+    if project.no_sound is not None:
+        project.speech_regions, project.speech_threshold = [], params.vad_threshold
+    elif not project.speech_regions or project.speech_threshold != params.vad_threshold:
         project.speech_regions = _speech_regions_cached(
             project, audio, params.vad_threshold
         )
         project.speech_threshold = params.vad_threshold
 
-    wants_meter = (params.cut_dead_air or params.trim_edges) and not project.asset_id
+    wants_meter = (params.cut_dead_air or params.trim_edges) and not project.asset_id and not project.no_sound
     meter = deadair.meter_for(audio) if wants_meter else None
     gaps = cutlib.recompute_auto(project, project.speech_regions, params, meter)
     # reconcile against the OLD silences/cut_params before they're replaced
@@ -1179,6 +1186,20 @@ def transcribe_clip(
         # this one is transcribing); audio depends only on the source
         audio = sources.ensure_audio(project_id, fresh=True)
         check()
+
+        project.no_sound = sources.no_sound(project, audio)
+        if project.no_sound is not None:
+            # silent by nature: nothing for the recogniser (which would only
+            # make words up in the silence) and no speech to detect
+            if not storage.project_json_path(project_id).exists():
+                return {"removed": True}
+            project.segments, project.language = [], None
+            project.aligned, project.align_error = False, None
+            project.speech_regions = []
+            project.speech_threshold = project.cut_params.vad_threshold
+            project.status = ProjectStatus.transcribed
+            storage.save_project(project)
+            return {"language": None, "segments": 0, "no_sound": project.no_sound}
 
         project.status = ProjectStatus.transcribing
         storage.save_project(project)
