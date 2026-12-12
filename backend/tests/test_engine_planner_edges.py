@@ -205,6 +205,28 @@ def test_what_is_left_of_a_removed_word_goes_with_its_piece():
     clean(tk, p, pl, removed={k})
 
 
+def test_an_adjustment_for_a_seam_gone_with_its_piece_is_reported_unused():
+    """Two cuts leave 100 ms of a long pause, and the recogniser puts the next
+    word there: the piece holds no speech of its own and is dropped once the
+    seams around it are placed, so the cut before it is no seam of the plan.
+    An adjustment stored for that cut is reported unused."""
+    tk, f = scene(1)
+    p = talk_project(tk, seed=1, silence_cuts=False)
+    ws = tk.words
+    k = max(range(3, len(ws) - 3), key=lambda i: ws[i + 1].a0 - ws[i].a1)  # the longest pause
+    mid = 0.5 * (ws[k].a1 + ws[k + 1].a0)
+    p.cuts = [CutRegion(id="x", start=round(ws[k].a1 + 0.05, 3), end=round(mid - 0.05, 3)),
+              CutRegion(id="y", start=round(mid + 0.05, 3), end=round(ws[k + 1].a0 - 0.05, 3))]
+    w = p.segments[0].words[k + 1]
+    w.start, w.end = round(mid - 0.04, 3), round(mid + 0.04, 3)
+    gone = P.cut_key(p.id, p.cuts[0].start, p.cuts[0].end)
+    pl = PL.plan_clip(p, f, P.PlanParams(), fd=FD30, audio=tk.scene.x, adjust={gone: P.SeamAdjust(pause=0.3)})
+    ok(pl, p)
+    assert pl.stats["dropped_pieces"] == 1
+    assert [m.key for m in pl.seams] == [P.cut_key(p.id, p.cuts[0].start, p.cuts[1].end)]
+    assert pl.stats["unused_adjust"] == [gone]
+
+
 def test_split_clip_window():
     tk, f = scene(2)
     dur = tk.scene.x.size / tk.scene.sr

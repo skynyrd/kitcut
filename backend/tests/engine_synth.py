@@ -671,6 +671,60 @@ def talk_scene(seed: int, room_db: float, *, n_words: int = 60, sr: int = 16000,
     return Talk(sc, words, br_ev, ck_ev)
 
 
+def close_breath_talk(seed: int, room_db: float, *, n_sentences: int = 8, sr: int = 16000,
+                      lead_gap_s: tuple[float, float] = (0.005, 0.030),
+                      trail_gap_s: tuple[float, float] = (0.030, 0.070),
+                      silence_s: tuple[float, float] = (0.20, 0.30),
+                      stuck_s: tuple[float, float] | None = None, speech_db: float = -16.0) -> Talk:
+    """Sentences of four words; every pause between sentences holds breaths
+    right next to a word, in turn: an inhale ending ``lead_gap_s`` before the
+    next word's first sound (after ``silence_s`` of silence), an exhale
+    starting ``trail_gap_s`` after the word's last sound (then ``silence_s`` of
+    silence), or both. With ``stuck_s`` the inhales instead end abruptly that
+    far into the next word (nothing parts them from it). Pauses inside a sentence are
+    0.04-0.15 s, the third word of each sentence ends with a comma."""
+    b = SceneBuilder(sr=sr, seed=seed)
+    rng = np.random.default_rng(seed + 5151)
+    t = 0.6
+    words: list[TalkWord] = []
+    spans: list[list[Event]] = []
+    br_ev: list[Event] = []
+    n = 4 * n_sentences
+    for i in range(n):
+        k0 = len(b.events)
+        cls = "sentence" if i % 4 == 3 else ("clause" if i % 4 == 2 else "phrase")
+        s, e = b.word(t, level_db=speech_db + rng.uniform(-3, 3),
+                      onset=rng.choice([None, None, "s", "sh", "h"]), tail=rng.choice([None, None, "s"]),
+                      stop=bool(rng.random() < 0.3), n_syl=int(rng.integers(1, 4)),
+                      f0=float(rng.choice([90.0, 140.0, 250.0])))
+        spans.append([ev for ev in b.events[k0:] if ev.kind in ("syllable", "fricative", "burst")])
+        words.append(TalkWord(f" w{i}", s, e, 0.0, 0.0, cls))
+        if cls != "sentence" or i == n - 1:
+            t = e + rng.uniform(0.04, 0.15)
+            continue
+        kind = (i // 4) % 3
+        t = e
+        if kind in (1, 2):  # exhale after the word
+            ex0 = e + rng.uniform(*trail_gap_s)
+            ed = rng.uniform(0.2, 0.35)
+            br_ev.append(b.breath(ex0, ed, level_db=speech_db - rng.uniform(16, 22), exhale=True))
+            t = ex0 + ed
+        t += rng.uniform(*silence_s)
+        if kind in (0, 2):  # inhale into the next word
+            bd = rng.uniform(0.3, 0.45)
+            end = t + bd
+            nxt = end + (rng.uniform(*lead_gap_s) if stuck_s is None else -rng.uniform(*stuck_s))
+            br_ev.append(b.breath(t, bd, level_db=speech_db - rng.uniform(14, 20),
+                                  fall=0.4 if stuck_s is None else 0.1))
+            t = nxt
+    for w in words:
+        w.text += {"sentence": ".", "clause": ",", "phrase": ""}[w.cls]
+    sc = b.render(t + 0.6, room_db=room_db)
+    for w, evs in zip(words, spans):
+        w.a0, w.a1 = _word_span(sc, evs)
+    return Talk(sc, words, br_ev, [])
+
+
 def talk_project(talk: Talk, *, clip_id: str = "clip", fps: float = 30.0, seed: int = 0,
                  jitter_s: float = 0.04, max_err_s: float = 0.08, end_bias_s: float = 0.0,
                  silence_cuts: bool = True, removed: set[int] | frozenset = frozenset(),

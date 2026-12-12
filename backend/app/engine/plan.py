@@ -92,11 +92,18 @@ class PlanParams:
     lead_min_s: float = 0.03        # keep at least this much before the start of the right speech (pre-roll)
     short_pause_frac: float = 0.5   # flag short_pause when the pause is under this fraction of its target
     # Breaths (atomic: a cut point never lies inside one)
-    breath_min_pause_frac: float = 0.5  # breaths="remove": drop breaths while the quiet material left
-    #                                     still gives this fraction of the target pause
     breath_keep_max: float = 1.6    # breaths="keep": keep an inhale before the right speech while the
     #                                 pause stays under target × this
     breath_direct_s: float = 0.30   # ... an inhale counts as "directly before" the speech within this
+    split_quiet_db: float = 4.0     # a breath touching a word is parted from it by a dip: frames this close to
+    split_rise_s: float = 0.02      # the floor (as quiet_db), within this of the breath's edge (the word's rise or
+    #                                 decay may reach that far into it). Without such a dip they cannot be parted
+    close_margin_s: float = 0.010   # a breath removed right next to a word (too close for the usual tail /
+    #                                 lead plus obstacle_margin_s): the cut goes in the dip between them, this
+    #                                 far from the breath (at most half the dip), the rest is the tail / lead.
+    #                                 A cut 10 ms off a breath that is faint at its edge, with a crossfade that
+    #                                 reaches neither, is clean; a longer margin would only shorten the pause
+    close_edge_s: float = 0.002     # ... and never closer than this to either (when the frame grid forces a move)
     # Speech proper, built per active run from the features
     core_above_floor_db: float = 12.0        # nucleus frames: this far above the floor ...
     core_voiced_above_floor_db: float = 6.0  # ... or voiced (voicing ≥ core_voicing) and this far above
