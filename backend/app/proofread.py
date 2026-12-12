@@ -873,6 +873,21 @@ def _applied_order(c: dict) -> tuple[int, float]:
     return int(c.get("applied_seq") or 0), float(c.get("applied_at") or 0)
 
 
+def _later_on_same_words(corrections: list[dict], c: dict) -> dict | None:
+    """An applied correction that was applied after `c` and shares a word
+    with it. Undoing `c` first would put back texts the later one never saw,
+    and the later one could then not be undone any more."""
+    mine = {(int(s), int(i)) for s, i in c.get("words") or []}
+    for o in corrections:
+        if o is c or o.get("status") != "applied" or o.get("clip_id") != c.get("clip_id"):
+            continue
+        if _applied_order(o) > _applied_order(c) and mine & {
+            (int(s), int(i)) for s, i in o.get("words") or []
+        }:
+            return o
+    return None
+
+
 def _carry_applied(
     previous: dict, clips: list[Project], unread: Callable[[dict], bool] | None = None
 ) -> list[dict]:
@@ -989,6 +1004,7 @@ def spread_times(start: float, end: float, tokens: list[str]) -> list[tuple[floa
 # ---- apply / revert / reject ----------------------------------------------------------------------------
 
 _STALE = "transcript changed since the analysis"
+_LATER = "a correction applied later changed these words too; undo that one first"
 
 
 def _resolve(project: Project, c: dict) -> list[Word] | None:
@@ -1292,7 +1308,9 @@ def apply_corrections(
 def revert_corrections(reel_id: str, ids: list[str] | str) -> dict:
     """Undo applied corrections (`"all"`: every applied one, latest first):
     the words get back their exact previous texts, timings and count, and
-    the correction is "suggested" again."""
+    the correction is "suggested" again. A correction is not undone while
+    one applied after it still sits on some of its words (the skip names it
+    in `blocked_by`); asked for together, both are undone, the later first."""
     with LOCK:
         result = _require_result(reel_id)
         reel = storage.load_reel(reel_id)
@@ -1315,6 +1333,10 @@ def revert_corrections(reel_id: str, ids: list[str] | str) -> dict:
             project = _clip_for(reel, projects, c["clip_id"])
             if project is None:
                 skipped.append({"id": c["id"], "reason": "clip is no longer in the reel"})
+                continue
+            later = _later_on_same_words(corrections, c)
+            if later is not None:
+                skipped.append({"id": c["id"], "reason": _LATER, "blocked_by": later["id"]})
                 continue
             reason, edits = _revert_one(project, c, ac)
             if reason is not None:

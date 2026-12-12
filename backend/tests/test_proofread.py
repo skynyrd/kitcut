@@ -978,7 +978,7 @@ class TestStacks:
         cx = {c["id"]: c for c in proofread.load_result("r1")["corrections"]}[x["id"]]
         assert all(t is None for t in cx["word_texts"])
         out = proofread.revert_corrections("r1", [x["id"]])
-        assert out["skipped"] == [{"id": x["id"], "reason": proofread._STALE}]
+        assert out["skipped"] == [{"id": x["id"], "reason": proofread._LATER, "blocked_by": y}]
         # undoing y gives x back exactly its words and texts
         proofread.revert_corrections("r1", [y])
         cx = {c["id"]: c for c in proofread.load_result("r1")["corrections"]}[x["id"]]
@@ -1001,6 +1001,34 @@ class TestStacks:
         assert proofread.analyze_reel("r1")["applied_before"] == 3  # all three stay listed
         out = proofread.revert_corrections("r1", "all")
         assert out["reverted"] == ids[::-1] and out["skipped"] == []
+        assert raw("a") == original
+
+    def test_an_older_fix_waits_for_a_later_one_on_the_same_word(self, media, stub, monkeypatch):
+        """Undoing the older of two fixes that share a word would put back a
+        text the later one never saw, and the later one could then never be
+        undone. So the older one is refused until the later one is undone."""
+        _demo(monkeypatch, PUNCT)
+        original = raw("a")
+        x = by_text()["geldi"]["id"]
+        proofread.apply_corrections("r1", [x])
+        # a later run fixes the word before it and leaves "geldi." as it is
+        fixes(monkeypatch, ("aldım geldi.", "aldım, geldi.", "punctuation", 0.9))
+        proofread.analyze_reel("r1")
+        y = by_text()["aldım geldi."]["id"]
+        assert proofread.apply_corrections("r1", [y])["applied"] == [y]
+        assert texts("a")[5:] == [" aldım,", " geldi."]
+        out = proofread.revert_corrections("r1", [x])
+        assert out == {"reverted": [], "unknown": [],
+                       "skipped": [{"id": x, "reason": proofread._LATER, "blocked_by": y}]}
+        assert texts("a")[5:] == [" aldım,", " geldi."]  # nothing changed
+        # one at a time, the later one first
+        assert proofread.revert_corrections("r1", [y])["reverted"] == [y]
+        assert proofread.revert_corrections("r1", [x])["reverted"] == [x]
+        assert raw("a") == original
+        # asked for together, both are undone in the right order
+        proofread.apply_corrections("r1", [x])
+        proofread.apply_corrections("r1", [y])
+        assert proofread.revert_corrections("r1", [x, y])["reverted"] == [y, x]
         assert raw("a") == original
 
     def test_undo_order_is_the_order_of_applying(self, media, stub, monkeypatch):
