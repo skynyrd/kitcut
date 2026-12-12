@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1199,6 +1200,7 @@ def transcribe_clip(
             project.speech_regions = []
             project.speech_threshold = project.cut_params.vad_threshold
             project.status = ProjectStatus.transcribed
+            project.transcribed_at = time.time()
             storage.save_project(project)
             return {"language": None, "segments": 0, "no_sound": project.no_sound}
 
@@ -1235,6 +1237,7 @@ def transcribe_clip(
         )
         project.speech_threshold = project.cut_params.vad_threshold
         project.status = ProjectStatus.transcribed
+        project.transcribed_at = time.time()
         storage.save_project(project)
         return {
             "language": result["language"],
@@ -1325,6 +1328,7 @@ def reset_transcription(project_id: str) -> Project:
     project.status = ProjectStatus.created
     project.segments = []
     project.language = None
+    project.transcribed_at = None
     storage.save_project(project)
     return project
 

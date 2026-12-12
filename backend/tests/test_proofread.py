@@ -1199,6 +1199,16 @@ class TestSomeClips:
         p.segments[0].words[0].removed = True
         storage.save_project(p)
         assert proofread.unread_clips("r1", proofread.load_result("r1")) == []
+        # a clip whose words were recognised again since it was read is to read again
+        p = storage.load_project("b")
+        p.transcribed_at = proofread.load_result("r1")["read_clips"]["b"] - 1  # before the reading
+        storage.save_project(p)
+        assert proofread.unread_clips("r1", proofread.load_result("r1")) == []
+        p.transcribed_at = time.time()
+        storage.save_project(p)
+        assert [c["id"] for c in proofread.unread_clips("r1", proofread.load_result("r1"))] == ["b"]
+        proofread.analyze_reel("r1", clip_ids=["b"])
+        assert proofread.unread_clips("r1", proofread.load_result("r1")) == []
         # a clip transcribed since is to read
         storage.save_project(clip("e", flow("tekrar gittik")))
         assert [c["id"] for c in proofread.unread_clips("r1", proofread.load_result("r1"))] == ["e"]

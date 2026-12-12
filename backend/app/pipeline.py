@@ -230,14 +230,18 @@ def _proofread_jobs() -> dict[str, str]:
 
 def _proofread_todo(ctx: RunContext) -> list[str]:
     """The transcribed clips the proofreading has not read as they are now:
-    never read completely, or transcribed by this run after it read them. A
-    result from before results named the clips they read counts every clip
-    this run did not transcribe as read (as the clean-up does)."""
-    read = proofread.read_clips(proofread.load_result(ctx.reel_id))
+    never read completely, or transcribed after it read them (by this run,
+    or by the clip's own button before it). A result from before results
+    named the clips they read counts every clip this run did not transcribe
+    as read (as the clean-up does)."""
+    result = proofread.load_result(ctx.reel_id)
+    read = proofread.read_clips(result)
     if read is None:
         return [cid for cid in ctx.ready if cid in ctx.processed]
+    unread = {c["id"] for c in proofread.unread_clips(ctx.reel_id, result)}
     return [cid for cid in ctx.ready
-            if cid not in read or read[cid] < ctx.processed.get(cid, float("-inf"))]
+            if cid not in read or cid in unread
+            or read[cid] < ctx.processed.get(cid, float("-inf"))]
 
 
 def _proofread_skip(ctx: RunContext) -> str | None:
@@ -262,7 +266,7 @@ async def _proofread_run(ctx: RunContext, progress: ProgressFn, cancelled: Cance
     corrections it finds that are safe for their kind applied; the others
     stay suggestions to check. Registered as the reel's proofreading job, so
     GET /api/reels/{id}/proofread shows it running."""
-    todo = _proofread_todo(ctx)
+    todo = await asyncio.to_thread(_proofread_todo, ctx)  # it reads the clips
     job = await _run_as_job(
         ctx, progress, cancelled,
         kind="proofread",
@@ -353,15 +357,31 @@ async def _subtitles_run(ctx: RunContext, progress: ProgressFn, cancelled: Cance
     }
 
 
+def _transcribed_since(ctx: RunContext, at: float | None) -> bool:
+    """A clip was transcribed after `at` (by its own button: this run did
+    not): its words are new, and what was removed from them is back."""
+    if at is None:
+        return False
+    for cid in ctx.ready:
+        p = storage.load_project(cid)
+        if p is not None and p.transcribed_at is not None and p.transcribed_at > at:
+            return True
+    return False
+
+
 def _autoclean_skip(ctx: RunContext) -> str | None:
     if not ctx.options.autoclean:
         return "turned off"
     if not ctx.ready:
         return "no transcribed clips"
-    if not ctx.processed and autoclean.load_result(ctx.reel_id) is not None:
-        # nothing new since the last clean-up: running it again would only
-        # re-apply suggestions the user may have reverted on purpose
-        return "no new clips since the last clean-up"
+    if not ctx.processed:
+        result = autoclean.load_result(ctx.reel_id)
+        if result is not None and not _transcribed_since(
+            ctx, result.get("read_at") or result.get("created_at")
+        ):
+            # nothing new since the last clean-up: running it again would only
+            # re-apply suggestions the user may have reverted on purpose
+            return "no new clips since the last clean-up"
     return None
 
 

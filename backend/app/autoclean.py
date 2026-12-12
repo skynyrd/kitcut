@@ -558,6 +558,7 @@ def analyze_reel(
 
     check()
     progress(0.02, "reading transcripts")
+    read_at = time.time()
     clips = reeltext.load_clips(reel_id)
     shapes = {p.id: reeltext.clip_shape(p) for p in clips}
     t = build_transcript(clips)
@@ -616,6 +617,7 @@ def analyze_reel(
         "version": RESULT_VERSION,
         "reel_id": reel_id,
         "created_at": time.time(),
+        "read_at": read_at,  # the words as they were then (a clip transcribed since is new to it)
         "engine": "claude" if llm_info.get("used") else "lexicon",
         "llm": llm_info,
         "parts": len(chunks),

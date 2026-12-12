@@ -426,6 +426,23 @@ class TestReelSteps:
         assert len(env.cleanups) == 1
         assert step(run, "autoclean")["message"] == "no new clips since the last clean-up"
 
+    def test_cleanup_runs_again_for_a_clip_transcribed_again_by_its_own_button(self, env):
+        ids = make_reel(env.tmp, 2)
+        run_pipeline("reel_t")
+        autoclean.save_result("reel_t", {"suggestions": [], "read_at": time.time()})  # that run's clean-up
+        run = run_pipeline("reel_t")
+        assert len(env.cleanups) == 1
+        # its words are new, and what was removed from them is back
+        main_mod.transcribe_clip(ids[0], "small", None, lambda *a: None, lambda: False)
+        run = run_pipeline("reel_t")
+        assert set(stages(run).values()) == {"skipped"}  # nothing to transcribe or cut
+        assert len(env.cleanups) == 2 and step(run, "autoclean")["state"] == "done"
+        # a result that says only when it was stored is compared by that
+        autoclean.save_result("reel_t", {"suggestions": [], "created_at": time.time()})
+        run = run_pipeline("reel_t")
+        assert len(env.cleanups) == 2
+        assert step(run, "autoclean")["message"] == "no new clips since the last clean-up"
+
     def test_real_cleanup_without_claude_reports_it_plainly(self, base, monkeypatch):
         def with_filler(*a, **kw):
             out = base.asr(*a, **kw)
@@ -504,6 +521,31 @@ class TestProofreadingAndSubtitles:
         later = make_reel(env.tmp, 1, start=7)
         run_pipeline("reel_t")
         assert env.proofreads[-1]["clip_ids"] == later and len(env.proofreads) == 4
+
+    def test_a_clip_transcribed_again_by_its_own_button_is_read_again(self, env):
+        ids = make_reel(env.tmp, 2)
+        run_pipeline("reel_t")
+        read = proofread.read_clips(proofread.load_result("reel_t"))
+        assert all(storage.load_project(c).transcribed_at <= read[c] for c in ids)
+        with TestClient(main_mod.app) as client:
+            assert client.get("/api/reels/reel_t/proofread").json()["unread_clips"] == []
+            job = client.post(f"/api/projects/{ids[1]}/transcribe", json={"model_size": "small"}).json()
+            for _ in range(300):
+                if client.get(f"/api/jobs/{job['job_id']}").json()["state"] in ("done", "error"):
+                    break
+                time.sleep(0.02)
+            # its words are new, and what was corrected in them is gone: it is named as not read
+            assert [c["id"] for c in client.get("/api/reels/reel_t/proofread").json()["unread_clips"]] == [ids[1]]
+        # the next run has nothing to transcribe or cut, and reads that clip
+        run = run_pipeline("reel_t")
+        assert set(stages(run).values()) == {"skipped"}
+        assert len(env.proofreads) == 2 and env.proofreads[-1]["clip_ids"] == [ids[1]]
+        run = run_pipeline("reel_t")
+        assert len(env.proofreads) == 2
+        assert step(run, "proofread")["message"] == "nothing new to proofread since the last proofreading"
+        # a transcription thrown away is forgotten with its words
+        with TestClient(main_mod.app) as client:
+            assert client.post(f"/api/projects/{ids[0]}/reset-transcription").json()["transcribed_at"] is None
 
     def test_a_failing_step_leaves_the_next_ones_running(self, env):
         make_reel(env.tmp, 2)

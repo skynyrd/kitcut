@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { ClipSummary } from '../api'
 import { NO_SOUND_LABEL, noSoundHint } from '../processing'
 
@@ -87,7 +87,7 @@ export const ReelSidebar = memo(function ReelSidebar({
         <span className="muted">{clips.length}</span>
       </div>
 
-      <ol className="clip-list">
+      <ol className="clip-list" style={{ '--min-rows': Math.min(clips.length, 3) } as CSSProperties}>
         {clips.map((c, i) => (
           <Fragment key={c.id}>
             {i % pageSize === 0 && clips.length > pageSize && (
@@ -175,9 +175,21 @@ export const ReelSidebar = memo(function ReelSidebar({
         <button onClick={() => fileRef.current?.click()} disabled={!!progressMsg || isTranscribingAny}>
           + Add videos
         </button>
-        {!isTranscribingAny && (
-          <button onClick={onTranscribeAll} disabled={allTranscribed || !clips.length || !!progressMsg}>
+        {!isTranscribingAny && !allTranscribed && (
+          <button onClick={onTranscribeAll} disabled={!clips.length || !!progressMsg}>
             Transcribe all
+          </button>
+        )}
+        {!isTranscribingAny && allTranscribed && (
+          // the same run: with nothing left to transcribe it only does the steps after the
+          // clips, for what they have not covered (a clip transcribed again, for one, or
+          // every clip of a video from before these steps existed)
+          <button
+            onClick={onTranscribeAll}
+            disabled={!!progressMsg}
+            title="Proofreading, clean-up and subtitles for what they have not covered yet, such as a clip transcribed again. Nothing is transcribed again."
+          >
+            Process changes
           </button>
         )}
         {isTranscribingAny && (

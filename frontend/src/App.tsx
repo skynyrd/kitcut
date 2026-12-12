@@ -809,6 +809,9 @@ function App() {
   }, [])
 
   function transcribeClip(id: string): Promise<void> {
+    // the job's last message ("detecting speech…") is not left standing once it has ended:
+    // the clip list takes any message as "busy" and keeps its buttons off
+    const endProgress = () => setProgressMsg((m) => (m === 'uploading…' ? m : ''))
     return new Promise((resolve) => {
       startTranscribe(
         id,
@@ -843,6 +846,7 @@ function App() {
               }
               if (id === activeIdRef.current) await loadEditingState(id)
               setBusyIds((s) => s.filter((x) => x !== id))
+              endProgress()
               close()
               resolve()
             } else if (ev.state === 'error') {
@@ -857,6 +861,7 @@ function App() {
                 setError(ev.error || 'transcription failed')
               }
               setBusyIds((s) => s.filter((x) => x !== id))
+              endProgress()
               close()
               resolve()
             }

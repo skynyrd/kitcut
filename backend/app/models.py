@@ -188,6 +188,10 @@ class Project(BaseModel):
     # sound is digital silence throughout). Nothing is recognised in it and
     # nothing cuts it automatically: it is kept whole unless cut by hand.
     no_sound: Literal["no_track", "silent_track"] | None = None
+    # when its words were last recognised (epoch seconds; None for a clip
+    # recognised before this was kept). Proofreading counts the clip as not
+    # read when this is later than its reading of it.
+    transcribed_at: float | None = None
     # Source-window trim (phase 21): only [src_in, src_out] of the source is
     # visible/kept. All per-clip data (words, cuts, silences, speech_regions)
     # stays in SOURCE time — the window just clamps it. A split duplicates the

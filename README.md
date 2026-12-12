@@ -60,7 +60,10 @@ same browser are refused. To use it from another device on your network, start i
    soundtrack or each clip's own sound, and the subtitles as titles) or a video file (H.264 or
    HEVC, with the subtitles burned in or as `.srt`/`.vtt` files next to it).
 6. **Edit** is the timeline and transcript editor for everything else: the order of the
-   clips, words removed by hand, the cut settings of a single clip.
+   clips, words removed by hand, the cut settings of a single clip. A clip transcribed again
+   there (*Re-transcribe*) starts over with the recogniser's words; *Process changes* under
+   the clip list then proofreads it, cleans it up and brings the subtitles up to date. The
+   same button runs these steps on a video transcribed before kitcut had them.
 
 Review, Subtitles and Shorts open where they were left: the same moment of the video, the
 same cut, the same short.

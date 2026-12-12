@@ -22,7 +22,7 @@ Pipeline (`analyze_reel`):
 
 A result names the clips it has read completely, with the time the reading
 started (`read_clips`). The processing pipeline reads only the clips that
-are new since then, or that it transcribed again: a second run does not ask
+are new since then, or that were transcribed again: a second run does not ask
 Claude about words it has read, and leaves alone what the user decided about
 them. A correction the user undid is marked `reverted`; found again on the
 same words, it stays marked, and automatic mode never applies it again (as a
@@ -668,17 +668,26 @@ def read_clips(result: dict | None) -> dict[str, float] | None:
     return dict(clips) if isinstance(clips, dict) else None
 
 
+def _read_as_it_is(p: Project, read: dict[str, float]) -> bool:
+    """The clip was read completely, and its words were not recognised again
+    since (the clip's own "Transcribe" replaces them, and what was corrected
+    in them with them)."""
+    at = read.get(p.id)
+    return at is not None and (p.transcribed_at is None or p.transcribed_at <= at)
+
+
 def unread_clips(reel_id: str, result: dict | None) -> list[dict]:
-    """The reel's transcribed clips this result has not read completely, in
-    reel order ([{"id", "name"}]): added or transcribed for the first time
-    since it ran, or a part of them failed. Empty without a result (nothing
-    was read at all, which its absence says) and for a result stored before
-    results named the clips they read."""
+    """The reel's transcribed clips this result has not read completely as
+    they are now, in reel order ([{"id", "name"}]): added, transcribed for
+    the first time or transcribed again since it read them, or a part of
+    them failed. Empty without a result (nothing was read at all, which its
+    absence says) and for a result stored before results named the clips
+    they read."""
     read = read_clips(result)
     if not result or read is None:
         return []
     return [{"id": p.id, "name": p.name} for p in reeltext.load_clips(reel_id)
-            if p.segments and p.id not in read]
+            if p.segments and not _read_as_it_is(p, read)]
 
 
 # ---- analysis -------------------------------------------------------------------------------------

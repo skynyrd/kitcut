@@ -384,6 +384,7 @@ class TestAnalyze:
         assert "KITCUT_LLM=off" in res["llm"]["error"]
         assert any("Claude was not used" in w for w in res["warnings"])
         assert [s["text"] for s in res["suggestions"]] == ["ııı", "ben"]
+        assert res["read_at"] <= res["created_at"]  # when it read the words, when it was stored
         assert autoclean.result_path("r1").name == "r1.autoclean.json"
         # the sidecar never parses as a reel
         assert [r.id for r in storage.list_reels()] == ["r1"]

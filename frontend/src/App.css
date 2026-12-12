@@ -36,6 +36,13 @@
   max-height: calc(100vh - 24px);
 }
 
+/* Edit's side panel in a window too short for everything in it: it scrolls as
+   a whole, and the clip list keeps its rows (see .clip-list). Review's side
+   column sizes its own lists. */
+.reel-sidebar:not(.rv-side) {
+  overflow-y: auto;
+}
+
 .reel-sidebar-head {
   display: flex;
   align-items: baseline;
@@ -56,7 +63,9 @@
   gap: 6px;
   overflow-y: auto;
   flex: 1 1 auto;
-  min-height: 0;
+  /* the panels under it never squeeze it below three clips (all of them, when
+     there are fewer): a row is 70px and the gap 6px */
+  min-height: calc(var(--min-rows, 3) * 76px - 6px);
 }
 
 .clip-item {
