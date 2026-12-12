@@ -9,6 +9,7 @@ the truth of that speech."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import random
@@ -42,6 +43,7 @@ pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("
 FPS = 30
 REEL = "reel1"
 REEL_NAME = "Deneme: ışık / gölge"
+ENQUEUE_PROXY = main_mod._enqueue_proxy  # the real one; the tests' world has none running
 
 
 def ffmpeg(*args: str) -> None:
@@ -94,6 +96,7 @@ def world(footage, monkeypatch, tmp_path):
     monkeypatch.setattr(planning, "_plans", OrderedDict())
     monkeypatch.setattr(planning, "_features", OrderedDict())
     monkeypatch.setattr(planning, "_warming", {})
+    monkeypatch.setattr(planning, "_pictures", {})
     monkeypatch.setattr(plan_api, "_export_jobs", {})
     monkeypatch.setattr(main_mod, "_enqueue_proxy", lambda cid: None)
     # the originals live on a "drive" that can be unplugged: a folder that goes away
@@ -220,7 +223,8 @@ class TestPlan:
         calls = []
         real = planning.planner.plan_reel
         monkeypatch.setattr(planning.planner, "plan_reel", lambda *a, **k: calls.append(1) or real(*a, **k))
-        assert planning.build(REEL) is first and calls == []
+        again = planning.build(REEL)
+        assert again.plan is first.plan and again.tag == first.tag and calls == []
         # an edit in the editor: three words removed from the first clip
         p = storage.load_project("clip1")
         for w in p.segments[0].words[4:7]:
@@ -426,6 +430,308 @@ class TestSeamAdjust:
 # ---------------------------------------------------------------------------
 # The finished sound as a byte stream
 # ---------------------------------------------------------------------------
+class TestPicture:
+    def test_every_clip_says_where_its_picture_is(self, world):
+        clips = world.plan()["clips"]
+        for c, clip in zip(clips, world.footage):
+            pic = c["picture"]
+            # no proxy yet: the original, whose picture and sound start together
+            assert pic["kind"] == "original" and pic["zero"] == 0.0
+            assert pic["url"] == f"/api/projects/{c['id']}/proxy?v={pic['v']}"
+            r = world.client.get(pic["url"], headers={"Range": "bytes=0-99"})
+            assert r.status_code == 206 and r.content == clip.path.read_bytes()[:100]
+        assert clips[0]["picture"]["v"] != clips[1]["picture"]["v"]
+
+    def late_original(self, clip_id: str, tmp_path: Path) -> Path:
+        """Give the clip an original whose sound starts a quarter of a second
+        before its first frame."""
+        both, late = tmp_path / "both.mp4", tmp_path / "late.mp4"
+        ffmpeg("-f", "lavfi", "-i", f"testsrc=s=64x36:r={FPS}:d=2",
+               "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(both))
+        ffmpeg("-itsoffset", "0.25", "-i", str(both), "-i", str(both), "-map", "0:v", "-map", "1:a", "-c", "copy",
+               str(late))
+        real = Path(os.path.realpath(storage.find_source(clip_id)))
+        real.unlink()  # a link to the shared footage: replace it, do not write through it
+        shutil.copy(late, real)
+        return real
+
+    def old_proxy(self, clip_id: str) -> Path:
+        """The clip's proxy as kitcut built it before proxies started at the
+        first video frame."""
+        proxy = storage.proxy_path(clip_id)
+        ffmpeg("-i", str(storage.find_source(clip_id)), "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264",
+               "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(proxy))
+        return proxy
+
+    def test_an_original_whose_picture_starts_after_its_sound(self, world, tmp_path):
+        before = planning.clip_picture("clip1")
+        self.late_original("clip1", tmp_path)
+        pic = planning.clip_picture("clip1")
+        # its clock starts with the sound: the first frame is a quarter of a second in
+        assert pic["kind"] == "original" and pic["zero"] == pytest.approx(0.25, abs=0.002)
+        assert pic["v"] != before["v"]
+        # the proxy kitcut builds of it starts with the first frame
+        main_mod._build_proxy_blocking("clip1")
+        proxy = planning.clip_picture("clip1")
+        assert proxy["kind"] == "proxy" and proxy["zero"] == 0.0
+        assert proxy["v"] != pic["v"] and proxy["url"].endswith(proxy["v"])  # a new address for the new file
+        assert world.plan()["clips"][0]["picture"] == proxy
+        assert world.plan()["clips"][1]["picture"]["kind"] == "original"
+
+    def test_an_older_proxy_is_built_again_when_its_original_calls_for_it(self, world, tmp_path):
+        # picture and sound of the original start together: the older proxy is as good as a new one
+        fine = self.old_proxy("clip2")
+        stamp = fine.stat().st_mtime_ns
+        assert not planning.proxy_checked("clip2")  # not looked at yet
+        assert not planning.proxy_is_stale("clip2") and planning.proxy_checked("clip2")
+        main_mod._build_proxy_blocking("clip2")
+        assert fine.stat().st_mtime_ns == stamp and not ffmpeg_utils.proxy_is_exact(fine)  # left alone
+        assert planning.clip_picture("clip2")["zero"] == 0.0
+        # the original's picture starts after its sound: the older proxy shows every frame late
+        self.late_original("clip1", tmp_path)
+        late = self.old_proxy("clip1")
+        assert planning.proxy_is_stale("clip1") and not planning.proxy_checked("clip1")
+        waiting = planning.clip_picture("clip1")
+        assert waiting["kind"] == "proxy"  # shown meanwhile
+        main_mod._build_proxy_blocking("clip1")
+        assert ffmpeg_utils.proxy_is_exact(late)
+        assert not planning.proxy_is_stale("clip1") and planning.proxy_checked("clip1")
+        pic = planning.clip_picture("clip1")
+        assert pic["kind"] == "proxy" and pic["zero"] == 0.0 and pic["v"] != waiting["v"]
+
+    def test_an_older_proxy_waits_for_its_drive(self, world, tmp_path, monkeypatch):
+        self.late_original("clip1", tmp_path)
+        self.old_proxy("clip1")
+        world.unplug()
+        calls = []
+        real = planning._measure_zero
+        monkeypatch.setattr(planning, "_measure_zero", lambda path: calls.append(Path(path).name) or real(path))
+        for _ in range(3):
+            assert planning.clip_picture("clip1")["kind"] == "proxy"
+            assert not planning.proxy_is_stale("clip1") and not planning.proxy_checked("clip1")  # cannot tell yet
+        assert calls == ["proxy.mp4"]  # nothing is measured over and over meanwhile
+        main_mod._build_proxy_blocking("clip1")  # nothing to build from
+        assert not ffmpeg_utils.proxy_is_exact(storage.proxy_path("clip1"))
+        world.replug()
+        assert planning.proxy_is_stale("clip1") and calls == ["proxy.mp4"]
+        planning._pictures.clear()  # and that is remembered across a restart
+        monkeypatch.setattr(planning, "_original_late", lambda cid: pytest.fail("asked again"))
+        assert planning.proxy_is_stale("clip1") and calls == ["proxy.mp4"]
+
+    def test_which_clips_are_queued_for_a_proxy(self, world, monkeypatch):
+        queued = []
+
+        async def fake(cid):
+            queued.append(cid)
+            main_mod._proxy_inflight.discard(cid)
+
+        monkeypatch.setattr(main_mod, "_schedule_proxy", fake)
+
+        def enqueue(*ids) -> list[str]:
+            async def go():
+                for cid in ids:
+                    ENQUEUE_PROXY(cid)
+                await asyncio.sleep(0)
+
+            queued.clear()
+            asyncio.run(go())
+            return list(queued)
+
+        assert enqueue("clip1", "clip2", "nobody") == ["clip1", "clip2"]  # no proxy yet
+        main_mod._build_proxy_blocking("clip1")
+        assert enqueue("clip1", "clip2") == ["clip2"]  # built and looked at
+        planning._pictures.clear()  # the server starts again
+        assert enqueue("clip1", "clip2") == ["clip1", "clip2"]  # to be looked at once more
+        stamp = storage.proxy_path("clip1").stat().st_mtime_ns
+        main_mod._build_proxy_blocking("clip1")
+        assert storage.proxy_path("clip1").stat().st_mtime_ns == stamp  # which builds nothing
+        assert enqueue("clip1", "clip2") == ["clip2"]
+
+    def test_measured_once_per_file(self, world, monkeypatch):
+        calls = []
+        real = planning._measure_zero
+        monkeypatch.setattr(planning, "_measure_zero", lambda path: calls.append(Path(path).name) or real(path))
+        first = world.plan()["clips"]
+        assert sorted(calls) == ["C0001.mov", "C0002.mov"]
+        assert world.plan()["clips"] == first and len(calls) == 2
+        # after a restart it is read from the clip's folder, not measured again
+        planning._pictures.clear()
+        assert world.plan()["clips"] == first and len(calls) == 2
+        note = json.loads((storage.project_dir("clip1") / "picture.json").read_text())
+        assert note["facts"] == {"zero": 0.0} and Path(note["file"]).name == "C0001.mov"
+        # another file under the same name is measured afresh
+        proxy = storage.proxy_path("clip2")
+        shutil.copy(world.footage[0].path, proxy)
+        assert world.plan()["clips"][1]["picture"]["kind"] == "proxy" and len(calls) == 3
+        os.utime(proxy, ns=(1, 1))
+        assert world.plan()["clips"][1]["picture"]["v"] != first[1]["picture"]["v"] and len(calls) == 4
+        # a note that cannot be read is no obstacle
+        planning._pictures.clear()
+        (storage.project_dir("clip1") / "picture.json").write_text("{not json")
+        assert world.plan()["clips"][0] == first[0] and len(calls) == 5
+
+    def test_a_file_that_cannot_be_measured_counts_from_its_start(self, world, monkeypatch):
+        def broken(path, *a):
+            raise planning.audio_io.AudioIOError("no")
+
+        monkeypatch.setattr(planning.audio_io, "media_start", broken)
+        assert [c["picture"]["zero"] for c in world.plan()["clips"]] == [0.0, 0.0]
+
+    def test_nothing_to_show_while_the_drive_is_unplugged(self, world):
+        shutil.copy(world.footage[1].path, storage.proxy_path("clip2"))
+        world.unplug()
+        clips = world.plan()["clips"]
+        assert clips[0]["picture"] is None and clips[0]["source_missing"]
+        assert clips[1]["picture"]["kind"] == "proxy"  # a proxy that was built keeps showing
+
+    def test_a_built_proxy_is_looked_at_right_away(self, world, monkeypatch):
+        looks = []
+        real = ffmpeg_utils.proxy_is_exact
+        monkeypatch.setattr(ffmpeg_utils, "proxy_is_exact", lambda path: looks.append(Path(path).name) or real(path))
+        main_mod._build_proxy_blocking("clip1")
+        assert storage.proxy_path("clip1").exists() and looks == ["proxy.mp4"]
+        pic = world.plan()["clips"][0]["picture"]
+        assert pic["kind"] == "proxy" and pic["zero"] == 0.0 and looks == ["proxy.mp4"]  # not when the plan asks
+        assert planning.proxy_checked("clip1") and not planning.proxy_checked("clip2")
+
+    def test_the_two_halves_of_a_split_clip_share_what_is_known(self, world):
+        main_mod._build_proxy_blocking("clip1")
+        r = world.client.post("/api/projects/clip1/split", json={"t": 4.0})
+        assert r.status_code == 200, r.text
+        twin = next(c["id"] for c in world.plan()["clips"] if c["id"] not in ("clip1", "clip2"))
+        assert storage.proxy_path(twin).is_symlink()
+        a, b = planning.clip_picture("clip1"), planning.clip_picture(twin)
+        assert (b["kind"], b["zero"], b["v"]) == (a["kind"], a["zero"], a["v"]) == ("proxy", 0.0, a["v"])
+        assert b["url"] == f"/api/projects/{twin}/proxy?v={b['v']}" and planning.proxy_checked(twin)
+
+
+class TestOverlaysInThePlan:
+    @pytest.fixture
+    def meme(self, world):
+        r = world.client.post("/api/library", files=[("files", ("Bruh.mov", world.footage[0].path.read_bytes(),
+                                                                "video/quicktime"))])
+        assert r.status_code == 200, r.text
+        asset = r.json()[0]
+        r = world.client.put(f"/api/library/{asset['id']}", json={"trim_in": 1.0, "trim_out": 3.5})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def put(self, world, **fields) -> dict:
+        r = world.client.post(f"/api/reels/{REEL}/overlays", json=fields)
+        assert r.status_code == 200, r.text
+        return r.json()["overlay"]
+
+    def rows(self, world) -> list[dict]:
+        return world.plan()["overlays"]
+
+    def test_an_overlay_lies_where_its_moment_is_shown(self, world, meme):
+        plan = world.plan()
+        assert plan["overlays"] == []
+        piece = [p for p in plan["pieces"] if p["clip_id"] == "clip2"][1]
+        at = piece["src_start"] + 0.5
+        ov = self.put(world, asset_id=meme["id"], clip_id="clip2", at=at, x=0.8, y=0.2, w=0.3, duck_db=9)
+        row, = self.rows(world)
+        assert row["id"] == ov["id"] and row["clip_id"] == "clip2" and row["at"] == at
+        assert row["out_start"] == pytest.approx(piece["out_start"] + 0.5, abs=2e-6)
+        assert row["resolved"] == {"asset_in": 1.0, "duration": 2.5}  # the asset's trim
+        assert row["out_end"] == pytest.approx(row["out_start"] + 2.5, abs=2e-6)
+        assert (row["moved"], row["moved_s"], row["hidden"]) == (False, 0.0, None)
+        assert (row["x"], row["y"], row["w"], row["duck_db"], row["mode"], row["loop"]) == (0.8, 0.2, 0.3, 9, "over", False)
+        assert row["duration"] is None and row["asset_in"] is None  # as stored: the asset's own values
+        assert row["asset"] == {
+            "name": "Bruh", "kind": "video", "duration": meme["duration"], "width": 64, "height": 36,
+            "has_audio": True, "media_url": f"/api/library/{meme['id']}/media",
+            "thumb_url": f"/api/library/{meme['id']}/thumb"}
+        assert world.client.get(row["asset"]["media_url"]).status_code == 200
+
+    def test_it_plays_on_across_cuts_to_the_end_of_the_video_at_most(self, world, meme):
+        plan = world.plan()
+        first, last = plan["pieces"][0], plan["pieces"][-1]
+        self.put(world, asset_id=meme["id"], clip_id=first["clip_id"], at=first["src_end"] - 0.2, duration=4.0)
+        self.put(world, asset_id=meme["id"], clip_id=last["clip_id"], at=last["src_end"] - 0.3, duration=4.0)
+        early, late = self.rows(world)
+        assert early["out_start"] == pytest.approx(first["out_end"] - 0.2, abs=2e-6)
+        assert early["out_end"] == pytest.approx(early["out_start"] + 4.0, abs=2e-6)  # over the cut and beyond
+        assert late["out_start"] == pytest.approx(plan["duration"] - 0.3, abs=2e-6)
+        assert late["out_end"] == plan["duration"]
+
+    def test_a_moment_that_was_cut_starts_at_the_next_kept_one(self, world, meme):
+        mine = [p for p in world.plan()["pieces"] if p["clip_id"] == "clip1"]
+        a, b = mine[0], mine[1]
+        assert b["src_start"] - a["src_end"] > 0.3  # the silence that was cut between them
+        at = a["src_end"] + 0.1
+        self.put(world, asset_id=meme["id"], clip_id="clip1", at=at)
+        row, = self.rows(world)
+        assert row["out_start"] == b["out_start"] == a["out_end"]
+        assert row["moved"] and row["moved_s"] == pytest.approx(b["src_start"] - at, abs=2e-6) and row["hidden"] is None
+        # before the first kept moment of the clip: at its start in the video
+        self.put(world, asset_id=meme["id"], clip_id="clip2", at=0.0)
+        rows = self.rows(world)
+        assert [r["clip_id"] for r in rows] == ["clip1", "clip2"]  # in the order they start
+        clip2 = next(c for c in world.plan()["clips"] if c["id"] == "clip2")
+        assert rows[1]["out_start"] == clip2["out_start"] and rows[1]["moved"]
+
+    def test_hidden_when_it_cannot_be_shown(self, world, meme):
+        last = [p for p in world.plan()["pieces"] if p["clip_id"] == "clip1"][-1]
+        window_end = storage.load_project("clip1").window()[1]
+        assert window_end - last["src_end"] > 0.5  # the end of the clip is cut
+        self.put(world, asset_id=meme["id"], clip_id="clip1", at=last["src_end"] + 0.2)
+        shown = self.put(world, asset_id=meme["id"], clip_id="clip2", at=3.0)
+        rows = self.rows(world)
+        assert [r["id"] for r in rows][0] == shown["id"]  # the ones that are shown come first
+        gone = rows[1]
+        assert gone["out_start"] is None and gone["out_end"] is None and not gone["moved"]
+        assert gone["hidden"] == planning.HIDDEN_CUT
+        # its clip is not in the plan (not processed yet)
+        storage.audio_path("clip2").unlink()
+        rows = {r["clip_id"]: r for r in self.rows(world)}
+        assert rows["clip2"]["hidden"] == planning.HIDDEN_NO_CLIP and rows["clip2"]["out_start"] is None
+        # its file was taken out of the library behind kitcut's back
+        shutil.rmtree(storage.asset_dir(meme["id"]))
+        rows = self.rows(world)
+        assert {r["hidden"] for r in rows} == {planning.HIDDEN_NO_ASSET} and all(r["asset"] is None for r in rows)
+
+    def test_a_still_image_and_a_set_length(self, world, tmp_path):
+        png = tmp_path / "ok.png"
+        ffmpeg("-f", "lavfi", "-i", "color=c=red:s=32x32", "-frames:v", "1", str(png))
+        r = world.client.post("/api/library", files=[("files", ("ok.png", png.read_bytes(), "image/png"))])
+        asset = r.json()[0]
+        self.put(world, asset_id=asset["id"], clip_id="clip1", at=1.0)
+        self.put(world, asset_id=asset["id"], clip_id="clip1", at=2.0, duration=0.75, mode="full")
+        a, b = self.rows(world)
+        assert a["asset"]["kind"] == "image" and a["resolved"] == {"asset_in": 0.0, "duration": 3.0}
+        assert b["resolved"]["duration"] == 0.75 and b["out_end"] - b["out_start"] == pytest.approx(0.75, abs=2e-6)
+        assert b["mode"] == "full" and b["duration"] == 0.75
+
+    def test_placing_one_or_renaming_the_reel_costs_no_plan(self, world, meme, monkeypatch):
+        planning.build(REEL)
+        first = planning.build(REEL)
+        calls = []
+        real = planning.planner.plan_reel
+        monkeypatch.setattr(planning.planner, "plan_reel", lambda *a, **k: calls.append(1) or real(*a, **k))
+        ov = self.put(world, asset_id=meme["id"], clip_id="clip1", at=1.0)
+        r = world.client.put(f"/api/reels/{REEL}/name", json={"name": "Yeni ad"})
+        assert r.status_code == 200, r.text
+        now = planning.build(REEL)
+        assert calls == [] and now.plan is first.plan and now.tag == first.tag
+        assert now.reel.name == "Yeni ad" and [o.id for o in now.reel.overlays] == [ov["id"]]
+        assert first.reel.name == REEL_NAME and first.reel.overlays == []  # what was handed out earlier is not changed
+        # moving it: still the same plan, the overlay somewhere else
+        r = world.client.put(f"/api/reels/{REEL}/overlays/{ov['id']}", json={"at": 2.0})
+        assert r.status_code == 200, r.text
+        body = world.client.get(f"/api/reels/{REEL}/plan/overlays").json()
+        assert calls == [] and body["tag"] == first.tag and [o["at"] for o in body["overlays"]] == [2.0]
+        assert body["overlays"] == world.plan()["overlays"]
+        # what does move a cut still makes a new plan
+        world.client.put(f"/api/reels/{REEL}/plan/settings", json={"feel": "tight"})
+        assert calls == [1]
+        assert world.client.get(f"/api/reels/{REEL}/plan/overlays").json()["tag"] != first.tag
+
+    def test_the_overlays_of_an_unknown_reel(self, world):
+        assert world.client.get("/api/reels/nope/plan/overlays").status_code == 404
+
+
 class TestSound:
     def test_the_whole_file(self, world):
         plan = world.plan()

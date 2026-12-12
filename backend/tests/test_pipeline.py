@@ -124,6 +124,32 @@ class TestStageMachine:
         assert status["counts"]["done"] == 4
         assert status["message"] == "done: 4 of 4 clips ready"
 
+    def test_the_sound_is_measured_for_the_plan_while_processing(self, env, monkeypatch):
+        from app import planning
+        from app.engine import cache as feature_cache
+
+        ids = make_reel(env.tmp, 3)
+        measured, real = [], feature_cache.features_for_path
+
+        def spy(audio, **kw):
+            measured.append(str(audio))
+            if len(measured) == 2:
+                raise OSError("disk full")  # one clip's measurements fail: no harm done
+            return real(audio, **kw)
+
+        monkeypatch.setattr(feature_cache, "features_for_path", spy)
+        run = run_pipeline("reel_t")
+        assert run.state == "done" and stages(run) == {cid: "done" for cid in ids}
+        audios = [storage.audio_path(cid).resolve() for cid in ids]
+        assert sorted(measured) == sorted(str(a) for a in audios)
+        kept = [feature_cache.cache_path(a).exists() for a in audios]
+        assert kept.count(True) == 2
+        # the plan finds them in memory: nothing is measured again
+        for a, there in zip(audios, kept):
+            if there:
+                planning.clip_features(a)
+        assert len(measured) == 3
+
     def test_audio_already_extracted_does_not_stall_the_run(self, env, monkeypatch):
         # After a restart the audio is usually there already, so the worker
         # can finish before the loop even waits on it: the await then returns

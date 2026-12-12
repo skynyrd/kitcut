@@ -237,6 +237,98 @@ def test_click_lands_where_the_container_plays_it(media, name):
     assert abs(c16[0] - c48[0]) <= TOL
 
 
+# --------------------------------------------------------------------------
+# the preview proxy has the same time zero
+# --------------------------------------------------------------------------
+def frame_levels(src: Path) -> np.ndarray:
+    """Mean brightness of every decoded video frame, in the order shown."""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(src), "-map", "0:v:0", "-fps_mode",
+                        "passthrough", "-vf", "scale=8:8", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                       capture_output=True)
+    assert r.returncode == 0, r.stderr
+    return np.frombuffer(r.stdout, np.uint8).reshape(-1, 64).mean(axis=1)
+
+
+def old_proxy(src: Path, dst: Path) -> Path:
+    """The proxy as it was built before its time zero was fixed."""
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                    "-dn", "-write_tmcd", "0", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-movflags", "+faststart", str(dst)], capture_output=True, check=True)
+    return dst
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_a_proxy_shows_every_frame_at_its_own_time_and_plays_the_click_on_the_white_one(media, name):
+    """Second `t` of a clip is second `t` of its proxy: the original's frames
+    one for one with the first at time zero, the sound lined up with them."""
+    d, files = media
+    src = files[name]
+    proxy = ffmpeg_utils.build_proxy(src, d / f"proxy{list(CASES).index(name)}.mp4", height=72)
+    assert ffmpeg_utils.proxy_is_exact(proxy)
+    was, now = frame_levels(src), frame_levels(proxy)
+    assert now.size == was.size  # no frame repeated to fill a gap, none dropped
+    assert int(np.argmax(now)) == int(np.argmax(was)) == MARK
+    assert now[MARK] > 200 and np.delete(now, MARK).max() < 60
+    assert first_video_frame_s(proxy) == (0, Fraction(MARK, FPS))
+    (expected,) = truth(src, chosen_stream(src))
+    (got,) = truth(proxy, chosen_stream(proxy))
+    assert abs(got - expected) <= TOL, (got, expected)
+    st = media_start(proxy)
+    assert st.video_s == 0 and abs(st.offset_s) < START_TOL_S  # both start at zero
+
+
+def test_a_proxy_built_the_old_way_is_told_apart(media):
+    """What the mark is for: built the old way from an original whose picture
+    starts after its sound, a proxy begins with repeated frames, so every
+    frame is late."""
+    d, files = media
+    src = files["mp4 AAC, picture 0.4 s late"]
+    old = old_proxy(src, d / "old_proxy.mp4")
+    assert not ffmpeg_utils.proxy_is_exact(old)
+    assert int(np.argmax(frame_levels(old))) == MARK + round(0.4 * FPS)
+    assert not ffmpeg_utils.proxy_is_exact(src)  # nor is any other file
+
+
+def test_a_proxy_of_a_silent_film_and_of_several_sound_streams(tmp_path):
+    """No sound: the picture alone, from time zero. Two sound streams: the one
+    kitcut analyses (the one ffmpeg chooses), lined up by its own start."""
+    silent = tmp_path / "silent.mp4"
+    run("-itsoffset", "0.3", "-i", str(picture(tmp_path)), "-c", "copy", str(silent))
+    proxy = ffmpeg_utils.build_proxy(silent, tmp_path / "silent_proxy.mp4", height=72)
+    assert ffmpeg_utils.proxy_is_exact(proxy)
+    assert first_video_frame_s(proxy) == (0, Fraction(MARK, FPS))
+    assert media_start(proxy).audio_stream is None
+
+    a1 = sound(tmp_path, "s1", MARK_S)
+    a2 = sound(tmp_path, "s2", 1.0 - 0.3, ch=2)  # container time 1.0
+    two = tmp_path / "two.mp4"
+    run("-i", str(picture(tmp_path)), "-i", str(a1), "-itsoffset", "0.3", "-i", str(a2),
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "copy", "-c:a", "aac",
+        "-disposition:a:0", "0", "-disposition:a:1", "default", str(two))
+    assert chosen_stream(two) == 2
+    proxy = ffmpeg_utils.build_proxy(two, tmp_path / "two_proxy.mp4", height=72)
+    info = probe_json("-show_entries", "stream=codec_type,channels", str(proxy))
+    assert [(st["codec_type"], st.get("channels")) for st in info["streams"]] == [("video", None), ("audio", 2)]
+    (expected,) = truth(two, 2)
+    (got,) = truth(proxy, chosen_stream(proxy))
+    assert abs(expected - 1.0) <= 0.0015 and abs(got - expected) <= TOL
+
+
+def test_a_proxy_is_still_built_when_the_starts_cannot_be_measured(tmp_path, monkeypatch):
+    """Then it is the plain proxy kitcut always built, without the mark."""
+    from app.engine import audio_io
+    src = mux(tmp_path, "late", "mp4", video_late=0.4)
+
+    def broken(args):
+        raise audio_io.AudioIOError("ffprobe: cannot read this")
+
+    monkeypatch.setattr(audio_io, "_ffprobe", broken)
+    proxy = ffmpeg_utils.build_proxy(src, tmp_path / "proxy.mp4", height=72)
+    monkeypatch.undo()
+    assert proxy.exists() and not ffmpeg_utils.proxy_is_exact(proxy)
+    assert frame_levels(proxy).size >= frame_levels(src).size
+
+
 @pytest.mark.parametrize("ext,acodec", [("mp4", "aac"), ("mov", "aac"), ("mov", "pcm_s16le")])
 def test_ordinary_files_come_out_byte_for_byte_as_before(tmp_path, ext, acodec):
     """Sound and picture starting together: both extractions are exactly

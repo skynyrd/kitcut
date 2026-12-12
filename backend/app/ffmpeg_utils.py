@@ -225,29 +225,84 @@ def _low_priority(cmd: list[str]) -> list[str]:
     return [nice, "-n", "10", *cmd] if nice else cmd
 
 
+PROXY_MARK = "kitcut-proxy-2"  # in the comment tag of proxies whose picture starts at time zero
+
+
+def _proxy_start(src: Path) -> tuple[list[str], list[str], bool]:
+    """How a proxy of `src` gets its picture and its sound to start with the
+    first video frame: the sound's `-map` arguments, its filter arguments, and
+    whether the two starts could be measured at all.
+
+    The sound is lined up exactly as the analysis and render audio are
+    (`engine.audio_io.decode_from_first_frame`): sound that starts before the
+    first frame loses that much, sound that starts after it gets that much
+    silence in front."""
+    from .engine.audio_io import START_TOL_S, AudioIOError, media_start
+
+    plain = ["-map", "0:a:0?"]  # '?': no failure when the source has no audio
+    try:
+        st = media_start(src)
+    except (AudioIOError, OSError, ValueError, KeyError, TypeError):
+        return plain, [], False
+    if st.video_s is None:
+        return plain, [], False
+    if st.audio_stream is None:
+        return [], [], True  # no sound at all
+    if st.audio_s is None or not st.audio_rate:
+        return ["-map", f"0:{st.audio_stream}"], ["-af", "asetpts=PTS-STARTPTS"], True
+    off = st.offset_s  # how much later the sound starts than the picture
+    if off < -START_TOL_S:
+        chain = f"atrim=start_sample={round(-off * st.audio_rate)},asetpts=PTS-STARTPTS"
+    elif off > START_TOL_S:
+        chain = f"asetpts=PTS-STARTPTS,adelay={round(off * st.audio_rate)}S:all=1"
+    else:
+        chain = "asetpts=PTS-STARTPTS"
+    return ["-map", f"0:{st.audio_stream}"], ["-af", chain], True
+
+
+def proxy_is_exact(path: Path) -> bool:
+    """Was this proxy built with its picture starting at time zero? (Older
+    ones start with whichever of the original's sound and picture comes
+    first, the picture's gap filled with repeated frames.)"""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1", str(path)],
+        capture_output=True, text=True)
+    return out.returncode == 0 and PROXY_MARK in out.stdout
+
+
 def build_proxy(src: Path, dst: Path, height: int = 720, bitrate: str = "4M") -> Path:
     """Build a lightweight preview proxy: 8-bit H.264 + AAC in a 16:9 box of the
     given height, faststart, with a keyframe every 0.5s for snappy scrubbing.
+
+    Its time zero is the original's first video frame, like every time kitcut
+    stores about a clip: the frames are the original's, one for one, starting
+    at 0, and the sound is lined up with them (`_proxy_start`). So the moment
+    `t` of the clip is at `t` of the proxy, also when the original's sound
+    starts before its picture. Such a proxy carries PROXY_MARK.
 
     Hardware-encoded via VideoToolbox on macOS when this ffmpeg has it, else
     software x264 (see `_proxy_video_args`); either way at low CPU priority.
     Preview-only — export still references the camera original."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     box_w = round(height * 16 / 9)
+    sound_map, sound_filter, measured = _proxy_start(src)
+    scale = f"scale={box_w}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2"
     cmd = [
         "ffmpeg",
         "-y",
         "-i", str(src),
         "-map", "0:v:0",
-        "-map", "0:a:0?",  # '?' → don't fail when the source has no audio
+        *sound_map,
         "-dn",  # drop mapped data streams
         "-write_tmcd", "0",  # stop the mp4 muxer synthesizing an iPhone timecode track
-        "-vf", f"scale={box_w}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-vf", scale + (",setpts=PTS-STARTPTS" if measured else ""),
         *_proxy_video_args(bitrate),
         "-pix_fmt", "yuv420p",
         "-force_key_frames", "expr:gte(t,n_forced*0.5)",
+        *sound_filter,
         "-c:a", "aac",
         "-b:a", "128k",
+        *(["-metadata", f"comment={PROXY_MARK}"] if measured else []),
         "-movflags", "+faststart",
         str(dst),
     ]

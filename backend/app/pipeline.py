@@ -490,6 +490,18 @@ def _remember_export_probe(clip_id: str) -> None:
         log.warning("probing %s for export failed: %s", clip_id, exc)
 
 
+def _measure_sound(clip_id: str) -> None:
+    """Measure the clip's sound for the edit plan now. The measurements are
+    kept next to the sound and in memory, so the reel's first plan does not
+    have to wait for them (about a second per four minutes of footage)."""
+    from . import planning
+
+    try:
+        planning.clip_features(storage.audio_path(clip_id))
+    except Exception as exc:  # noqa: BLE001 - only a head start; the plan measures by itself
+        log.warning("measuring the sound of %s failed: %s", clip_id, exc)
+
+
 async def _audio_stage(run: ReelRun, c: ClipRun) -> None:
     """Extract the clip's audio ahead of the recogniser. Never raises: the
     outcome is in the clip's stage (back to `queued` once the audio is ready,
@@ -513,6 +525,7 @@ async def _audio_stage(run: ReelRun, c: ClipRun) -> None:
         run.post(show_extracting)
         sources.ensure_audio(c.id, fresh=True)
         _remember_export_probe(c.id)
+        _measure_sound(c.id)
         return True
 
     try:

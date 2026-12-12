@@ -5,6 +5,8 @@
     PUT  /api/reels/{id}/plan/seams              {key, pause?, left_frames?, right_frames?, breaths?}
                                                  or {key, reset: true}                     -> the new plan
     GET  /api/reels/{id}/plan/seams/explain?key= why the planner put one cut where it is
+    GET  /api/reels/{id}/plan/overlays           the overlays on the finished video's timeline (small: after
+                                                 one was placed or changed the cut itself is the same)
     GET  /api/reels/{id}/plan/audio?v=<tag>&q=   the finished sound (16-bit WAV; byte ranges)
     POST /api/reels/{id}/export/final-cut        {sound?, transitions?} -> background job
     GET  /api/reels/{id}/export                  the latest export job and its result
@@ -65,6 +67,15 @@ def _payload(reel_id: str) -> dict:
 @router.get("/api/reels/{reel_id}/plan")
 def get_plan(reel_id: str) -> dict:
     return _payload(reel_id)
+
+
+@router.get("/api/reels/{reel_id}/plan/overlays")
+def get_plan_overlays(reel_id: str) -> dict:
+    """Where the reel's overlays lie in the finished video (`planning.overlay_rows`).
+    `tag` is the plan they were placed on: when it differs from the plan the
+    caller holds, the cut has changed too and the whole plan is loaded again."""
+    rp = _plan(reel_id)
+    return {"tag": rp.tag, "overlays": planning.overlay_rows(rp)}
 
 
 class SettingsBody(BaseModel):

@@ -10,7 +10,10 @@ from the reel as it is stored and hands the results on:
   (`Reel.seam_adjust`). Cheap to repeat: the measurements of every clip's
   sound and the last plan of every reel stay in memory and are reused while
   nothing they depend on has changed.
-* `payload(...)`: what the interface needs to play and to review that plan.
+* `payload(...)`: what the interface needs to play and to review that plan:
+  the pieces, the cuts, where each clip's picture is found and at which time
+  in that file its first frame lies (`clip_picture`), and the reel's overlays
+  on the finished video's timeline (`overlay_rows`).
 * `ReelSound`: every clip's sound for the renderer, decoded once from the
   originals and kept (`media/sound/`).
 * `sound_stream(...)`: any byte range of the finished sound as a WAV file,
@@ -24,20 +27,22 @@ frame), "output" seconds are the finished video's.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
 import struct
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Iterator
 
 import numpy as np
 
-from . import fcpxml, sources, storage
+from . import fcpxml, ffmpeg_utils, overlays, sources, storage
 from .engine import audio_io, render
 from .engine import cache as feature_cache
 from .engine import plan as P
@@ -134,10 +139,13 @@ def _stamp(path: Path) -> tuple[int, int] | None:
 
 
 def _state(reel: Reel) -> str:
-    """Everything a plan depends on, read cheaply: the reel's file, every
-    clip's file and every clip's analysis sound."""
+    """Everything a plan depends on, read cheaply: the reel's clips in order,
+    its plan settings and what was changed about single cuts, every clip's
+    file and every clip's analysis sound. Not the reel's file as a whole: its
+    name and its overlays do not move a cut, so changing them costs no plan."""
     h = hashlib.sha1()
-    h.update(repr(_stamp(storage.reel_json_path(reel.id))).encode())
+    h.update(json.dumps([reel.clip_ids, reel.plan_settings.model_dump(), reel.seam_adjust],
+                        sort_keys=True, default=str).encode())
     for cid in reel.clip_ids:
         h.update(repr((cid, _stamp(storage.project_json_path(cid)), _stamp(storage.audio_path(cid)))).encode())
     return h.hexdigest()
@@ -173,7 +181,7 @@ def build(reel_id: str, *, subframe_audio: bool = True, extract: bool = False) -
         hit = _plans.get(key)
         if hit is not None and hit[0] == state and not (extract and hit[1].skipped):
             _plans.move_to_end(key)
-            return hit[1]
+            return replace(hit[1], reel=reel)  # the reel as it is now: its name, its overlays
 
         clips: list[Project] = []
         inputs: list[planner.ClipInput] = []
@@ -227,6 +235,236 @@ def forget(reel_id: str | None = None) -> None:
             del _plans[key]
 
 
+# ---- where a clip's picture is, for the preview ---------------------------------------
+
+_PICTURE_NOTE = "picture.json"  # in the clip's folder: what was found out about its preview file
+_picture_lock = threading.Lock()
+_pictures: dict[str, tuple[tuple[int, int], dict]] = {}  # real path -> (stamp, what was found out)
+
+
+def _picture_file(clip_id: str) -> tuple[str, Path] | None:
+    """The file the preview shows for a clip (what `/api/projects/{id}/proxy`
+    sends): its proxy, or its original while the proxy is not built yet."""
+    proxy = storage.proxy_path(clip_id)
+    if proxy.exists():
+        return "proxy", proxy
+    src = storage.find_source(clip_id)
+    if src is not None and src.exists():
+        return "original", src
+    return None
+
+
+def _measure_zero(path: Path) -> float:
+    """Seconds into the file at which its first video frame is shown (0 when
+    that cannot be measured)."""
+    try:
+        start = audio_io.media_start(path).video_s
+    except (audio_io.AudioIOError, OSError, ValueError, KeyError, TypeError):
+        start = None
+    return round(float(start), 6) if start is not None else 0.0
+
+
+def _original_late(clip_id: str) -> bool | None:
+    """Does the picture of the clip's original start after its sound? None
+    while the original cannot be read (its drive is unplugged)."""
+    src = storage.find_source(clip_id)
+    if src is None or not src.exists():
+        return None
+    try:
+        st = audio_io.media_start(src)
+    except (audio_io.AudioIOError, OSError, ValueError, KeyError, TypeError):
+        return False  # this file does not tell: nothing to build again for
+    return st.video_s is not None and st.audio_s is not None and st.video_s - st.audio_s > audio_io.START_TOL_S
+
+
+def _look(clip_id: str, kind: str, real: Path) -> dict:
+    """What there is to know about a clip's preview file (measured now)."""
+    if kind == "original":
+        return {"zero": _measure_zero(real)}
+    if ffmpeg_utils.proxy_is_exact(real):
+        return {"zero": 0.0, "stale": False}
+    # A proxy from before proxies started at the first video frame. When the
+    # original's picture starts after its sound, such a proxy begins with
+    # repeated frames and shows every frame late: it has to be built again
+    # (`stale`). Left open (None) until the original can be read.
+    return {"zero": _measure_zero(real), "stale": _original_late(clip_id)}
+
+
+def _picture_facts(clip_id: str) -> tuple[str, dict, tuple[int, int]] | None:
+    """(proxy or original, what is known about that file, its stamp), looked
+    at once per file and remembered in memory and in the clip's folder."""
+    found = _picture_file(clip_id)
+    if found is None:
+        return None
+    kind, path = found
+    real = Path(os.path.realpath(path))
+    stamp = _stamp(real)
+    if stamp is None:
+        return None
+    key = str(real)
+    with _picture_lock:
+        hit = _pictures.get(key)
+    facts = hit[1] if hit is not None and hit[0] == stamp else None
+    note = storage.project_dir(clip_id) / _PICTURE_NOTE
+    if facts is None:
+        try:
+            kept = json.loads(note.read_text())
+            if kept.get("file") == key and tuple(kept.get("stamp", ())) == stamp \
+                    and math.isfinite(float(kept["facts"]["zero"])):
+                facts = dict(kept["facts"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    fresh = facts
+    if facts is None:
+        fresh = _look(clip_id, kind, real)
+    elif kind == "proxy" and facts.get("stale") is None:
+        late = _original_late(clip_id)  # the drive may be back
+        if late is not None:
+            fresh = {**facts, "stale": late}
+    if fresh is not facts:
+        facts = fresh
+        try:
+            tmp = note.with_name(f".{note.name}.{os.getpid()}.{threading.get_ident()}")
+            tmp.write_text(json.dumps({"file": key, "stamp": list(stamp), "facts": facts}))
+            os.replace(tmp, note)
+        except OSError:
+            pass  # remembered in memory only
+    with _picture_lock:
+        _pictures[key] = (stamp, facts)
+    return kind, facts, stamp
+
+
+def clip_picture(clip_id: str) -> dict | None:
+    """Where the preview finds a clip's picture, or None when there is nothing
+    to show (no proxy and the original's drive is unplugged).
+
+    `zero`: the time in that file at which the clip's first frame is shown. A
+    clip's source seconds count from its first video frame, and so does a
+    proxy (`ffmpeg_utils.build_proxy`), but an original's clock starts with
+    whichever of its sound and picture comes first: the moment `t` of the clip
+    is at `zero + t` of the file. Found out once per file and remembered (in
+    memory and in the clip's folder). The one file this is not exact for is a
+    proxy that waits to be built again (`proxy_is_stale`): its frames are late
+    by about the time its original's picture starts after its sound.
+    `v` changes when the file does (the proxy got built): part of `url`, so a
+    player never mixes the two."""
+    found = _picture_facts(clip_id)
+    if found is None:
+        return None
+    kind, facts, stamp = found
+    v = hashlib.sha1(repr((kind, stamp)).encode()).hexdigest()[:10]
+    return {"url": f"/api/projects/{clip_id}/proxy?v={v}", "kind": kind, "zero": facts["zero"], "v": v}
+
+
+def clip_pictures(clip_ids: list[str]) -> dict[str, dict | None]:
+    """`clip_picture` of several clips; the ones not looked at yet are looked
+    at side by side."""
+    if len(clip_ids) < 2:
+        return {cid: clip_picture(cid) for cid in clip_ids}
+    with ThreadPoolExecutor(max_workers=min(4, len(clip_ids))) as pool:
+        return dict(zip(clip_ids, pool.map(clip_picture, clip_ids)))
+
+
+def proxy_is_stale(clip_id: str) -> bool:
+    """The clip has a proxy from before proxies started at the first video
+    frame, and its original's picture starts after its sound: the proxy shows
+    every frame late and must be built again. (False while that cannot be
+    told because the original's drive is unplugged.)"""
+    if not storage.proxy_path(clip_id).exists():
+        return False
+    found = _picture_facts(clip_id)
+    return found is not None and found[0] == "proxy" and found[1].get("stale") is True
+
+
+def proxy_checked(clip_id: str) -> bool:
+    """Cheap: has this clip's proxy been looked at since it was written, and
+    found good? (Nothing is read or measured here.)"""
+    proxy = storage.proxy_path(clip_id)
+    real = Path(os.path.realpath(proxy))
+    stamp = _stamp(real)
+    with _picture_lock:
+        hit = _pictures.get(str(real))
+    return stamp is not None and hit is not None and hit[0] == stamp and hit[1].get("stale") is False
+
+
+# ---- overlays on the finished video's timeline ----------------------------------------
+
+HIDDEN_NO_ASSET = "its file is no longer in the library"
+HIDDEN_NO_CLIP = "its clip is not part of the video"
+HIDDEN_CUT = "everything from its moment to the end of its clip was cut"
+
+
+def overlay_rows(rp: ReelPlan) -> list[dict]:
+    """The reel's overlays as the finished video shows them, in the order they
+    start.
+
+    An overlay is attached to a moment of a clip (`at`, source seconds), so it
+    moves with the cut. `out_start`/`out_end` are where it starts and ends in
+    the finished video (output seconds; it plays on across later cuts, to the
+    end of the video at most). When its moment itself was cut out it starts at
+    the next kept moment of the clip instead: `moved` says so and `moved_s` by
+    how many source seconds. When nothing of the clip follows, when the clip
+    is not in the plan or when its asset is gone it cannot be shown:
+    `out_start` is None and `hidden` says why.
+    `resolved`: where in the asset it starts and for how long it is shown once
+    the defaults are filled in; `asset`: what the player needs to show it."""
+    plan = rp.plan
+    sd = Fraction(*plan.seq_fd)
+    spans: dict[str, list[tuple[Fraction, Fraction, Fraction]]] = {}  # clip -> (source start, end, output start)
+    pos = Fraction(0)
+    for s in plan.segments:
+        a = s.v_in * Fraction(*plan.fds[s.clip_id])
+        length = s.n * sd
+        spans.setdefault(s.clip_id, []).append((a, a + length, pos))
+        pos += length
+    total = pos
+    assets: dict[str, object] = {}
+    rows: list[dict] = []
+    for ov in rp.reel.overlays:
+        if ov.asset_id not in assets:
+            assets[ov.asset_id] = storage.load_asset(ov.asset_id)
+        asset = assets[ov.asset_id]
+        res = overlays.resolved(ov, asset)
+        start: Fraction | None = None
+        moved_s = 0.0
+        hidden = None
+        if asset is None:
+            hidden = HIDDEN_NO_ASSET
+        elif ov.clip_id not in spans:
+            hidden = HIDDEN_NO_CLIP
+        else:
+            at = Fraction(ov.at)
+            for a, b, out in spans[ov.clip_id]:
+                if at < b:  # the first kept part that ends after its moment
+                    start = out + max(at - a, Fraction(0))
+                    moved_s = max(0.0, float(a - at))
+                    break
+            else:
+                hidden = HIDDEN_CUT
+        end = None if start is None else min(start + Fraction(max(0.0, float(res["duration"]))), total)
+        rows.append({
+            **ov.model_dump(),
+            "resolved": {"asset_in": _f(res["asset_in"]), "duration": _f(res["duration"])},
+            "out_start": None if start is None else _f(start),
+            "out_end": None if end is None else _f(end),
+            "moved": bool(moved_s > 0.0),
+            "moved_s": _f(moved_s),
+            "hidden": hidden,
+            "asset": None if asset is None else {
+                "name": asset.name,
+                "kind": asset.kind.value,
+                "duration": asset.duration,
+                "width": asset.width,
+                "height": asset.height,
+                "has_audio": asset.has_audio,
+                "media_url": f"/api/library/{asset.id}/media",
+                "thumb_url": f"/api/library/{asset.id}/thumb",
+            },
+        })
+    rows.sort(key=lambda r: (r["out_start"] is None, r["out_start"] or 0.0))
+    return rows
+
+
 # ---- what the interface needs --------------------------------------------------------
 
 
@@ -245,7 +483,9 @@ def payload(rp: ReelPlan) -> dict:
     `cut_at` (output seconds of the picture cut), what was removed there, how
     confident the planner is that it sounds natural (`score` 0..1; `review`
     marks the ones worth hearing) and the user's adjustment, if any.
-    `clips`: where each clip lies in the output."""
+    `clips`: where each clip lies in the output and where its picture is
+    found (`picture`, see `clip_picture`).
+    `overlays`: see `overlay_rows`."""
     plan = rp.plan
     sd = Fraction(*plan.seq_fd)
     starts: list[Fraction] = []
@@ -295,18 +535,22 @@ def payload(rp: ReelPlan) -> dict:
             "adjust": ad.to_dict() if ad is not None and not ad.is_empty() else None,
         })
 
-    names = {p.id: p.name for p in rp.clips}
+    pictures = clip_pictures([p.id for p in rp.clips])
+    by_clip: dict[str, list[dict]] = {}
+    for x in pieces:
+        by_clip.setdefault(x["clip_id"], []).append(x)
     clips: list[dict] = []
     for p in rp.clips:
-        mine = [x for x in pieces if x["clip_id"] == p.id]
+        mine = by_clip.get(p.id, [])
         clips.append({
             "id": p.id,
-            "name": names[p.id],
+            "name": p.name,
             "out_start": mine[0]["out_start"] if mine else None,
             "out_end": mine[-1]["out_end"] if mine else None,
             "pieces": len(mine),
             "frame": list(plan.fds[p.id]) if p.id in plan.fds else None,
             "source_missing": sources.is_missing(p.id),
+            "picture": pictures[p.id],
         })
 
     stats = plan.stats
@@ -318,6 +562,7 @@ def payload(rp: ReelPlan) -> dict:
         "pieces": pieces,
         "seams": seams,
         "clips": clips,
+        "overlays": overlay_rows(rp),
         "skipped": rp.skipped,
         "stats": {
             "input_s": stats.get("input_s", 0.0),

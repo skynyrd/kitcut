@@ -179,9 +179,12 @@ def _build_proxy_blocking(project_id: str) -> None:
     if src is None or not src.exists():  # none, or its drive is unplugged
         return
     final = storage.proxy_path(project_id)
+    if final.exists() and not planning.proxy_is_stale(project_id):
+        return  # it only had to be looked at (see _enqueue_proxy)
     tmp = final.with_name("proxy.building.mp4")
     ffmpeg_utils.build_proxy(src, tmp)
     tmp.replace(final)
+    planning.clip_picture(project_id)  # look at it now, not when the preview first asks
 
 
 async def _schedule_proxy(project_id: str) -> None:
@@ -197,9 +200,15 @@ async def _schedule_proxy(project_id: str) -> None:
 
 
 def _enqueue_proxy(project_id: str) -> None:
-    """Schedule a background proxy build, unless one already exists, is already
-    running, or the clip has no video stream to downscale."""
-    if storage.proxy_path(project_id).exists() or project_id in _proxy_inflight:
+    """Schedule a background proxy build, unless a good one already exists, one
+    is already running, or the clip has no video stream to downscale. A proxy
+    that has not been looked at since the server started is looked at in the
+    same background queue: one from before proxies started at the first video
+    frame is built again when its original calls for it
+    (`planning.proxy_is_stale`)."""
+    if project_id in _proxy_inflight:
+        return
+    if storage.proxy_path(project_id).exists() and planning.proxy_checked(project_id):
         return
     p = storage.load_project(project_id)
     if p is None or p.width is None:  # missing clip or audio-only → nothing to proxy
