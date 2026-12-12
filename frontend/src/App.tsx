@@ -67,6 +67,10 @@ import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSett
 import { busyClipIds, isRunning, stageTextById } from './processing'
 import { useReelProcessing, type ReelProcessing } from './useReelProcessing'
 import { ReviewScreen } from './review/ReviewScreen'
+import { SubtitlesScreen } from './subtitles/SubtitlesScreen'
+import { SUBTITLES_READY } from './subtitles/ready'
+import { ShortsScreen } from './shorts/ShortsScreen'
+import { SHORTS_READY } from './shorts/ready'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
@@ -74,11 +78,19 @@ const REEL_KEY = 'kitcut.reelId'
 const LANGUAGE_KEY = 'kitcut.language'
 const LANGUAGES = ['auto', 'tr', 'en']
 const VIEW_KEY = 'kitcut.view'
-type View = 'edit' | 'review'
+type View = 'edit' | 'subtitles' | 'review' | 'shorts'
+// in the order of the work: cut by text, check the text, watch the finished video, cut the shorts
+const VIEWS: { id: View; label: string }[] = [
+  { id: 'edit', label: 'Edit' },
+  ...(SUBTITLES_READY ? [{ id: 'subtitles' as const, label: 'Subtitles' }] : []),
+  { id: 'review', label: 'Review' },
+  ...(SHORTS_READY ? [{ id: 'shorts' as const, label: 'Shorts' }] : []),
+]
 
 function storedView(): View {
   try {
-    return localStorage.getItem(VIEW_KEY) === 'review' ? 'review' : 'edit'
+    const stored = localStorage.getItem(VIEW_KEY)
+    return VIEWS.find((v) => v.id === stored)?.id ?? 'edit'
   } catch {
     return 'edit'
   }
@@ -1370,6 +1382,7 @@ function App() {
     }
   }, [])
   const openEditor = useCallback(() => switchView('edit'), [switchView])
+  const openReview = useCallback(() => switchView('review'), [switchView])
 
   const reviewSide = useMemo(
     () => (
@@ -1433,12 +1446,11 @@ function App() {
           onNewFromFolder={openFolderDialog}
         />
         <div className="seg-toggle view-switch" role="group" aria-label="View">
-          <button className={view === 'edit' ? 'active' : ''} onClick={() => switchView('edit')}>
-            Edit
-          </button>
-          <button className={view === 'review' ? 'active' : ''} onClick={() => switchView('review')}>
-            Review
-          </button>
+          {VIEWS.map((v) => (
+            <button key={v.id} className={view === v.id ? 'active' : ''} onClick={() => switchView(v.id)}>
+              {v.label}
+            </button>
+          ))}
         </div>
         <span className={`badge ${health?.ffmpeg ? 'good' : 'bad'}`}>
           {health?.ffmpeg ? 'backend ok' : 'backend down'}
@@ -1456,6 +1468,13 @@ function App() {
           onInsertAsset={insertAssetAt}
           onOpenEditor={openEditor}
         />
+      )}
+
+      {view === 'subtitles' && reel && (
+        <SubtitlesScreen reel={reel} clips={clips} side={reviewSide} onOpenEditor={openEditor} />
+      )}
+      {view === 'shorts' && reel && (
+        <ShortsScreen reel={reel} clips={clips} side={reviewSide} onOpenReview={openReview} />
       )}
 
       {(view === 'edit' || !reel) && (
