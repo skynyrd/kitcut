@@ -762,6 +762,28 @@
   gap: 8px;
 }
 
+.rv-export-burn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.85rem;
+}
+
+.rv-export-burn select {
+  max-width: 28ch;
+}
+
+.rv-export-hint {
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+/* a kind that is at work while the other one is shown */
+.rv-export-busy {
+  color: #e67e22;
+  font-size: 0.7em;
+}
+
 .rv-export-go {
   display: flex;
   align-items: center;

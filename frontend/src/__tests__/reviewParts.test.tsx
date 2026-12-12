@@ -327,6 +327,144 @@ describe('the export panel', () => {
     )
   })
 
+  const rendered = {
+    folder: '/exports/Reel',
+    video: '/exports/Reel/Reel.mp4',
+    subtitles: [
+      { lang: 'tr', name: 'Turkish', path: '/exports/Reel/Reel.tr.srt' },
+      { lang: 'en', name: 'English', path: '/exports/Reel/Reel.en.srt' },
+    ],
+    burned_subtitles: 'en',
+    quality: 'good',
+    codec: 'hevc',
+    duration: 754.2,
+    frames: 18855,
+    width: 3840,
+    height: 2160,
+    fps: 25,
+    size_bytes: 1_234_000_000,
+    encoder: 'libx265',
+    elapsed: 312.4,
+    cuts: 96,
+    overlays: 2,
+    peak_db: -1.2,
+    clipped: 3,
+    warnings: [{ code: 'overlay_left_out', message: '“Bruh” is not in the video: its file is missing' }],
+    tag: 'tag1',
+  }
+  const tracks = {
+    tr: { lang: 'tr', name: 'Turkish', cues: [{ id: 'c1' }] },
+    en: { lang: 'en', name: 'English', cues: [{ id: 'c1' }] },
+    de: { lang: 'de', name: 'German', cues: [] },
+  }
+
+  it('renders the video with the chosen quality, format and subtitles, and can be stopped', async () => {
+    let polls = 0
+    let stopped = false
+    const calls = stubFetch(
+      (url, init) => (url === '/api/reels/r1/export/video' && init?.method === 'POST' ? json({ job_id: 'v1' }) : undefined),
+      (url, init) => {
+        if (url !== '/api/jobs/v1/cancel' || init?.method !== 'POST') return undefined
+        stopped = true
+        return json({ ok: true })
+      },
+      (url) => (url === '/api/reels/r1/subtitles' ? json({ tracks }) : undefined),
+      (url) => {
+        if (url !== '/api/reels/r1/export') return undefined
+        polls++
+        const job = (extra: object) => ({ id: 'v1', kind: 'render', progress: 0.25, message: 'frame 4,700 of 18,855', error: null, result: null, ...extra })
+        if (polls === 1) return json({ job: null, video: null, folder: '/exports' })
+        if (stopped) return json({ job: null, video: job({ state: 'error', error: 'the render was stopped', cancelled: true }), folder: '/exports' })
+        return json({ job: null, video: job({ state: 'running' }), folder: '/exports' })
+      },
+    )
+    render(<ExportPanel reelId="r1" planTag="tag1" blocked={null} />)
+    expect(await screen.findByText('Into /exports')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Video file' }))
+    // the languages that have subtitles are offered, not the empty track
+    const burn = await screen.findByLabelText('Subtitles in the picture')
+    await waitFor(() => expect(within(burn).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'None (only as files next to the video)',
+      'Turkish',
+      'English',
+    ]))
+    fireEvent.change(burn, { target: { value: 'tr' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Good' }))
+    fireEvent.click(screen.getByRole('button', { name: 'HEVC' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Render the video' }))
+    })
+    expect(calls.find((c) => c.url.endsWith('/export/video'))!.body).toEqual({ quality: 'good', codec: 'hevc', burn_subtitles: 'tr' })
+    expect(await screen.findByText('25% frame 4,700 of 18,855')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Rendering…' })).toBeDisabled()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    })
+    expect(calls.some((c) => c.url === '/api/jobs/v1/cancel')).toBe(true)
+    expect(await screen.findByText('Stopped. Nothing was written.')).toBeInTheDocument()
+    expect(screen.queryByText(/failed/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Render the video' })).toBeEnabled()
+  })
+
+  it('does not ask for subtitles in a language the video no longer has', async () => {
+    let now: Record<string, unknown> = tracks
+    const calls = stubFetch(
+      (url, init) => (url === '/api/reels/r1/export/video' && init?.method === 'POST' ? json({ job_id: 'v1' }) : undefined),
+      (url) => (url === '/api/reels/r1/subtitles' ? json({ tracks: now }) : undefined),
+      (url) => (url === '/api/reels/r1/export' ? json({ job: null, video: null, folder: '/exports' }) : undefined),
+    )
+    render(<ExportPanel reelId="r1" planTag="tag1" blocked={null} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Video file' }))
+    const burn = await screen.findByLabelText('Subtitles in the picture')
+    await waitFor(() => expect(within(burn).getAllByRole('option')).toHaveLength(3))
+    fireEvent.change(burn, { target: { value: 'en' } })
+    // the subtitles are built again without English while the other kind is open
+    now = { tr: tracks.tr }
+    fireEvent.click(screen.getByRole('button', { name: 'Final Cut' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Video file' }))
+    await waitFor(() => expect(within(screen.getByLabelText('Subtitles in the picture')).getAllByRole('option')).toHaveLength(2))
+    expect((screen.getByLabelText('Subtitles in the picture') as HTMLSelectElement).value).toBe('')
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Render the video' }))
+    })
+    expect(calls.find((c) => c.url.endsWith('/export/video'))!.body).toEqual({ quality: 'high', codec: 'h264', burn_subtitles: null })
+  })
+
+  it('shows what a finished render made, next to a Final Cut export of its own', async () => {
+    const calls = stubFetch(
+      (url) => (url === '/api/reels/r1/subtitles' ? json({ tracks: {} }) : undefined),
+      (url) =>
+        url === '/api/reels/r1/export'
+          ? json({
+              job: { id: 'j1', kind: 'export', state: 'done', progress: 1, message: '', error: null, result },
+              video: { id: 'v1', kind: 'render', state: 'done', progress: 1, message: '', error: null, result: rendered },
+              folder: '/exports',
+            })
+          : undefined,
+      (url) => (url === '/api/reveal' ? json({ opened: true, path: '/exports/Reel/Reel.mp4' }) : undefined),
+    )
+    render(<ExportPanel reelId="r1" planTag="tag1" blocked={null} />)
+    // the Final Cut export's own result first
+    expect(await screen.findByText('Reel.fcpxml')).toBeInTheDocument()
+    expect(screen.queryByText('Reel.mp4')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Video file' }))
+    expect(await screen.findByText('Reel.mp4')).toBeInTheDocument()
+    expect(screen.queryByText('Reel.fcpxml')).not.toBeInTheDocument()
+    expect(screen.getByText('12:34.2 long, 3840×2160 at 25 fps, 1.23 GB, 96 cuts, 2 overlays.')).toBeInTheDocument()
+    expect(screen.getByText('Good quality, HEVC; it took 5 min 12 s.')).toBeInTheDocument()
+    expect(screen.getByText('English subtitles are drawn into the picture.')).toBeInTheDocument()
+    expect(screen.getByText('The sound is too loud in 3 places (it clips).')).toBeInTheDocument()
+    expect(screen.getByText('“Bruh” is not in the video: its file is missing')).toBeInTheDocument()
+    expect(screen.getByText('Reel.tr.srt')).toBeInTheDocument()
+    expect(screen.getByText('Reel.en.srt')).toBeInTheDocument()
+    // no subtitles built: said, and nothing to choose
+    expect(await screen.findByText(/No subtitles are built for this video/)).toBeInTheDocument()
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', { name: 'Show in Finder' })[0])
+    })
+    expect(calls.find((c) => c.url === '/api/reveal')!.body).toEqual({ path: '/exports/Reel/Reel.mp4' })
+  })
+
   it('says when an export is from an earlier version of the edit', async () => {
     stubFetch((url) =>
       url === '/api/reels/r1/export'

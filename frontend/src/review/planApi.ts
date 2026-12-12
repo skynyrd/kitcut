@@ -242,10 +242,18 @@ export interface FinalCutOptions {
   transitions: boolean
 }
 
+/** A subtitle file written next to an export (one per language with text). */
+export interface SubtitleFile {
+  lang: string
+  name: string
+  path: string
+}
+
 export interface FinalCutResult {
   folder: string
   fcpxml: string
   soundtrack: string | null
+  subtitles?: SubtitleFile[]
   sound: 'rendered' | 'clips'
   transitions: boolean
   duration: number
@@ -256,12 +264,50 @@ export interface FinalCutResult {
   tag: string
 }
 
-export interface ExportJob extends JobEvent {
-  result: FinalCutResult | null
+export type VideoQuality = 'draft' | 'good' | 'high'
+export type VideoCodec = 'h264' | 'hevc'
+
+export interface VideoOptions {
+  quality: VideoQuality
+  codec: VideoCodec
+  /** the subtitle language drawn into the picture; null: none */
+  burn_subtitles: string | null
+}
+
+export interface VideoResult {
+  folder: string
+  video: string
+  subtitles: SubtitleFile[]
+  burned_subtitles: string | null
+  quality: VideoQuality
+  codec: VideoCodec
+  duration: number
+  frames: number
+  width: number
+  height: number
+  fps: number
+  size_bytes: number
+  encoder: string
+  elapsed: number
+  cuts: number
+  overlays: number
+  peak_db: number | null
+  clipped: number
+  warnings: { code: string; message: string }[]
+  tag: string
+}
+
+export interface ExportJob<R = FinalCutResult | VideoResult> extends JobEvent {
+  result: R | null
+  /** it ended because it was asked to stop */
+  cancelled?: boolean
 }
 
 export interface ExportState {
-  job: ExportJob | null
+  /** the latest Final Cut export of the reel */
+  job: ExportJob<FinalCutResult> | null
+  /** its latest video render */
+  video?: ExportJob<VideoResult> | null
   folder: string
 }
 
@@ -272,8 +318,36 @@ export function startFinalCutExport(
   return call(`/api/reels/${reelId}/export/final-cut`, 'starting the export', json('POST', options))
 }
 
+export function startVideoExport(
+  reelId: string,
+  options: VideoOptions,
+): Promise<{ job_id: string; already_running?: boolean }> {
+  return call(`/api/reels/${reelId}/export/video`, 'starting the render', json('POST', options))
+}
+
 export function getExportState(reelId: string): Promise<ExportState> {
   return call(`/api/reels/${reelId}/export`, 'reading the export')
+}
+
+/** Ask a running job to stop (it ends shortly after, leaving nothing behind). */
+export function stopJob(jobId: string): Promise<unknown> {
+  return call(`/api/jobs/${jobId}/cancel`, 'stopping', { method: 'POST' })
+}
+
+export interface SubtitleLanguage {
+  lang: string
+  name: string
+}
+
+/** The languages the reel has subtitles in (built, with at least one cue). */
+export async function getSubtitleLanguages(reelId: string): Promise<SubtitleLanguage[]> {
+  const body = await call<{ tracks?: Record<string, { lang: string; name: string; cues?: unknown[] }> }>(
+    `/api/reels/${reelId}/subtitles`,
+    'reading the subtitles',
+  )
+  return Object.values(body.tracks ?? {})
+    .filter((t) => (t.cues?.length ?? 0) > 0)
+    .map((t) => ({ lang: t.lang, name: t.name }))
 }
 
 export function reveal(path: string): Promise<{ opened: boolean; path: string }> {
