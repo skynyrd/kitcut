@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ClipSummary, Reel } from '../api'
 import { isTypingTarget } from '../editHistory'
+import { playheadLeft } from '../place'
 import type { ReviewPlayer } from '../review/player'
 import { useReviewData } from '../review/useReviewData'
 import { buildSubtitles, type Cue, type WordAddress } from './api'
@@ -136,6 +137,19 @@ export function SubtitlesScreen({ reel, clips, side, onOpenEditor }: Props) {
   const spine = tracks[0]?.cues ?? NO_CUES
   const rowsRef = useRef(rows)
   rowsRef.current = rows
+
+  // Coming (back) to a video that was left somewhere, here or in Review: the
+  // picture is there again (SubtitlePlayer), and so is the table, with the
+  // subtitle of that moment (or the next one) selected. Once per video.
+  const placed = useRef<string | null>(null)
+  useEffect(() => {
+    if (placed.current === reel.id || state?.reel_id !== reel.id) return
+    placed.current = reel.id
+    const t = playheadLeft(reel.id)
+    if (t <= 0 || !rows.length) return
+    const row = rows.find((r) => r.end > t) ?? rows[rows.length - 1]
+    setSelectedId((cur) => cur ?? row.id)
+  }, [reel.id, state, rows])
 
   // the subtitle at the playhead
   useEffect(() => {
@@ -490,6 +504,7 @@ export function SubtitlesScreen({ reel, clips, side, onOpenEditor }: Props) {
       <div className="st-right">
         {hasPlan ? (
           <SubtitlePlayer
+            reelId={reel.id}
             arrival={review.arrival}
             plan={plan}
             reload={review.reload}

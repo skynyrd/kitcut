@@ -10,6 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { ClipSummary, Reel } from '../api'
 import { historyAction, isTypingTarget } from '../editHistory'
 import { useFitWindow } from '../fitWindow'
+import { leaveSelection, selectionLeft } from '../place'
 import { reveal } from '../review/planApi'
 import type { ReviewPlayer } from '../review/player'
 import { fmtTime, fpsText, frac } from '../review/timing'
@@ -120,7 +121,8 @@ export function ShortsScreen({ reel, clips, side, onOpenReview }: Props) {
   const spanRef = useRef(span)
   spanRef.current = span
 
-  // something is always selected while there are shorts; a deleted one gives way to its neighbour
+  // something is always selected while there are shorts: the one the screen was left with, else the
+  // first; a deleted one gives way to its neighbour
   useEffect(() => {
     if (!shorts.length) {
       if (selectedId) setSelectedId(null)
@@ -131,11 +133,19 @@ export function ShortsScreen({ reel, clips, side, onOpenReview }: Props) {
       selIndex.current = i
       return
     }
-    const next = shorts[Math.min(selIndex.current, shorts.length - 1)]
+    const left = selectedId ? null : selectionLeft('shorts', reel.id)
+    const next = shorts.find((s) => s.id === left) ?? shorts[Math.min(selIndex.current, shorts.length - 1)]
     setSelectedId(next.id)
     const p = playerRef.current
     if (p && next.out_start != null && !p.isPlaying()) p.seek(next.out_start)
-  }, [shorts, selectedId])
+  }, [shorts, selectedId, reel.id])
+
+  // the short to come back to
+  useEffect(() => {
+    if (selectedId && payload?.reel_id === reel.id && shorts.some((s) => s.id === selectedId)) {
+      leaveSelection('shorts', reel.id, selectedId)
+    }
+  }, [selectedId, shorts, payload, reel.id])
 
   /** Select a short: the playhead goes to its start; when the video was
    *  playing, the short plays from its start. */
@@ -229,6 +239,7 @@ export function ShortsScreen({ reel, clips, side, onOpenReview }: Props) {
   const loaded = useRef<{ seq: number; url: string; tag: string } | null>(null)
   useEffect(() => {
     loaded.current = null
+    selIndex.current = 0
     setNotes([])
     setSoundProblem(null)
   }, [reel.id])

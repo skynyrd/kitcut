@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { Reel } from '../api'
+import { leaveSelection, selectionLeft } from '../place'
 import { ProposePanel } from '../shorts/ProposePanel'
 import { RenderAllPanel } from '../shorts/RenderAllPanel'
 import { ShortDetails } from '../shorts/ShortEditor'
@@ -170,6 +171,32 @@ describe('the Shorts screen', () => {
     fake.state.t = 60
     fireEvent.keyDown(window, { key: ' ' })
     expect(fake.player.audition).toHaveBeenLastCalledWith(40, 60)
+  })
+
+  it('comes back to the short that was selected, at its start', async () => {
+    const first = await open(twoShorts())
+    const rows = () => within(screen.getByRole('listbox', { name: 'Shorts' })).getAllByRole('option')
+    await waitFor(() => expect(fake.player.load).toHaveBeenCalled())
+    fireEvent.click(rows()[1])
+    expect(rows()[1]).toHaveAttribute('aria-selected', 'true')
+    first.view.unmount()
+    expect(selectionLeft('shorts', 'r1')).toBe('b')
+
+    fake.player.load.mockClear()
+    await open(twoShorts())
+    await waitFor(() => expect(fake.player.load).toHaveBeenCalled())
+    expect(rows()[1]).toHaveAttribute('aria-selected', 'true')
+    expect(rows()[0]).toHaveAttribute('aria-selected', 'false')
+    expect(fake.player.load.mock.calls[0][1]).toEqual({ at: 40 })
+    expect(screen.getByRole('region', { name: 'The selected short' })).toHaveTextContent('Short 2 of 2')
+  })
+
+  it('opens on the first short when the one it was left with is gone', async () => {
+    leaveSelection('shorts', 'r1', 'deleted-meanwhile')
+    await open(twoShorts())
+    const rows = () => within(screen.getByRole('listbox', { name: 'Shorts' })).getAllByRole('option')
+    await waitFor(() => expect(rows()[0]).toHaveAttribute('aria-selected', 'true'))
+    await waitFor(() => expect(selectionLeft('shorts', 'r1')).toBe('a'))
   })
 
   it('moves the start a frame earlier, sends it, and plays the first two seconds', async () => {

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import type { ClipSummary, LibraryAsset, Reel } from '../api'
 import { LibraryPanel } from '../components/LibraryPanel'
 import { historyAction, isTypingTarget } from '../editHistory'
+import { leavePlayhead, leaveSelection, playheadLeft, selectionLeft } from '../place'
 import { loadChecked, saveChecked, toggled } from './checked'
 import { CutFixer } from './CutFixer'
 import { CutList } from './CutList'
@@ -49,6 +50,7 @@ const KEYS: [string, string][] = [
   ['C', 'mark the cut checked'],
   ['− =', 'pause one frame shorter / longer'],
   ['Home End', 'start / end'],
+  ['Esc', 'let go of the selected overlay, then of the cut'],
   ['⌘Z ⇧⌘Z', 'undo / redo'],
 ]
 
@@ -68,7 +70,7 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
   const [picture, setPicture] = useState<{ clipId: string | null; state: PictureState }>({ clipId: null, state: 'ok' })
   const [soundProblem, setSoundProblem] = useState<string | null>(null)
   const [notes, setNotes] = useState<string[]>([])
-  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [selectedKey, setSelectedKey] = useState<string | null>(() => selectionLeft('review', reel.id))
   const [currentKey, setCurrentKey] = useState<string | null>(null)
   const [playheadClip, setPlayheadClip] = useState('')
   const [filter, setFilter] = useState<CutFilter>('all')
@@ -90,17 +92,30 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
 
   const hasStage = !!plan && plan.pieces.length > 0
   const soundRetry = useRef(0)
-  const loaded = useRef<{ seq: number; url: string; tag: string } | null>(null)
-  // a new reel: its own checked cuts, nothing selected, played from its start
+  const loaded = useRef<{ seq: number; url: string; tag: string; reel: string } | null>(null)
+  const reelNow = useRef(reel.id)
+  reelNow.current = reel.id
+  // the playhead of the video that is loaded, for the next time this screen (or Subtitles) shows it
+  const keepPlayhead = useCallback(() => {
+    const p = playerRef.current
+    if (p && loaded.current) leavePlayhead(loaded.current.reel, p.time())
+  }, [])
+  // the selected cut, here and for the next time this screen shows the video
+  const chooseKey = useCallback((key: string | null) => {
+    setSelectedKey(key)
+    leaveSelection('review', reelNow.current, key)
+  }, [])
+  // a new reel: its own checked cuts, the cut and the place it was left at (first time: its start)
   useEffect(() => {
     setChecked(loadChecked(reel.id))
-    setSelectedKey(null)
+    setSelectedKey(selectionLeft('review', reel.id))
     setSelectedOverlay(null)
     setNotes([])
     setSoundProblem(null)
     playerRef.current?.pause()
     loaded.current = null
-  }, [reel.id])
+    return keepPlayhead // the screen is left, or shows another video
+  }, [reel.id, keepPlayhead])
 
   const busyNow = useRef(data.busy)
   busyNow.current = data.busy
@@ -140,12 +155,13 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
       audio.removeEventListener('pause', onPlay)
       audio.removeEventListener('ended', onPlay)
       audio.removeEventListener('canplay', onOk)
+      keepPlayhead() // (nothing is left to play: when there is again, from here)
       p.dispose()
       playerRef.current = null
       setPlayer(null)
       setPlaying(false)
     }
-  }, [hasStage])
+  }, [hasStage, keepPlayhead])
 
   // a new plan: play it on from where it was, or hear the changed cut again
   useEffect(() => {
@@ -154,7 +170,7 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
     const prev = loaded.current
     if (prev?.seq === arrival.seq) return
     const next = arrival.plan
-    loaded.current = { seq: arrival.seq, url: next.sound.url, tag: next.tag }
+    loaded.current = { seq: arrival.seq, url: next.sound.url, tag: next.tag, reel: reelNow.current }
     if (prev && prev.url === next.sound.url && prev.tag === next.tag) {
       // the same edit: only where the pictures are (or the overlays) changed
       p.setPictures(next)
@@ -169,7 +185,7 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
         return
       }
     }
-    p.load(next, prev ? { play: !p.audio.paused } : { at: 0 })
+    p.load(next, prev ? { play: !p.audio.paused } : { at: playheadLeft(reelNow.current) })
   }, [player, arrival])
 
   handlers.current.soundError = (m: string) => {
@@ -238,8 +254,8 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
 
   // a cut that is gone from the plan is no longer selected
   useEffect(() => {
-    if (selectedKey && plan && !keyIndex.has(selectedKey)) setSelectedKey(null)
-  }, [plan, keyIndex, selectedKey])
+    if (selectedKey && plan && !keyIndex.has(selectedKey)) chooseKey(null)
+  }, [plan, keyIndex, selectedKey, chooseKey])
 
   const hear = useCallback((s: PlanSeam) => {
     playerRef.current?.audition(s.at - AUDITION_S, s.at + AUDITION_S)
@@ -247,11 +263,11 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
 
   const selectCut = useCallback(
     (key: string) => {
-      setSelectedKey(key)
+      chooseKey(key)
       const s = seamsRef.current.find((x) => x.key === key)
       if (s) hear(s)
     },
-    [hear],
+    [hear, chooseKey],
   )
 
   const toggleChecked = useCallback(
@@ -286,10 +302,10 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
   const replay = useCallback(() => {
     const s = selected ?? (currentKey ? seamsRef.current.find((x) => x.key === currentKey) : null)
     if (s) {
-      if (!selected) setSelectedKey(s.key)
+      if (!selected) chooseKey(s.key)
       hear(s)
     }
-  }, [selected, currentKey, hear])
+  }, [selected, currentKey, hear, chooseKey])
 
   // one frame shorter / longer than the pause the cut has (as the fixer's buttons)
   const nudgePause = useCallback(
@@ -399,7 +415,9 @@ export function ReviewScreen({ reel, clips, side, onInsertAsset, onOpenEditor }:
         p.seek(p.duration)
         return
       case 'Escape':
-        setSelectedOverlay(null)
+        // first the overlay, then the cut: its fixer closes, the list keeps its place
+        if (overlay) setSelectedOverlay(null)
+        else if (selectedKey) chooseKey(null)
         return
     }
     if (e.repeat) return

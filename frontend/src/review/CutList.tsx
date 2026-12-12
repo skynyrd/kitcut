@@ -3,6 +3,7 @@
  *  unsure about. Only the rows in view are drawn (a reel has thousands).
  *  The list follows the playhead unless the person scrolled it themselves. */
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useFitWindow } from '../fitWindow'
 import type { PlanSeam } from './planApi'
 import { cutWords, flagTexts, KIND_TEXT, type CutFilter } from './cuts'
 import { fmtSeconds, fmtTime } from './timing'
@@ -121,6 +122,7 @@ export function CutList(props: Props) {
     onToggleChecked,
   } = props
   const box = useRef<HTMLDivElement>(null)
+  const fitColumn = useFitWindow() // the column ends at the window's edge, wherever the page is scrolled to
   const [scroll, setScroll] = useState(0)
   const [height, setHeight] = useState(600)
   const [following, setFollowing] = useState(true)
@@ -206,7 +208,7 @@ export function CutList(props: Props) {
   }
 
   return (
-    <section className="panel rv-cuts" aria-label="Cuts">
+    <section className="panel rv-cuts" aria-label="Cuts" ref={fitColumn}>
       <div className="rv-cuts-head">
         <h2>
           Cuts <span className="rv-count">{total}</span>

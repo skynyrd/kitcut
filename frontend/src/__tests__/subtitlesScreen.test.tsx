@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ClipSummary, Reel } from '../api'
+import { leavePlayhead } from '../place'
 import type { Correction, Cue, ProofreadResult, SubtitlesState, Track, UnclearSpot } from '../subtitles/api'
 import { SubtitlesScreen } from '../subtitles/SubtitlesScreen'
 
@@ -585,6 +586,25 @@ describe('the subtitles', () => {
     expect(selected()).toBe('k3')
     key('ArrowUp')
     expect(selected()).toBe('k2')
+  })
+
+  it('opens on the subtitle of the moment the video was left at, here or in Review', async () => {
+    const cues = [cue('k1', 0, 'bir'), cue('k2', 3, 'iki'), cue('k3', 6, 'üç')] // each two seconds long
+    stubFetch(base(), proofIdle, (url) => (url.endsWith('/subtitles') ? subtitles([track('tr', 'spoken', cues)]) : undefined))
+    const selected = () => document.querySelector('.st-row.selected')?.getAttribute('data-id') ?? null
+    const opened = async (leftAt: number) => {
+      leavePlayhead('r1', leftAt)
+      const view = render(<SubtitlesScreen reel={REEL} clips={CLIPS} onOpenEditor={() => {}} />)
+      await screen.findByText('bir')
+      await act(async () => {})
+      const id = selected()
+      view.unmount()
+      return id
+    }
+    expect(await opened(4.2)).toBe('k2') // in the middle of it
+    expect(await opened(5.5)).toBe('k3') // between two: the next one
+    expect(await opened(100)).toBe('k3') // after the last one
+    expect(await opened(0)).toBeNull() // at the start: nothing is selected, as on the first visit
   })
 
   it('changes the languages and says the subtitles must be built again', async () => {

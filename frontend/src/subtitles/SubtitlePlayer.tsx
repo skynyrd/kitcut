@@ -3,6 +3,7 @@
  *  (`useReviewData`) and plays with the Review screen's `ReviewPlayer`; the
  *  screen gets the player to show a subtitle's moment or hear a word. */
 import { useEffect, useRef, useState } from 'react'
+import { leavePlayhead, playheadLeft } from '../place'
 import { ReviewPlayer, type PictureState } from '../review/player'
 import type { Plan } from '../review/planApi'
 import { fmtTime } from '../review/timing'
@@ -11,6 +12,8 @@ import type { Cue, Track } from './api'
 import { BurnOverlay } from './BurnOverlay'
 
 interface Props {
+  /** the video: it starts where it was left, here or in Review, and is left where it is now */
+  reelId: string
   arrival: PlanArrival | null
   plan: Plan
   reload: (quiet?: boolean) => Promise<Plan | null>
@@ -37,7 +40,7 @@ export function SubtitlePlayer(props: Props) {
   const [playing, setPlaying] = useState(false)
   const [picture, setPicture] = useState<{ clipId: string | null; state: PictureState }>({ clipId: null, state: 'ok' })
   const [soundProblem, setSoundProblem] = useState<string | null>(null)
-  const loaded = useRef<{ seq: number; url: string; tag: string } | null>(null)
+  const loaded = useRef<{ seq: number; url: string; tag: string; reel: string } | null>(null)
   const soundRetry = useRef(0)
   const outer = useRef(props)
   outer.current = props
@@ -87,6 +90,7 @@ export function SubtitlePlayer(props: Props) {
       audio.removeEventListener('pause', onPlay)
       audio.removeEventListener('ended', onPlay)
       audio.removeEventListener('canplay', onOk)
+      if (loaded.current) leavePlayhead(loaded.current.reel, p.time()) // for Review, and for coming back
       p.dispose()
       setPlayer(null)
       outer.current.onPlayer(null)
@@ -101,13 +105,13 @@ export function SubtitlePlayer(props: Props) {
     const prev = loaded.current
     if (prev?.seq === arrival.seq) return
     const next = arrival.plan
-    loaded.current = { seq: arrival.seq, url: next.sound.url, tag: next.tag }
+    loaded.current = { seq: arrival.seq, url: next.sound.url, tag: next.tag, reel: outer.current.reelId }
     p.forgetFailures()
     if (prev && prev.url === next.sound.url && prev.tag === next.tag) {
       p.setPictures(next)
       return
     }
-    p.load(next, prev ? { play: !p.audio.paused } : { at: 0 })
+    p.load(next, prev ? { play: !p.audio.paused } : { at: playheadLeft(outer.current.reelId) })
   }, [player, arrival])
 
   useEffect(() => {
