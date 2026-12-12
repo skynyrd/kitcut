@@ -199,6 +199,7 @@ from .fcpxml import (
     _subtitle_piece,
     _tf,
     _to_frames,
+    asset_sound,
     clip_grid,
     escape,
 )
@@ -639,17 +640,12 @@ def export_reel_from_plan(
     # ── resources ──
     resources: list[str] = []
     for idx, ((clip, src), g) in enumerate(zip(clips, grids)):
-        if clip.audio_rate is None:  # an original without a sound stream: no audio here either
-            sound = f'hasAudio="0" format="f{idx}"'
-        else:
-            sound = (f'hasAudio="1" format="f{idx}" audioSources="1" audioChannels="2" '
-                     f'audioRate="{clip.audio_rate or 48000}"')
         resources.append(
             f'    <format id="f{idx}" name="FFVideoFormatRateUndefined" '
             f'frameDuration="{g.fd[0]}/{g.fd[1]}s" width="{clip.width or 1920}" '
             f'height="{clip.height or 1080}" colorSpace="1-1-1 (Rec. 709)"/>\n'
             f'    <asset id="a{idx}" name="{escape(clip.name)}" start="{_tf(g.t0, g.fd)}" '
-            f'duration="{_tf(g.n_frames, g.fd)}" hasVideo="1" {sound}>\n'
+            f'duration="{_tf(g.n_frames, g.fd)}" hasVideo="1" {asset_sound(clip, f"f{idx}")}>\n'
             f'      <media-rep kind="original-media" src="{"file://" + quote(str(src.resolve()))}"/>\n'
             "    </asset>\n"
         )

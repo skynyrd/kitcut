@@ -207,6 +207,27 @@ def test_quotes_keep_the_single_clip_document_readable():
     assert doc.getElementsByTagName("asset")[0].getAttribute("name") == 'Çekim "son" & <2>'
 
 
+def test_a_clip_without_a_sound_stream_claims_no_sound():
+    """In the single-clip export and in the older reel export alike; a clip
+    with sound says what it said."""
+    silent = _clip("screen")
+    silent.audio_rate = None  # (read when the clip was added: no sound stream)
+    doc = parseString(fcpxml.build_fcpxml(silent, Path("/fake/screen.mov")))
+    (asset,) = doc.getElementsByTagName("asset")
+    assert asset.getAttribute("hasVideo") == "1" and asset.getAttribute("hasAudio") == "0"
+    assert not any(asset.hasAttribute(a) for a in ("audioSources", "audioChannels", "audioRate"))
+    assert asset.getAttribute("format") == "r1"
+
+    talk = _clip("talk")
+    doc = parseString(_build([talk, silent], transitions=False))
+    by_name = {a.getAttribute("name"): a for a in doc.getElementsByTagName("asset")}
+    assert by_name["screen"].getAttribute("hasAudio") == "0"
+    assert not any(by_name["screen"].hasAttribute(a) for a in ("audioSources", "audioChannels", "audioRate"))
+    assert [by_name["talk"].getAttribute(a) for a in ("hasAudio", "audioSources", "audioChannels", "audioRate")] == [
+        "1", "1", "2", "48000"]
+    assert fcpxml.asset_sound(talk, "f0") == 'hasAudio="1" format="f0" audioSources="1" audioChannels="2" audioRate="48000"'
+
+
 def test_escape_handles_attribute_and_text_content():
     assert fcpxml.escape('a "b" & <c>') == "a &quot;b&quot; &amp; &lt;c&gt;"
     assert fcpxml.escape("tab\tnew\nline") == "tab\tnew\nline"  # allowed, kept

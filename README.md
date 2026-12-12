@@ -41,7 +41,8 @@ same browser are refused. To use it from another device on your network, start i
    order) and press Start. Everything runs on the server, so the browser tab can be closed
    meanwhile: the clips are transcribed and cut, then proofread, cleaned up (retakes, false
    starts, fillers) and subtitled. The Processing panel shows each clip and each step, and
-   what a step did or why it was skipped.
+   what a step did or why it was skipped. A clip without sound (a screen recording, b-roll)
+   is kept whole and plays silent.
 2. **Review** plays the finished video, frame for frame and sample for sample what the export
    will be. The list on the right has every cut; the ones kitcut is unsure about are marked
    *check*. Select a cut to hear it and fix it: the pause one frame shorter or longer, either
@@ -64,7 +65,10 @@ same browser are refused. To use it from another device on your network, start i
 Review, Subtitles and Shorts open where they were left: the same moment of the video, the
 same cut, the same short.
 
-Exports go to `~/Movies/kitcut/<name of the video>/` (shorts into its `shorts` folder).
+Exports go to `~/Movies/kitcut/<name of the video>/` (shorts into its `shorts` folder). Files
+with the same name there share a timeline. A Final Cut project with each clip's own sound is
+cut on whole frames and so runs a little differently from the video: it and the subtitle
+files timed for it are named `<name> (clips sound)`.
 
 ## The meme library
 

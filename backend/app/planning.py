@@ -57,7 +57,7 @@ from .engine import cache as feature_cache
 from .engine import plan as P
 from .engine import planner
 from .engine.features import Features
-from .models import PlanSettings, Project, Reel
+from .models import PlanSettings, Project, ProjectStatus, Reel
 from .subtitle_translate import LANG_NAMES, lang_name
 
 if TYPE_CHECKING:
@@ -210,7 +210,9 @@ def build(reel_id: str, *, subframe_audio: bool = True, extract: bool = False) -
             audio = storage.audio_path(cid)
             if not audio.exists():
                 if not extract:
-                    skipped.append({"clip_id": cid, "name": p.name, "reason": "not processed yet"})
+                    failed = p.status == ProjectStatus.error and p.error
+                    skipped.append({"clip_id": cid, "name": p.name,
+                                    "reason": f"it could not be processed: {p.error}" if failed else "not processed yet"})
                     continue
                 audio = sources.ensure_audio(cid)
             try:
@@ -1138,6 +1140,11 @@ def clear_export_leftovers() -> None:
                 pass
 
 
+# What the name of a Final Cut project with the clips' own sound, and of the
+# subtitle files timed for it, ends with ("Video (clips sound).fcpxml").
+CLIPS_SOUND_NAME = " (clips sound)"
+
+
 def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool = True,
                      subtitles: str | None = TITLES_AUTO, progress=None) -> dict:
     """Write the reel as a Final Cut project into its export folder.
@@ -1146,7 +1153,9 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
     and the project plays it, piece by piece under the picture (exactly what
     the preview plays). sound="clips": every piece plays its own clip's sound
     with short fades at the cuts (stays editable in Final Cut; the cuts sit on
-    picture frames).
+    picture frames). That project runs a little differently from the finished
+    video, so it and its subtitle files are named apart (`CLIPS_SOUND_NAME`):
+    files that share a name share a timeline.
 
     `subtitles` chooses the titles (`final_cut_titles`): a subtitle language
     of the reel (one title per cue), None (no titles) or "auto". The
@@ -1195,6 +1204,11 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
 
     folder = export_folder(rp.reel)
     base = safe_filename(rp.reel.name, rp.reel.id)
+    if sound == "clips":
+        # every cut on a whole frame: seconds away from the finished video by
+        # the end of a long one. Its subtitle files must not replace the
+        # video's (nor the project of the finished sound), so it has its own name
+        base += CLIPS_SOUND_NAME
     soundtrack: Path | None = None
     sound_info: dict | None = None
     if sound == "rendered":

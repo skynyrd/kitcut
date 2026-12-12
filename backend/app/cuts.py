@@ -750,9 +750,10 @@ def cuts_payload(project: Project) -> dict:
 
 
 def is_transcribed(project: Project) -> bool:
-    """Has the clip been through the recogniser (it has words), or found to
-    be silent by nature (nothing to recognise: it is done all the same)?"""
-    return bool(project.segments) or (project.no_sound is not None and project.status == ProjectStatus.transcribed)
+    """Is there nothing left for the recogniser to do with the clip? It has
+    words, or it is done without any: nothing was said in it, it is silent by
+    nature (`Project.no_sound`), or it came from the library."""
+    return bool(project.segments) or project.status == ProjectStatus.transcribed
 
 
 def merge_split_cuts(

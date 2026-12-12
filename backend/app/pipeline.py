@@ -458,6 +458,17 @@ def _error_text(exc: BaseException) -> str:
     return text.splitlines()[-1] if "\n" in text else text
 
 
+def _keep_failure(clip_id: str, message: str) -> None:
+    """Write a clip's failure into the clip itself, as a failed transcription
+    does: the plan, the clip list and a later session can then say why it is
+    left out (what a run knows is gone with the server). The next run tries
+    the clip again."""
+    p = storage.load_project(clip_id)
+    if p is not None:
+        p.status, p.error = ProjectStatus.error, message
+        storage.save_project(p)
+
+
 class ReelRun:
     def __init__(self, reel_id: str, options: Options):
         self.reel_id = reel_id
@@ -717,6 +728,7 @@ async def _audio_stage(run: ReelRun, c: ClipRun) -> None:
         run.set_stage(c, "skipped", note="removed from the reel")
         return
     except Exception as exc:  # noqa: BLE001 - one clip's failure stays with that clip
+        _keep_failure(c.id, _error_text(exc))
         run.set_stage(c, "error", error=_error_text(exc))
         return
     finally:

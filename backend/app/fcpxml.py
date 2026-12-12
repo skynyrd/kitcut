@@ -287,6 +287,17 @@ def _subtitle_lines(
     )
 
 
+def asset_sound(clip: Project, fmt_id: str) -> str:
+    """What a clip's asset says about its sound (with its format, which sits
+    between): the sound stream of the original, or none for an original
+    without one (`audio_rate` was read as None when the clip was added), so
+    that Final Cut is not told of sound that is not there."""
+    if clip.audio_rate is None:
+        return f'hasAudio="0" format="{fmt_id}"'
+    return (f'hasAudio="1" format="{fmt_id}" audioSources="1" audioChannels="2" '
+            f'audioRate="{clip.audio_rate or 48000}"')
+
+
 def build_fcpxml(
     project: Project, source_path: Path, subtitle_mode: str = "title"
 ) -> str:
@@ -372,9 +383,7 @@ def build_fcpxml(
         f'frameDuration="{fd[0]}/{fd[1]}s" width="{width}" height="{height}" '
         'colorSpace="1-1-1 (Rec. 709)"/>\n'
         f'    <asset id="r2" name="{name}" start="{asset_start}" '
-        f'duration="{asset_dur}" hasVideo="1" hasAudio="1" format="r1" '
-        'audioSources="1" audioChannels="2" '
-        f'audioRate="{audio_rate}">\n'
+        f'duration="{asset_dur}" hasVideo="1" {asset_sound(project, "r1")}>\n'
         f'      <media-rep kind="original-media" src="{src_url}"/>\n'
         "    </asset>\n"
         f"{effect_res}"
@@ -481,7 +490,6 @@ def build_reel_fcpxml(
     for idx, (clip, src) in enumerate(clips):
         width = clip.width or 1920
         height = clip.height or 1080
-        audio_rate = clip.audio_rate or 48000
         lang = clip.language or "en"
 
         grid = clip_grid(clip, src)  # timecode anchor, DF grid, true frame count
@@ -497,9 +505,7 @@ def build_reel_fcpxml(
             f'frameDuration="{fd[0]}/{fd[1]}s" width="{width}" height="{height}" '
             'colorSpace="1-1-1 (Rec. 709)"/>\n'
             f'    <asset id="{asset_id}" name="{name}" start="{_tf(t0, fd)}" '
-            f'duration="{_tf(asset_dur_frames, fd)}" hasVideo="1" hasAudio="1" '
-            f'format="{fmt_id}" audioSources="1" audioChannels="2" '
-            f'audioRate="{audio_rate}">\n'
+            f'duration="{_tf(asset_dur_frames, fd)}" hasVideo="1" {asset_sound(clip, fmt_id)}>\n'
             f'      <media-rep kind="original-media" src="{src_url}"/>\n'
             "    </asset>\n"
         )

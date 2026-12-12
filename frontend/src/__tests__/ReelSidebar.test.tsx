@@ -128,4 +128,19 @@ describe("ReelSidebar Component", () => {
     // processed: nothing left to transcribe
     expect(screen.getByText("Transcribe all")).toBeDisabled();
   });
+
+  it("says of a processed clip in which nothing is said that it has no words", () => {
+    const ambient: ClipSummary = {
+      ...mockClips[1],
+      id: "clip-4",
+      name: "street.mp4",
+      status: "transcribed",
+      language: null,
+      transcribed: true,
+      has_words: false,
+    };
+    render(<ReelSidebar {...mockProps} clips={[mockClips[0], ambient]} />);
+    expect(screen.getByText(/no words/)).toHaveTextContent("200.0s · no words");
+    expect(screen.getByText("Transcribe all")).toBeDisabled();
+  });
 });

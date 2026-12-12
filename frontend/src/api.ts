@@ -115,7 +115,8 @@ export interface ClipSummary {
   fps: number | null
   status: ProjectStatus
   language: string | null
-  transcribed: boolean // has words, or is silent by nature (no_sound) and processed
+  transcribed: boolean // nothing left to transcribe: it has words, or is done without any
+  has_words?: boolean // something was said in it
   no_sound?: NoSound | null
   proxy_ready: boolean
   asset_id?: string | null // set when the clip is an inserted library asset

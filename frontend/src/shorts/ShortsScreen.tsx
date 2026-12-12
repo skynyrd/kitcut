@@ -442,7 +442,7 @@ export function ShortsScreen({ reel, clips, side, onOpenReview }: Props) {
   }, [plan, clips])
 
   const hasStage = !!payload && !!plan && plan.pieces.length > 0
-  const hasWords = clips.some((c) => c.transcribed)
+  const hasWords = clips.some((c) => c.has_words ?? c.transcribed)
   const ready = hasStage && hasWords // there is something to make shorts from
   const cropX = cropDrag ?? selected?.crop_x ?? 0.5
   const cropEnabled = !!selected && !selected.hidden
@@ -500,11 +500,15 @@ export function ShortsScreen({ reel, clips, side, onOpenReview }: Props) {
         </p>
       </section>
     )
-  } else if (payload && !clips.some((c) => c.transcribed)) {
+  } else if (payload && !hasWords) {
     body = (
       <section className="panel rv-state" data-testid="nothing">
-        <h2>No words yet</h2>
-        <p>Process the videos first (Edit, at the top): shorts are found in what is said.</p>
+        <h2>{clips.every((c) => c.transcribed) ? 'No words in this video' : 'No words yet'}</h2>
+        <p>
+          {clips.every((c) => c.transcribed)
+            ? 'Nothing is said in its clips, and shorts are found in what is said.'
+            : 'Process the videos first (Edit, at the top): shorts are found in what is said.'}
+        </p>
       </section>
     )
   }

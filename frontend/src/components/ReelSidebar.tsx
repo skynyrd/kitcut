@@ -76,7 +76,7 @@ export const ReelSidebar = memo(function ReelSidebar({
     if (busyIds.includes(c.id)) return 'transcribing…'
     if (c.asset_id) return 'library'
     if (c.no_sound) return NO_SOUND_LABEL
-    if (c.transcribed) return c.language ?? 'transcribed'
+    if (c.transcribed) return c.has_words === false ? 'no words' : (c.language ?? 'transcribed')
     return c.status
   }
 

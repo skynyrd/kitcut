@@ -1722,6 +1722,42 @@ class TestTitlesWithTheClipsOwnSound:
             assert got == ["\n".join(x["lines"]) for x in side["tracks"][lang]["cues"]]
         assert got[1] == "Two cues as one, checked by hand."
 
+    def test_its_files_are_named_apart_and_leave_the_others_alone(self, world):
+        """Files that share a name share a timeline: this project and the
+        subtitle files timed for it do not replace the subtitle files of the
+        finished video, nor the project with the finished sound."""
+        speak_turkish(world)
+        build_subtitles(world)
+        first = self.export(world, sound="rendered", subtitles="tr")
+        folder = Path(first["folder"])
+        base = Path(first["fcpxml"]).stem
+        assert [Path(f["path"]).name for f in first["subtitles"]] == [f"{base}.tr.srt"]
+        before = {f.name: f.read_bytes() for f in folder.iterdir()}
+        assert set(before) == {f"{base}.fcpxml", f"{base}.tr.srt", Path(first["soundtrack"]).name}
+        # (the video's subtitle files have the same name and the same times)
+        assert srt_rows(before[f"{base}.tr.srt"].decode()) == srt_rows(
+            world.client.get(f"/api/reels/{REEL}/subtitles/tr.srt").text)
+
+        res = self.export(world, sound="clips", subtitles="tr")
+        own = base + planning.CLIPS_SOUND_NAME
+        assert own == f"{base} (clips sound)"
+        assert Path(res["fcpxml"]) == folder / f"{own}.fcpxml"
+        assert [Path(f["path"]) for f in res["subtitles"]] == [folder / f"{own}.tr.srt"]
+        assert {f.name for f in folder.iterdir()} == set(before) | {f"{own}.fcpxml", f"{own}.tr.srt"}
+        # what was there is byte for byte what it was
+        assert {name: (folder / name).read_bytes() for name in before} == before
+        # and the new subtitle file is not a copy: it is timed on this project's own frames
+        rows = srt_rows((folder / f"{own}.tr.srt").read_text(encoding="utf-8"))
+        got = final_cut_titles(Path(res["fcpxml"]).read_text(encoding="utf-8"))
+        assert [(a, t) for a, _b, t in rows] == [(round(a * 1000 / FPS), t) for a, _b, t in got]
+        assert rows != srt_rows(before[f"{base}.tr.srt"].decode())
+
+        # the other way round: the finished sound again leaves the clips-sound files alone
+        mine = {name: (folder / name).read_bytes() for name in (f"{own}.fcpxml", f"{own}.tr.srt")}
+        self.export(world, sound="rendered", subtitles="tr")
+        assert {name: (folder / name).read_bytes() for name in mine} == mine
+        assert (folder / f"{base}.tr.srt").read_bytes() == before[f"{base}.tr.srt"]
+
     def test_out_of_date_for_the_preview_they_are_made_again_and_it_says_so(self, world):
         c = world.client
         speak_turkish(world)

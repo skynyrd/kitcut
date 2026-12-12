@@ -265,6 +265,7 @@ def _clip_summary(p: Project) -> dict:
         "status": p.status.value,
         "language": p.language,
         "transcribed": cutlib.is_transcribed(p),
+        "has_words": bool(p.segments),
         "no_sound": p.no_sound,  # silent by nature: kept whole
         "proxy_ready": storage.proxy_path(p.id).exists(),
         "asset_id": p.asset_id,

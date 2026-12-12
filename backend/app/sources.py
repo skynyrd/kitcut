@@ -88,9 +88,20 @@ def check_exportable(project, src: Path) -> None:
         )
 
 
+class SoundUnreadable(SourceError, ffmpeg_utils.FFmpegError):
+    """The original has a sound stream that cannot be decoded. A source
+    problem like the others (a reel-wide request leaves the clip as it is, the
+    waveform draws silence for it, a request for this clip alone answers with
+    the message), and still the ffmpeg failure that sound extraction raises."""
+
+    def __init__(self, message: str):
+        super().__init__(status_code=422, detail=message)
+
+
 def skip_missing(fn: Callable[[T], object]) -> Callable[[T], None]:
     """Wrap a per-clip action of a reel-wide request so a clip whose source
-    is unreachable is left as it is instead of failing the whole request."""
+    is unreachable (or whose sound cannot be read) is left as it is instead
+    of failing the whole request."""
 
     def run(item: T) -> None:
         try:
@@ -152,7 +163,7 @@ def ensure_audio(project_id: str, fresh: bool = False) -> Path:
             # a sound stream that cannot be decoded: said in plain words, on one line
             p = storage.load_project(project_id)
             name = p.name if p is not None else src.name
-            raise ffmpeg_utils.FFmpegError(
+            raise SoundUnreadable(
                 f"The sound of “{name}” cannot be read: {ffmpeg_utils.ffmpeg_reason(str(exc))}") from exc
         return audio
 
@@ -179,7 +190,8 @@ def no_sound(project, audio: Path) -> str | None:
 
 def audio_if_available(project_id: str) -> Path | None:
     """`ensure_audio`, or None when the clip has no reachable source and no
-    earlier extraction (the waveform draws silence for it)."""
+    earlier extraction, or its sound cannot be read (the waveform draws
+    silence for it)."""
     try:
         return ensure_audio(project_id)
     except SourceError:

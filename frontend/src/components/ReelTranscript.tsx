@@ -452,7 +452,14 @@ export const ReelTranscript = memo(function ReelTranscript({
                 {NO_SOUND_LABEL}
               </p>
             ) : clip.transcribed ? (
-              items.map((it, i) => <Fragment key={i}>{it.node}</Fragment>)
+              <>
+                {clip.segments.length === 0 && (
+                  <p className="muted rt-row">{clip.asset_id ? 'from the library' : 'no words in this clip'}</p>
+                )}
+                {items.map((it, i) => (
+                  <Fragment key={i}>{it.node}</Fragment>
+                ))}
+              </>
             ) : (
               <p className="muted rt-row">not transcribed yet</p>
             )}

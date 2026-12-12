@@ -161,6 +161,24 @@ class TestKeptWhole:
         cutlib.reconcile_cuts(silent, cutlib.recompute_auto(silent, [], params), params)
         assert [(c.start, c.end) for c in silent.cuts] == [(2.0, 3.0)]
 
+    def test_done_without_words(self):
+        """Nothing is left to transcribe in a clip that was through the
+        recogniser without a word found, in one that is silent by nature and
+        in a library clip; a clip being transcribed again keeps showing the
+        words it has."""
+        def clip(status, words=False, **more):
+            segs = [Segment(id=0, start=0.0, end=1.0, text="bir", words=[Word(text=" bir", start=0.0, end=1.0)])]
+            return Project(id="x", name="X.mp4", source_filename="X.mp4", duration=6.0, status=status,
+                           segments=segs if words else [], **more)
+
+        assert cutlib.is_transcribed(clip(ProjectStatus.transcribed))                 # nothing was said in it
+        assert cutlib.is_transcribed(clip(ProjectStatus.transcribed, no_sound="no_track"))
+        assert cutlib.is_transcribed(clip(ProjectStatus.transcribed, asset_id="a1"))  # from the library
+        assert cutlib.is_transcribed(clip(ProjectStatus.transcribing, words=True))    # again: its words stay
+        assert cutlib.is_transcribed(clip(ProjectStatus.error, words=True))
+        for status in (ProjectStatus.created, ProjectStatus.transcribing, ProjectStatus.error):
+            assert not cutlib.is_transcribed(clip(status))
+
     def test_a_clip_with_sound_and_long_pauses_is_cut_as_before(self):
         params = CutParams(mode="uniform", keep_nonspeech=False)
         talk = Project(id="t", name="t", source_filename="t.mov", duration=6.0)
@@ -343,6 +361,11 @@ class TestFolder:
         assert (p["status"], p["error"], p["no_sound"], p["audio_rate"], p["segments"], p["language"]) == (
             "transcribed", None, "no_track", None, [], None)
         assert p["cuts"] == [] and p["silences"] == [] and p["speech_regions"] == []
+
+    def test_the_clip_list_says_which_clips_have_words(self, w):
+        clips = w.client.get(f"/api/reels/{w.reel}").json()["clips"]
+        assert [(c["name"], c["transcribed"], c["has_words"]) for c in clips] == [
+            ("TALK1.mov", True, True), ("BROLL.mp4", True, False), ("TALK2.mov", True, True)]
 
     def test_every_screen_gets_its_state(self, w):
         clips = w.client.get(f"/api/reels/{w.reel}").json()["clips"]
@@ -588,8 +611,24 @@ def test_a_sound_that_cannot_be_read_keeps_the_clip_out_in_plain_words(shoot, tm
         assert "\n" not in bad["error"] and "ffmpeg version" not in bad["error"]
         assert bad["error"] != "The sound of “BAD.mkv” cannot be read: Error opening output files: Invalid argument"
         assert bad["no_sound"] is None and rec.asr == ["TALK1.mov"]
+        # the plan leaves it out and says why
         plan = client.get(f"/api/reels/{reel}/plan").json()
-        assert [(s["name"], s["reason"]) for s in plan["skipped"]] == [("BAD.mkv", "not processed yet")]
+        assert [(s["name"], s["reason"]) for s in plan["skipped"]] == [
+            ("BAD.mkv", f"it could not be processed: {bad['error']}")]
+        assert {p["clip_id"] for p in plan["pieces"]} == {talk["id"]}
+        # what is asked of the whole reel leaves it as it is instead of failing
+        peaks = client.get(f"/api/reels/{reel}/peaks")
+        assert peaks.status_code == 200 and any(peaks.json()["max"])
+        settings = storage.load_reel(reel).default_cut_params.model_dump()
+        r = client.put(f"/api/reels/{reel}/cut-params", json={**settings, "pad_ms": 120})
+        assert r.status_code == 200, r.text
+        assert client.post(f"/api/reels/{reel}/cuts/reset").status_code == 200
+        assert storage.load_project(talk["id"]).cut_params.pad_ms == 120
+        # what is asked of it alone answers with the plain message
+        r = client.post(f"/api/projects/{bad['id']}/cuts/reset")
+        assert r.status_code == 422 and r.json()["detail"] == bad["error"]
+        r = client.get(f"/api/reels/{reel}/audio")
+        assert r.status_code == 422 and r.json()["detail"] == bad["error"]
 
 
 def test_a_clip_left_in_error_by_an_earlier_run_is_processed_again(shoot, tmp_path, monkeypatch):

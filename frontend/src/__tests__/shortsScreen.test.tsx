@@ -350,6 +350,13 @@ describe('the Shorts screen', () => {
     expect(await screen.findByText('No words yet')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Find the best moments' })).not.toBeInTheDocument()
     unmount()
+    // processed, but nothing is said in it (a screen recording, b-roll): nothing to wait for
+    serve(payload([]))
+    const silent = render(<ShortsScreen reel={REEL} clips={[clip({ has_words: false, no_sound: 'no_track' })]} onOpenReview={() => {}} />)
+    expect(await screen.findByText('No words in this video')).toBeInTheDocument()
+    expect(screen.getByTestId('nothing')).toHaveTextContent('Nothing is said in its clips')
+    expect(screen.queryByRole('button', { name: 'Find the best moments' })).not.toBeInTheDocument()
+    silent.unmount()
     stubFetch((url) => {
       if (url === '/api/reels/r1/plan') return json(plan('t1', 0))
       if (url === '/api/reels/r1/subtitles') return json({ tracks: {} })
