@@ -33,6 +33,7 @@ from app import main as main_mod
 from app.engine import plan as P
 from app.engine import render
 from app.engine.audio_io import write_wav
+from app.jobs import JobState, jobs
 from app.models import PlanSettings, Reel
 from tests.engine_synth import talk_project, talk_scene
 from tests.fcpxml_dtd import dtd_errors
@@ -98,6 +99,7 @@ def world(footage, monkeypatch, tmp_path):
     monkeypatch.setattr(planning, "_warming", {})
     monkeypatch.setattr(planning, "_pictures", {})
     monkeypatch.setattr(plan_api, "_export_jobs", {})
+    monkeypatch.setattr(plan_api, "_video_jobs", {})
     monkeypatch.setattr(main_mod, "_enqueue_proxy", lambda cid: None)
     # the originals live on a "drive" that can be unplugged: a folder that goes away
     drive, away = tmp_path / "drive", tmp_path / "drive.unplugged"
@@ -157,14 +159,18 @@ def own_sound(path: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype="<i2").reshape(-1, ch)
 
 
-def wait_export(client, started: dict, limit: float = 60.0) -> dict:
+def wait_export(client, started: dict, limit: float = 60.0, which: str = "job") -> dict:
     t0 = time.time()
     while time.time() - t0 < limit:
-        job = client.get(f"/api/reels/{REEL}/export").json()["job"]
+        job = client.get(f"/api/reels/{REEL}/export").json()[which]
         if job and job["id"] == started["job_id"] and job["state"] in ("done", "error"):
             return job
         time.sleep(0.05)
     raise AssertionError("the export did not end")
+
+
+def wait_video(client, started: dict, limit: float = 120.0) -> dict:
+    return wait_export(client, started, limit, which="video")
 
 
 # ---------------------------------------------------------------------------
@@ -606,21 +612,27 @@ class TestPicture:
         assert b["url"] == f"/api/projects/{twin}/proxy?v={b['v']}" and planning.proxy_checked(twin)
 
 
-class TestOverlaysInThePlan:
-    @pytest.fixture
-    def meme(self, world):
-        r = world.client.post("/api/library", files=[("files", ("Bruh.mov", world.footage[0].path.read_bytes(),
-                                                                "video/quicktime"))])
-        assert r.status_code == 200, r.text
-        asset = r.json()[0]
-        r = world.client.put(f"/api/library/{asset['id']}", json={"trim_in": 1.0, "trim_out": 3.5})
-        assert r.status_code == 200, r.text
-        return r.json()
+@pytest.fixture
+def meme(world):
+    """A short video in the library, trimmed to 2.5 s of it."""
+    r = world.client.post("/api/library", files=[("files", ("Bruh.mov", world.footage[0].path.read_bytes(),
+                                                            "video/quicktime"))])
+    assert r.status_code == 200, r.text
+    asset = r.json()[0]
+    r = world.client.put(f"/api/library/{asset['id']}", json={"trim_in": 1.0, "trim_out": 3.5})
+    assert r.status_code == 200, r.text
+    return r.json()
 
+
+def put_overlay(world, **fields) -> dict:
+    r = world.client.post(f"/api/reels/{REEL}/overlays", json=fields)
+    assert r.status_code == 200, r.text
+    return r.json()["overlay"]
+
+
+class TestOverlaysInThePlan:
     def put(self, world, **fields) -> dict:
-        r = world.client.post(f"/api/reels/{REEL}/overlays", json=fields)
-        assert r.status_code == 200, r.text
-        return r.json()["overlay"]
+        return put_overlay(world, **fields)
 
     def rows(self, world) -> list[dict]:
         return world.plan()["overlays"]
@@ -1008,6 +1020,257 @@ class TestExport:
         assert f("Vlog 12: İstanbul / Kadıköy?") == "Vlog 12_ İstanbul _ Kadıköy_"
         assert f("  ..  ") == "kitcut" and f("", "r1") == "r1" and f("a\tb\nc") == "a_b_c"
         assert len(f("x" * 500)) == 120
+
+
+# ---------------------------------------------------------------------------
+# The finished video
+# ---------------------------------------------------------------------------
+def streams(path: Path) -> dict[str, dict]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
+                          "stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,sample_rate,"
+                          "channels,start_time,duration", "-of", "json", str(path)],
+                         capture_output=True, text=True, check=True)
+    found = json.loads(out.stdout)["streams"]
+    assert sorted(st["codec_type"] for st in found) == ["audio", "video"]
+    return {st["codec_type"]: st for st in found}
+
+
+class TestRenderVideo:
+    FOLDER = "Deneme_ ışık _ gölge"
+
+    def test_the_video_is_what_the_preview_plays(self, world):
+        c = world.client
+        plan = world.plan()
+        started = c.post(f"/api/reels/{REEL}/export/video", json={"quality": "draft"}).json()
+        job = wait_video(c, started)
+        assert job["state"] == "done", job["error"]
+        assert job["kind"] == "render" and job["cancelled"] is False and job["progress"] == 1.0
+        res = job["result"]
+        folder = world.exports / self.FOLDER
+        video = folder / f"{self.FOLDER}.mp4"
+        assert res["folder"] == str(folder) and res["video"] == str(video)
+        assert [f.name for f in folder.iterdir()] == [video.name]  # nothing half-written, no soundtrack left
+        frames = sum(p["frames"] for p in plan["pieces"])
+        assert (res["frames"], res["duration"], res["tag"]) == (frames, plan["duration"], plan["tag"])
+        assert (res["width"], res["height"], res["fps"]) == (64, 36, 30.0)
+        assert (res["quality"], res["codec"], res["cuts"], res["overlays"]) == ("draft", "h264", len(plan["seams"]), 0)
+        assert res["size_bytes"] == video.stat().st_size > 1000 and res["elapsed"] >= 0 and res["encoder"]
+        assert res["clipped"] == 0 and res["peak_db"] < 0 and res["warnings"] == []
+        st = streams(video)
+        v, a = st["video"], st["audio"]
+        assert (v["codec_name"], v["width"], v["height"], v["r_frame_rate"]) == ("h264", 64, 36, "30/1")
+        assert int(v["nb_read_frames"]) == frames
+        assert float(v["start_time"]) == 0.0 and float(a["start_time"]) == 0.0
+        assert float(v["duration"]) == pytest.approx(plan["duration"], abs=1e-3)
+        assert (a["codec_name"], a["sample_rate"], a["channels"]) == ("aac", "48000", 2)
+        assert float(a["duration"]) == pytest.approx(plan["duration"], abs=1e-3)
+        # its sound is the preview's sound (as close as AAC keeps it), in step with it
+        y, sr = pcm16(c.get(plan["sound"]["url"]).content)
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(video), "-vn", "-f", "s16le", "-"],
+                             capture_output=True, check=True).stdout
+        got = np.frombuffer(raw, dtype="<i2").reshape(-1, 2)
+        assert sr == 48000 and 0 <= len(got) - len(y) < 2048  # (a decoder adds the last AAC frame's padding)
+        for ch in (0, 1):
+            assert np.corrcoef(got[:len(y), ch], y[:, ch])[0, 1] > 0.98
+        best = max(range(-40, 41), key=lambda k: float(np.dot(got[2000 + k:50000 + k, 0].astype(float),
+                                                              y[2000:50000, 0].astype(float))))
+        assert best == 0
+
+        # the Final Cut export and the render are told apart, side by side
+        fc = wait_export(c, c.post(f"/api/reels/{REEL}/export/final-cut", json={"sound": "clips"}).json())
+        body = c.get(f"/api/reels/{REEL}/export").json()
+        assert body["job"]["id"] == fc["id"] and body["job"]["kind"] == "export"
+        assert body["video"]["id"] == job["id"] and body["video"]["result"]["video"] == str(video)
+
+        # a second render replaces the file
+        before = video.stat().st_mtime_ns
+        job2 = wait_video(c, c.post(f"/api/reels/{REEL}/export/video", json={"quality": "draft"}).json())
+        assert job2["state"] == "done" and job2["id"] != job["id"]
+        assert video.stat().st_mtime_ns != before
+        assert sorted(f.suffix for f in folder.iterdir()) == [".fcpxml", ".mp4"]
+
+    def test_what_the_renderer_is_given(self, world, meme, monkeypatch):
+        plan = world.plan()
+        piece = [p for p in plan["pieces"] if p["clip_id"] == "clip2"][1]
+        put_overlay(world, asset_id=meme["id"], clip_id="clip2", at=piece["src_start"] + 0.5, x=0.8, y=0.2, w=0.3,
+                    volume=0.5, duck_db=9, loop=True)
+        last = [p for p in plan["pieces"] if p["clip_id"] == "clip1"][-1]
+        put_overlay(world, asset_id=meme["id"], clip_id="clip1", at=last["src_end"] + 0.2)  # cut out: not shown
+        seen: dict = {}
+
+        def fake(plan_, originals, soundtrack, out, **kw):
+            with wave.open(str(soundtrack)) as w:
+                seen["sound"] = (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes())
+            seen.update(plan=plan_, originals=dict(originals), soundtrack=Path(soundtrack), out=Path(out), kw=kw)
+            kw["progress"](0.5, "Rendering")
+            Path(out).write_bytes(b"a video")
+            return planning.video_render.RenderReport(
+                path=Path(out), frames=7, duration_s=7 / 30, width=64, height=36, fps="30000/1001", encoder="fake",
+                elapsed_s=0.26, has_audio=True, warnings=["clip1 ends 2 frames early: its last frame is held"])
+
+        monkeypatch.setattr(planning.video_render, "render_video", fake)
+        told: list[tuple[float, str]] = []
+        res = planning.export_video(REEL, quality="good", codec="hevc", progress=lambda f, m: told.append((f, m)),
+                                    is_cancelled=lambda: False)
+        rp = planning.build(REEL)
+        folder = world.exports / self.FOLDER
+        assert seen["plan"] is rp.plan
+        assert seen["originals"] == {cid: storage.find_source(cid) for cid in world.ids}
+        assert seen["out"] == folder / f"{self.FOLDER}.mp4"
+        # the soundtrack: the finished sound, next to the video while it is made, gone afterwards
+        assert seen["sound"] == (48000, 2, 3, planning.sound_frames(rp.plan, 48000))
+        assert seen["soundtrack"].parent == folder and seen["soundtrack"].name.startswith(".")
+        assert not seen["soundtrack"].exists()
+        assert [f.name for f in folder.iterdir()] == [f"{self.FOLDER}.mp4"]
+        opts = seen["kw"]["options"]
+        assert (opts.quality, opts.codec, opts.width, opts.height) == ("good", "hevc", None, None)
+        assert seen["kw"]["is_cancelled"]() is False
+        # the overlay that is shown, where the preview shows it
+        row = world.plan()["overlays"][0]
+        ov, = seen["kw"]["overlays"]
+        assert ov.path == storage.find_asset_source(meme["id"]) and ov.path.exists()
+        assert ov.start_s == row["out_start"] == pytest.approx(piece["out_start"] + 0.5, abs=2e-6)
+        assert ov.duration_s == pytest.approx(2.5, abs=2e-6) and ov.media_start_s == 1.0
+        assert (ov.mode, ov.x, ov.y, ov.w, ov.volume, ov.duck_db, ov.loop) == ("over", 0.8, 0.2, 0.3, 0.5, 9, True)
+        assert res["overlays"] == 1
+        assert res["warnings"] == [
+            {"code": "overlay_left_out", "message": f"“Bruh” is not in the video: {planning.HIDDEN_CUT}"},
+            {"code": "render", "message": "clip1 ends 2 frames early: its last frame is held"}]
+        assert (res["frames"], res["fps"], res["encoder"], res["elapsed"]) == (7, 29.97003, "fake", 0.3)
+        assert res["size_bytes"] == 7
+        # progress only grows, and the renderer's own goes on from where the preparation stopped
+        fractions = [f for f, _ in told]
+        assert fractions == sorted(fractions) and fractions[0] > 0
+        assert told[-1] == (pytest.approx(0.15 + 0.85 * 0.5), "rendering")
+
+    def test_an_overlay_whose_file_is_gone_is_left_out(self, world, meme):
+        put_overlay(world, asset_id=meme["id"], clip_id="clip1", at=1.0)
+        storage.find_asset_source(meme["id"]).unlink()  # the library still lists it; its file is gone
+        shown, left_out = planning.render_overlays(planning.build(REEL))
+        assert shown == [] and left_out == [f"“Bruh” is not in the video: {planning.HIDDEN_NO_ASSET}"]
+
+    def test_stopping_before_and_while_it_renders(self, world, monkeypatch):
+        c = world.client
+        gate, entered = threading.Event(), threading.Event()
+        real = planning.export_video
+
+        def slow(*a, **k):
+            entered.set()
+            gate.wait(20)
+            return real(*a, **k)
+
+        monkeypatch.setattr(planning, "export_video", slow)
+        first = c.post(f"/api/reels/{REEL}/export/video", json={}).json()
+        assert entered.wait(10)
+        assert c.post(f"/api/reels/{REEL}/export/video", json={"quality": "draft"}).json() == {
+            "job_id": first["job_id"], "already_running": True}
+        running = c.get(f"/api/reels/{REEL}/export").json()["video"]
+        assert running["state"] == "running" and running["result"] is None and running["cancelled"] is False
+        assert c.post(f"/api/jobs/{first['job_id']}/cancel").status_code == 200
+        gate.set()
+        job = wait_video(c, first)
+        assert (job["state"], job["error"], job["cancelled"], job["result"]) == (
+            "error", "the render was stopped", True, None)
+        assert not world.exports.exists()  # nothing was written
+
+        # stopped by the renderer itself, in the middle: the soundtrack made for it is removed too
+        def stopped(plan_, originals, soundtrack, out, **kw):
+            assert Path(soundtrack).is_file()
+            raise planning.video_render.VideoRenderCancelled("the render was cancelled")
+
+        monkeypatch.setattr(planning.video_render, "render_video", stopped)
+        with pytest.raises(planning.ExportStopped):
+            real(REEL)
+        assert list((world.exports / self.FOLDER).iterdir()) == []
+
+    def test_a_failed_render_says_why_and_leaves_nothing(self, world, monkeypatch):
+        def broken(plan_, originals, soundtrack, out, **kw):
+            raise planning.video_render.VideoRenderError("ffmpeg failed while encoding", "Unknown encoder 'x'")
+
+        monkeypatch.setattr(planning.video_render, "render_video", broken)
+        c = world.client
+        job = wait_video(c, c.post(f"/api/reels/{REEL}/export/video", json={}).json())
+        assert job["state"] == "error" and job["cancelled"] is False
+        assert job["error"].startswith("ffmpeg failed while encoding") and "Unknown encoder 'x'" in job["error"]
+        assert list((world.exports / self.FOLDER).iterdir()) == []
+
+    def test_an_unplugged_original_says_what_to_do(self, world):
+        c = world.client
+        world.plan()
+        settle(world)  # (the sound is decoded: the picture is what cannot be read)
+        world.unplug()
+        job = wait_video(c, c.post(f"/api/reels/{REEL}/export/video", json={}).json())
+        assert job["state"] == "error" and job["cancelled"] is False
+        assert job["error"].startswith("source missing: reconnect the drive to render “C0001.mov” (")
+        assert not world.exports.exists()
+
+    def test_what_cannot_be_rendered(self, world):
+        c = world.client
+        assert c.post(f"/api/reels/{REEL}/export/video", json={"quality": "lossless"}).status_code == 422
+        assert c.post(f"/api/reels/{REEL}/export/video", json={"codec": "prores"}).status_code == 422
+        assert c.post("/api/reels/nope/export/video", json={}).status_code == 404
+        with pytest.raises(planning.PlanError, match="quality"):
+            planning.export_video(REEL, quality="best")
+        with pytest.raises(planning.PlanError, match="format"):
+            planning.export_video(REEL, codec="vp9")
+        storage.save_reel(Reel(id="empty", name="Empty"))
+        with pytest.raises(planning.PlanError, match="nothing to render"):
+            planning.export_video("empty")
+
+    def test_what_a_killed_export_left_behind_is_cleared(self, world):
+        folder = world.exports / self.FOLDER
+        (folder / f".{self.FOLDER}.mp4.0a1b2c3d.work").mkdir(parents=True)
+        (folder / f".{self.FOLDER}.mp4.0a1b2c3d.work" / "overlay0.wav").write_bytes(b"x")
+        leftovers = [f".{self.FOLDER}.0a1b2c3d.part.mp4", ".tmpk3j2h1.sound.wav", f".{self.FOLDER}.fcpxml.part",
+                     f".{self.FOLDER} sound 0123abcd.wav.part"]
+        kept = [f"{self.FOLDER}.mp4", f"{self.FOLDER}.fcpxml", f"{self.FOLDER} sound 0123abcd.wav", ".DS_Store",
+                "notes.part", ".my own notes"]
+        for name in leftovers + kept:
+            (folder / name).write_bytes(b"x")
+        (world.exports / "a file, not a folder").write_bytes(b"x")
+        planning.clear_export_leftovers()
+        assert sorted(f.name for f in folder.iterdir()) == sorted(kept)
+        assert (world.exports / "a file, not a folder").exists()
+
+
+class TestStoppingTheServer:
+    def test_running_jobs_are_asked_to_stop_and_waited_for(self, monkeypatch):
+        ended_at: list[float] = []
+
+        def work(progress, is_cancelled):
+            while not is_cancelled():
+                time.sleep(0.01)
+            time.sleep(0.3)  # tidying up
+            ended_at.append(time.monotonic())
+            raise RuntimeError("stopped")
+
+        with TestClient(main_mod.app):
+            running, done = jobs.create("render"), jobs.create("export")
+            done.state = JobState.done
+            thread = threading.Thread(target=lambda: asyncio.run(jobs.run(running, work)))
+            thread.start()
+            while running.state.value != "running":
+                time.sleep(0.01)
+        # the client is closed: the server went through its shutdown, which waited for the job
+        closed_at = time.monotonic()
+        assert running.cancel_requested and not done.cancel_requested
+        assert ended_at and ended_at[0] <= closed_at
+        thread.join(10)
+        assert running.state.value == "error"
+
+    def test_a_job_that_does_not_stop_is_not_waited_for_for_ever(self, monkeypatch):
+        monkeypatch.setattr(main_mod, "STOP_WAIT_S", 0.2)
+        gate = threading.Event()
+        with TestClient(main_mod.app):
+            stuck = jobs.create("transcribe")
+            thread = threading.Thread(target=lambda: asyncio.run(jobs.run(stuck, lambda p, c: gate.wait(20))))
+            thread.start()
+            while stuck.state.value != "running":
+                time.sleep(0.01)
+            t0 = time.monotonic()
+        assert 0.15 < time.monotonic() - t0 < 2.0 and stuck.cancel_requested and stuck.state.value == "running"
+        gate.set()
+        thread.join(10)
 
 
 class TestOlderExportNames:

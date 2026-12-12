@@ -9,6 +9,7 @@ import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -109,19 +110,69 @@ def start_timecode(path: Path) -> str | None:
     return None
 
 
+_COUNT_EDGE_PACKETS = 24  # packets looked at from the start of the video (more than any codec reorders)
+
+
+def _shown_packets(path: Path) -> int | None:
+    """How many video frames of the file a player shows: its video packets
+    without the ones the container says to drop after decoding. One pass over
+    the packets; nothing is decoded."""
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=flags", "-of", "csv=p=0", str(path),
+    ]
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        return None
+    shown = sum(1 for line in out.stdout.splitlines() if line.strip() and "D" not in line)
+    return shown or None
+
+
 def video_frame_count(path: Path) -> int | None:
     """Exact number of video frames from stream metadata. The container/format
     duration can run longer than the video stream (audio padding, DJI &c.), so a
     frame count derived from it over-declares and trips FCP's 'no respective
-    media'. Returns None when the stream doesn't report a usable count."""
+    media'. Returns None when the stream doesn't report a usable count.
+
+    A file that was trimmed without re-encoding (QuickTime, Photos, `ffmpeg -c
+    copy`) still holds the frames that were trimmed away, and its own count
+    includes them: an edit list tells players not to show them. Frame numbers
+    count the frames that are shown, so for such a file those are counted
+    instead (`_shown_packets`). It is recognised by a frame marked "drop" among
+    the first or the last ones, or by a stream that is shorter or longer than
+    its frames."""
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=nb_frames",
-        "-of", "default=nw=1:nk=1", str(path),
+        # the stream's own numbers, the first packets, and the packets from the last keyframe on
+        "-read_intervals", f"%+#{_COUNT_EDGE_PACKETS},99999999%",
+        "-show_entries", "stream=nb_frames,duration,avg_frame_rate:packet=flags",
+        "-of", "json", str(path),
     ]
     out = subprocess.run(cmd, capture_output=True, text=True)
-    val = out.stdout.strip()
-    return int(val) if val.isdigit() and int(val) > 0 else None
+    try:
+        info = json.loads(out.stdout or "{}")
+    except ValueError:
+        info = {}
+    streams = info.get("streams") or []
+    val = str(streams[0].get("nb_frames", "")) if streams else ""
+    if not val:  # nothing came back (an ffprobe that refuses to look at the packets this way): ask plainly
+        plain = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames",
+             "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True)
+        val = plain.stdout.strip()
+    count = int(val) if val.isdigit() and int(val) > 0 else None
+    if count is None:
+        return None
+    hidden = any("D" in str(pkt.get("flags", "")) for pkt in info.get("packets") or [])
+    if not hidden and streams:
+        try:
+            length = Fraction(str(streams[0]["duration"])) * Fraction(str(streams[0]["avg_frame_rate"]))
+            hidden = abs(length - count) >= Fraction(1, 2)
+        except (KeyError, ValueError, ZeroDivisionError):
+            pass
+    if hidden:
+        return _shown_packets(path) or count
+    return count
 
 
 def extract_audio(src: Path, dst: Path, sample_rate: int = 16000) -> Path:

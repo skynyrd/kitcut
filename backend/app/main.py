@@ -61,6 +61,20 @@ async def _startup() -> None:
     pipeline.recover_interrupted()  # clips a crash left mid-transcription
     linkimport.clear_leftovers()  # downloads a stopped server left half-done
     planning.clear_leftovers()  # half-written and no longer used decoded sound
+    planning.clear_export_leftovers()  # what an export or render that was killed left half-written
+
+
+STOP_WAIT_S = 4.0  # how long a stopping server waits for its jobs to end
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    # A render or a processing run would otherwise keep the stopped server
+    # alive until it is through, or (stopped with a plain `kill`) die with it
+    # in the middle of its work: ffmpeg left running, half a file left behind.
+    # Asked to stop, a render is gone within a fraction of a second; a job
+    # that takes longer than the wait is left to its fate.
+    await jobs.wait_ended(jobs.cancel_all(), STOP_WAIT_S)
 
 
 def _ffmpeg_version() -> str | None:

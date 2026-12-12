@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
@@ -104,6 +105,26 @@ class JobManager:
         if job is None:
             return False
         job.cancel_requested = True
+        return True
+
+    def cancel_all(self) -> list[Job]:
+        """Ask every job that has not ended to stop (the server is going down).
+        Returns the jobs that were asked."""
+        asked = []
+        for job in list(self._jobs.values()):
+            if job.state in (JobState.pending, JobState.running) and not job.cancel_requested:
+                job.cancel_requested = True
+                asked.append(job)
+        return asked
+
+    async def wait_ended(self, waited_for: list[Job], timeout: float) -> bool:
+        """Wait until every one of these jobs has ended, `timeout` seconds at
+        most. True when they all have."""
+        deadline = time.monotonic() + timeout
+        while any(job.state in (JobState.pending, JobState.running) for job in waited_for):
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
         return True
 
     def _emit(self, job: Job) -> None:

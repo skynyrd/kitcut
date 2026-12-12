@@ -155,7 +155,7 @@ class Project(BaseModel):
     proxy_ready: bool = False  # populated on read from proxy.mp4 existence (preview-only)
     # per-source ffprobe results cached for export (phase 22.2): start timecode +
     # true video frame count never change for a given file; `probe_fp` is the
-    # [size, mtime] fingerprint they were probed under (None = never probed)
+    # [size, mtime, how they were read] fingerprint they were probed under (None = never probed)
     start_tc: str | None = None
     nb_frames: int | None = None
     probe_fp: list[int] | None = None

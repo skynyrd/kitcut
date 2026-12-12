@@ -41,15 +41,21 @@ def _sfx_source() -> Path | None:
     return p if p.exists() else None
 
 
+# How the cached values were read. 2: frames hidden by an edit list are not
+# counted (`ffmpeg_utils.video_frame_count`); values cached before are read
+# again the next time the original is reachable.
+PROBE_VERSION = 2
+
+
 def _probe_meta(clip: Project, src: Path) -> tuple[str | None, int | None]:
     """Cached (start_timecode, video_frame_count) for the clip's source — these
     never change for a given file, but were ffprobed twice per clip on EVERY
-    export (phase 22.2). Probes only when the [size, mtime] fingerprint is new,
-    and persists onto the Project when it already lives on disk (unit-test
-    Projects stay in-memory)."""
+    export (phase 22.2). Probes only when the [size, mtime, PROBE_VERSION]
+    fingerprint is new, and persists onto the Project when it already lives on
+    disk (unit-test Projects stay in-memory)."""
     try:
         st = src.stat()
-        fp = [int(st.st_size), int(st.st_mtime)]
+        fp = [int(st.st_size), int(st.st_mtime), PROBE_VERSION]
     except OSError:
         fp = None
     if fp is None and clip.probe_fp is not None:

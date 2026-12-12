@@ -19,6 +19,9 @@ from the reel as it is stored and hands the results on:
 * `sound_stream(...)`: any byte range of the finished sound as a WAV file,
   rendered while it is sent, so a preview starts anywhere without waiting for
   the whole soundtrack.
+* `export_final_cut(...)`, `export_video(...)`: the reel as a Final Cut
+  project, or as a finished video file (`engine/video_render.py`), in the
+  reel's export folder.
 
 Times are seconds; "source" seconds are a clip's own time (0 = its first video
 frame), "output" seconds are the finished video's.
@@ -31,7 +34,9 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
+import tempfile
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +48,7 @@ from typing import Iterator
 import numpy as np
 
 from . import fcpxml, ffmpeg_utils, overlays, sources, storage
-from .engine import audio_io, render
+from .engine import audio_io, render, video_render
 from .engine import cache as feature_cache
 from .engine import plan as P
 from .engine import planner
@@ -907,6 +912,37 @@ def export_folder(reel: Reel) -> Path:
     return export_root() / safe_filename(reel.name, reel.id)
 
 
+# What exports write before a file is complete (hidden, next to where it goes):
+# the Final Cut project and its soundtrack, the renderer's video and its work
+# folder, the soundtrack made for a render.
+_EXPORT_LEFTOVERS = re.compile(r"^\..+(\.part|\.[0-9a-f]{8}\.part\.(mp4|mov)|\.[0-9a-f]{8}\.work|\.sound\.wav)$")
+
+
+def clear_export_leftovers() -> None:
+    """Remove what an export that was killed left half-written in the export
+    folders (called at startup, when nothing is being exported)."""
+    root = export_root()
+    if not root.is_dir():
+        return
+    for folder in root.iterdir():
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        try:
+            entries = list(folder.iterdir())
+        except OSError:
+            continue
+        for f in entries:
+            if not _EXPORT_LEFTOVERS.match(f.name):
+                continue
+            try:
+                if f.is_dir() and not f.is_symlink():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink()
+            except OSError:
+                pass
+
+
 def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool = True,
                      progress=None) -> dict:
     """Write the reel as a Final Cut project into its export folder.
@@ -985,5 +1021,135 @@ def export_final_cut(reel_id: str, *, sound: str = "rendered", transitions: bool
         else round(sound_info["peak_db"], 1),
         "clipped": 0 if sound_info is None else sound_info["clipped"],
         "warnings": [{"code": w.code, "message": w.message} for w in result.warnings],
+        "tag": rp.tag,
+    }
+
+
+VIDEO_QUALITIES = ("draft", "good", "high")
+VIDEO_CODECS = ("h264", "hevc")
+
+
+class ExportStopped(PlanError):
+    """The export was stopped on request; nothing was left behind."""
+
+
+def render_overlays(rp: ReelPlan) -> tuple[list[video_render.Overlay], list[str]]:
+    """The reel's overlays as the video renderer takes them (`overlay_rows`:
+    where the preview shows them), and a sentence about each one that cannot
+    be shown."""
+    shown: list[video_render.Overlay] = []
+    left_out: list[str] = []
+    for row in overlay_rows(rp):
+        name = row["asset"]["name"] if row["asset"] is not None else "an overlay"
+        if row["hidden"] is not None:
+            left_out.append(f"“{name}” is not in the video: {row['hidden']}")
+            continue
+        path = storage.find_asset_source(row["asset_id"])
+        if path is None or not path.exists():
+            left_out.append(f"“{name}” is not in the video: {HIDDEN_NO_ASSET}")
+            continue
+        length = row["out_end"] - row["out_start"]
+        if length <= 0:  # it starts with the video's last frame
+            left_out.append(f"“{name}” is not in the video: it starts where the video ends")
+            continue
+        shown.append(video_render.Overlay(
+            path=path, start_s=row["out_start"], duration_s=length, media_start_s=row["resolved"]["asset_in"],
+            mode=row["mode"], x=row["x"], y=row["y"], w=row["w"], volume=row["volume"], duck_db=row["duck_db"],
+            loop=row["loop"]))
+    return shown, left_out
+
+
+def export_video(reel_id: str, *, quality: str = "high", codec: str = "h264",
+                 progress=None, is_cancelled=None) -> dict:
+    """Render the reel as a finished video file into its export folder: the
+    planned cuts frame by frame, the finished soundtrack (exactly what the
+    preview plays) and the reel's overlays, at the first clip's size and
+    rate. Every original has to be reachable.
+
+    `is_cancelled()` is asked all the while; once it says yes the work stops,
+    nothing is left behind and `ExportStopped` is raised. An earlier video of
+    the same name stays as it is until the new one is complete. Returns where
+    the file is and what could not be made exactly as planned."""
+    if quality not in VIDEO_QUALITIES:
+        raise PlanError(f"unknown video quality {quality!r}")
+    if codec not in VIDEO_CODECS:
+        raise PlanError(f"unknown video format {codec!r}")
+
+    def tell(fraction: float, message: str) -> None:
+        if progress is not None:
+            progress(fraction, message)
+
+    def step(fraction: float, message: str) -> None:
+        if is_cancelled is not None and is_cancelled():
+            raise ExportStopped("the render was stopped")
+        tell(fraction, message)
+
+    step(0.01, "planning the cuts")
+    rp = build(reel_id, subframe_audio=True, extract=True)
+    if not rp.plan.segments:
+        raise PlanError("there is nothing to render: the video has no clips, or everything is cut")
+    originals: dict[str, Path] = {}
+    for p in rp.clips:
+        src = storage.find_source(p.id)
+        if src is None:
+            raise PlanError(f"“{p.name}” has no source file")
+        if not src.exists():
+            raise sources.SourceError(
+                status_code=409, detail=f"{sources.MISSING} to render “{p.name}” ({sources.link_target(src)})")
+        originals[p.id] = src
+    shown, left_out = render_overlays(rp)
+
+    folder = export_folder(rp.reel)
+    base = safe_filename(rp.reel.name, rp.reel.id)
+    out = folder / f"{base}.mp4"
+    soundtrack: Path | None = None
+    try:
+        with ReelSound(rp.clips, draft=False) as snd:
+            # first, so that a sound that cannot be decoded is reported before
+            # anything is written
+            snd.prepare(lambda f, m: step(0.02 + 0.08 * f, m))
+            step(0.1, "rendering the soundtrack")
+            folder.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".", suffix=".sound.wav", dir=folder)
+            os.close(fd)
+            soundtrack = Path(name)
+            sound_info = render.render_to_wav(rp.plan, snd, soundtrack)
+        step(0.15, "starting the video")
+        try:
+            report = video_render.render_video(
+                rp.plan, originals, soundtrack, out,
+                options=video_render.VideoOptions(codec=codec, quality=quality),
+                overlays=shown,
+                # (the renderer asks `is_cancelled` itself, and stops its programs when it says yes)
+                progress=lambda f, m: tell(0.15 + 0.85 * f, m[:1].lower() + m[1:]),
+                is_cancelled=is_cancelled)
+        except video_render.VideoRenderCancelled:
+            raise ExportStopped("the render was stopped") from None
+        except video_render.VideoRenderError as exc:
+            raise PlanError(str(exc)) from exc
+        except ValueError as exc:  # something about the plan or an overlay the renderer cannot take
+            raise PlanError(f"the video cannot be rendered: {exc}") from exc
+    finally:
+        if soundtrack is not None:
+            soundtrack.unlink(missing_ok=True)
+    return {
+        "folder": str(folder),
+        "video": str(report.path),
+        "quality": quality,
+        "codec": codec,
+        "duration": _f(report.duration_s),
+        "frames": report.frames,
+        "width": report.width,
+        "height": report.height,
+        "fps": _f(Fraction(report.fps)),
+        "size_bytes": report.path.stat().st_size,
+        "encoder": report.encoder,
+        "elapsed": round(report.elapsed_s, 1),
+        "cuts": len(rp.plan.seams),
+        "overlays": len(shown),
+        "peak_db": None if sound_info["peak_db"] == float("-inf") else round(sound_info["peak_db"], 1),
+        "clipped": sound_info["clipped"],
+        "warnings": ([{"code": "overlay_left_out", "message": m} for m in left_out]
+                     + [{"code": "render", "message": m} for m in report.warnings]),
         "tag": rp.tag,
     }

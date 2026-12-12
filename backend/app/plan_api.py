@@ -9,7 +9,10 @@
                                                  one was placed or changed the cut itself is the same)
     GET  /api/reels/{id}/plan/audio?v=<tag>&q=   the finished sound (16-bit WAV; byte ranges)
     POST /api/reels/{id}/export/final-cut        {sound?, transitions?} -> background job
-    GET  /api/reels/{id}/export                  the latest export job and its result
+    POST /api/reels/{id}/export/video            {quality?, codec?} -> background job that renders the
+                                                 finished video file (POST /api/jobs/{job}/cancel stops it)
+    GET  /api/reels/{id}/export                  the latest Final Cut export and the latest video render,
+                                                 each with its result
     POST /api/reveal                             {path}: show an exported file in the file manager
 """
 
@@ -33,7 +36,8 @@ from .jobs import jobs
 
 router = APIRouter()
 
-_export_jobs: dict[str, str] = {}  # reel_id -> latest export job id
+_export_jobs: dict[str, str] = {}  # reel_id -> latest Final Cut export job id
+_video_jobs: dict[str, str] = {}  # reel_id -> latest video render job id
 
 
 def _plan(reel_id: str, **kwargs) -> planning.ReelPlan:
@@ -215,6 +219,8 @@ def _job_body(job) -> dict | None:
         return None
     body = job.snapshot()
     body["result"] = job.result if job.state.value == "done" else None
+    # it ended because it was asked to stop (its `error` then only says so)
+    body["cancelled"] = bool(job.cancel_requested and job.state.value == "error")
     return body
 
 
@@ -243,14 +249,51 @@ async def export_final_cut(reel_id: str, body: FinalCutExport | None = None) -> 
     return {"job_id": job.id}
 
 
+class VideoExport(BaseModel):
+    quality: Literal["draft", "good", "high"] = "high"
+    codec: Literal["h264", "hevc"] = "h264"
+
+
+def _video_job(reel_id: str):
+    return jobs.get(_video_jobs.get(reel_id, ""))
+
+
+@router.post("/api/reels/{reel_id}/export/video")
+async def export_video(reel_id: str, body: VideoExport | None = None) -> dict:
+    """Render the reel as a finished video file (picture as planned, the
+    finished soundtrack, its overlays) into the reel's export folder, in a
+    background job; `POST /api/jobs/{job}/cancel` stops it. A second request
+    while one runs returns the running job."""
+    if storage.load_reel(reel_id) is None:
+        raise HTTPException(status_code=404, detail="reel not found")
+    running = _video_job(reel_id)
+    if running is not None and running.state.value in ("pending", "running"):
+        return {"job_id": running.id, "already_running": True}
+    opts = body or VideoExport()
+    job = jobs.create("render")
+    _video_jobs[reel_id] = job.id
+
+    def work(progress, is_cancelled):
+        try:
+            return planning.export_video(reel_id, quality=opts.quality, codec=opts.codec,
+                                         progress=progress, is_cancelled=is_cancelled)
+        except HTTPException as exc:  # (a missing original: its message is for the user, its status is not)
+            raise planning.PlanError(str(exc.detail)) from None
+
+    asyncio.create_task(jobs.run(job, work))
+    return {"job_id": job.id}
+
+
 @router.get("/api/reels/{reel_id}/export")
 def get_export(reel_id: str) -> dict:
-    """The latest export job of this reel (None before the first) with its
+    """The latest Final Cut export job of this reel (`job`) and its latest
+    video render (`video`), each None before the first and each with its
     result, and where exports go."""
     reel = storage.load_reel(reel_id)
     if reel is None:
         raise HTTPException(status_code=404, detail="reel not found")
-    return {"job": _job_body(_export_job(reel_id)), "folder": str(planning.export_folder(reel))}
+    return {"job": _job_body(_export_job(reel_id)), "video": _job_body(_video_job(reel_id)),
+            "folder": str(planning.export_folder(reel))}
 
 
 class Reveal(BaseModel):
