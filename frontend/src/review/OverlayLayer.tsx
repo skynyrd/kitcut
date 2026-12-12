@@ -7,10 +7,11 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import type { PlanOverlay } from './planApi'
 import type { ReviewPlayer } from './player'
-import { assetTime, clampCentre, clampWidth, isShown, nearby, overlayBox, speakerGain } from './overlayMath'
+import { assetTime, clampCentre, clampWidth, isShown, nearby, onFrame, overlayBox, speakerGain } from './overlayMath'
 
 const WINDOW_STEP_S = 2 // the set of elements is worked out again when the playhead moved this far
 const RESYNC_S = 0.25 // a playing overlay this far off the sound is moved
+const DRAG_START_PX = 4 // a press that moves less than this is a click: it selects and moves nothing
 
 interface Props {
   player: ReviewPlayer | null
@@ -61,10 +62,12 @@ export function OverlayLayer({ player, overlays, selectedId, frameAspect, onSele
       const root = layer.current
       if (!root) return
       const playing = player.isPlaying() && running
+      const timing = player.planTiming
       for (const o of nearRef.current) {
         const box = root.querySelector<HTMLElement>(`[data-ov="${o.id}"]`)
         if (!box) continue
-        const active = o.out_start! <= t && t < o.out_end!
+        // by frames, as the renderer decides it; the sound below runs by the clock
+        const active = timing ? onFrame(o, timing.frameAt(t), timing.frameS) : o.out_start! <= t && t < o.out_end!
         const visible = active || o.id === selRef.current
         const want = visible ? '' : 'none'
         if (box.style.display !== want) box.style.display = want
@@ -91,14 +94,12 @@ export function OverlayLayer({ player, overlays, selectedId, frameAspect, onSele
     })
   }, [player])
 
-  // moving and resizing the selected one, in fractions of the frame
+  // moving and resizing, in fractions of the frame. A press selects the
+  // overlay, and the same press can go on to move it.
   const startDrag = (e: ReactPointerEvent, o: PlanOverlay, kind: Drag['kind']) => {
     e.stopPropagation()
     e.preventDefault()
-    if (o.id !== selectedId) {
-      onSelect(o.id)
-      return
-    }
+    if (o.id !== selectedId) onSelect(o.id)
     if (o.mode === 'full' && kind === 'move') return
     const r = layer.current?.getBoundingClientRect()
     if (!r || r.width <= 0 || r.height <= 0) return
@@ -108,7 +109,10 @@ export function OverlayLayer({ player, overlays, selectedId, frameAspect, onSele
     let cur: Drag = { id: o.id, kind, ...start }
     const target = e.currentTarget as HTMLElement
     target.setPointerCapture(e.pointerId)
+    let moving = false
     const move = (ev: PointerEvent) => {
+      if (!moving && Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_START_PX) return
+      moving = true
       const dx = (ev.clientX - x0) / r.width
       const dy = (ev.clientY - y0) / r.height
       cur =

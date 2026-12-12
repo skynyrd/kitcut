@@ -95,7 +95,11 @@ const Row = memo(function Row({
       <div className="rv-cut-meta">
         <span>{seam.removed_s > 0 ? `${fmtSeconds(seam.removed_s)} removed` : 'nothing removed'}</span>
         <span>pause {fmtSeconds(seam.pause)}</span>
-        {flags.length > 0 && <span className="rv-flags">{flags.join(' · ')}</span>}
+        {flags.length > 0 && (
+          <span className="rv-flags" title={flags.join(' · ')}>
+            {flags.join(' · ')}
+          </span>
+        )}
       </div>
     </li>
   )

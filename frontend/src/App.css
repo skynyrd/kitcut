@@ -1529,3 +1529,8 @@ header {
   pointer-events: none;
   z-index: 31;
 }
+
+button.export-btn {
+  font-family: inherit;
+  cursor: pointer;
+}

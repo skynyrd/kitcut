@@ -5,8 +5,10 @@ import {
   assetTime,
   clampCentre,
   clampWidth,
+  firstFrameAt,
   hasSound,
   nearby,
+  onFrame,
   overlayBox,
   placeAt,
   speakerGain,
@@ -68,8 +70,32 @@ describe('placing an overlay at the playhead', () => {
     expect(placeAt(tl, 1.5)).toEqual({ clip_id: 'a', at: 1.5 })
     // 3.5 s is 0.5 s into the second piece: clip b from source second 50/25 = 2
     expect(placeAt(tl, 3.5)).toEqual({ clip_id: 'b', at: 2.5 })
-    // the third piece starts at 5 s, at source second 10 of clip a
-    expect(placeAt(tl, 5.25)).toEqual({ clip_id: 'a', at: 10.25 })
+    // the third piece starts at 5 s, at source second 10 of clip a; 5.25 s is inside its 8th frame
+    expect(placeAt(tl, 5.25)).toEqual({ clip_id: 'a', at: 10.233333 })
+  })
+
+  it('is the start of the frame on screen, wherever in the frame the clock stands', () => {
+    // frame 45 is on screen from 1.5 s to 1.5333 s; a paused player's clock is in its middle
+    expect(placeAt(tl, tl.frameMid(45))).toEqual({ clip_id: 'a', at: 1.5 })
+    expect(placeAt(tl, 1.53)).toEqual({ clip_id: 'a', at: 1.5 })
+    // anywhere in the first frame of the second piece: the first moment of clip b that is kept
+    expect(placeAt(tl, 3.02)).toEqual({ clip_id: 'b', at: 2 })
+  })
+
+  it('puts the overlay on the picture from exactly that frame, for every frame of the video', () => {
+    // where the server starts an overlay attached to (clip, at): the first kept part of the clip
+    // that ends after the moment, at the moment's place in it
+    const startOf = (place: { clip_id: string; at: number }) => {
+      for (const p of tl.pieces) {
+        if (p.clipId === place.clip_id && place.at < p.srcStart + p.frames * tl.frameS)
+          return p.outStart + Math.max(place.at - p.srcStart, 0)
+      }
+      return NaN
+    }
+    for (let f = 0; f < tl.totalFrames; f++) {
+      const place = placeAt(tl, tl.frameMid(f))!
+      expect(firstFrameAt(startOf(place), tl.frameS), `frame ${f}`).toBe(f)
+    }
   })
 
   it('keeps it inside the video', () => {
@@ -77,6 +103,32 @@ describe('placing an overlay at the playhead', () => {
     // past the end: the start of the last frame of the last piece
     expect(placeAt(tl, 99)).toEqual({ clip_id: 'a', at: 10.966667 })
     expect(placeAt(new PlanTiming([1, 30], [], []), 1)).toBeNull()
+  })
+})
+
+describe('the frames an overlay is on', () => {
+  const fs = 1 / 25
+
+  it('is on from the first frame at or after its start, and off from the first at or after its end', () => {
+    const o = overlay({ out_start: 40, out_end: 42 })
+    expect(firstFrameAt(40, fs)).toBe(1000)
+    expect([999, 1000, 1049, 1050].map((f) => onFrame(o, f, fs))).toEqual([false, true, true, false])
+  })
+
+  it('waits for the next frame when it starts inside one, as the renderer does', () => {
+    for (const start of [40.01, 40.02, 40.039]) expect(firstFrameAt(start, fs)).toBe(1001)
+    const o = overlay({ out_start: 40.01, out_end: 42.01 })
+    expect([1000, 1001, 1050, 1051].map((f) => onFrame(o, f, fs))).toEqual([false, true, true, false])
+  })
+
+  it('takes a time a hair off a frame as on it', () => {
+    expect(firstFrameAt(40.0000004, fs)).toBe(1000)
+    expect(firstFrameAt(39.9999996, fs)).toBe(1000)
+    expect(firstFrameAt((300 * 1001) / 30000, 1001 / 30000)).toBe(300) // 29.97 fps
+  })
+
+  it('is never on when the overlay cannot be shown', () => {
+    expect(onFrame(overlay({ out_start: null, out_end: null }), 10, fs)).toBe(false)
   })
 })
 

@@ -5,14 +5,16 @@ import type { PlanOverlay } from './planApi'
 import type { PlanTiming } from './timing'
 
 /** An overlay belongs to a moment of a clip, so it moves with the cut: the
- *  moment shown at finished time t is `at` source seconds of the piece's
- *  clip. t is moved inside the video (its last frame at the latest). */
+ *  moment is the start of the frame shown at finished time t, as `at` source
+ *  seconds of the piece's clip, so that the overlay is on the picture from
+ *  exactly that frame on (a player's clock stands in the middle of a frame).
+ *  t is moved inside the video (its last frame at the latest). */
 export function placeAt(timing: PlanTiming, t: number): { clip_id: string; at: number } | null {
   if (!timing.pieces.length) return null
   const f = timing.frameAt(Math.min(Math.max(t, 0), timing.duration))
   const p = timing.pieces[timing.pieceAtFrame(f)]
   // at most the start of the piece's last frame: a moment that is still shown
-  const local = Math.min(Math.max(t - p.outStart, 0), (p.frames - 1) * timing.frameS)
+  const local = Math.min(Math.max(timing.frameStart(f) - p.outStart, 0), (p.frames - 1) * timing.frameS)
   return { clip_id: p.clipId, at: round6(p.srcStart + local) }
 }
 
@@ -24,7 +26,25 @@ export function isShown(o: PlanOverlay): o is PlanOverlay & { out_start: number;
   return o.out_start != null && o.out_end != null && o.asset != null
 }
 
-/** The overlays that play at finished time t. */
+/** A time this close after a frame's start counts as on it (the renderer's
+ *  tolerance, `TIME_TOL` in the server's video renderer). */
+const TIME_TOL_S = 1e-6
+
+/** The first finished frame at or after a time. Something that starts at t
+ *  is on the picture from this frame; something that ends at t is last on
+ *  the frame before it. The renderer draws overlays by the same rule, so the
+ *  preview and the finished file show an overlay on the same frames. */
+export function firstFrameAt(t: number, frameS: number): number {
+  return Math.max(0, Math.ceil((t - TIME_TOL_S) / frameS))
+}
+
+/** Is the overlay on the picture of finished frame f? */
+export function onFrame(o: PlanOverlay, f: number, frameS: number): boolean {
+  return isShown(o) && firstFrameAt(o.out_start, frameS) <= f && f < firstFrameAt(o.out_end, frameS)
+}
+
+/** The overlays that play at finished time t (their sound runs over exactly
+ *  that time; for the picture see `onFrame`). */
 export function activeAt(overlays: PlanOverlay[], t: number): PlanOverlay[] {
   return overlays.filter((o) => isShown(o) && o.out_start! <= t && t < o.out_end!)
 }

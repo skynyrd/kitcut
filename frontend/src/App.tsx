@@ -24,7 +24,6 @@ import {
   insertReelAsset,
   listReels,
   mergeClips,
-  reelFcpxmlUrl,
   removeReelVideo,
   renameReel,
   reorderReel,
@@ -1624,9 +1623,14 @@ function App() {
                             Export clip
                           </a>
                         )}
-                        <a className="export-btn" href={reelFcpxmlUrl(timeline.reel.id)}>
-                          Export FCPXML
-                        </a>
+                        <button
+                          type="button"
+                          className="export-btn"
+                          onClick={openReview}
+                          title="Watch the finished video, check its cuts, then export it to Final Cut or as a video file"
+                        >
+                          Review and export →
+                        </button>
                       </div>
                     </div>
                     {pageCount > 1 && (

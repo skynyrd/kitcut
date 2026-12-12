@@ -447,10 +447,6 @@ export async function setJunctionTransition(
   return res.json()
 }
 
-export function reelFcpxmlUrl(id: string): string {
-  return `/api/reels/${id}/export/fcpxml`
-}
-
 // ---- Library: named reusable snippets (upload once, drop into any reel) ----
 
 // image: a still picture; gif: an animated picture without sound that loops
