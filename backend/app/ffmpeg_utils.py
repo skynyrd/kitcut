@@ -96,21 +96,25 @@ def video_frame_count(path: Path) -> int | None:
 
 
 def extract_audio(src: Path, dst: Path, sample_rate: int = 16000) -> Path:
-    """Extract mono PCM WAV suitable for Whisper + silence analysis."""
+    """Extract mono PCM WAV suitable for Whisper + silence analysis.
+
+    Sample 0 is the moment of the file's first video frame, the time zero of
+    frame numbers and of the Final Cut export; in audio-only files it is the
+    first audio sample (``engine.audio_io.decode_from_first_frame``, shared
+    with the render audio). Files whose sound and picture start together come
+    out exactly as before. Before this, sample 0 was the first decoded audio sample, so in a
+    file whose sound starts later or earlier than its picture every word time
+    was off by that offset. audio.wav files made then are not redone: such a
+    clip keeps the old word times until it is analysed again, and meanwhile
+    its render audio (made the new way) is off from them by the offset; its
+    export is no worse than before."""
+    from .engine.audio_io import AudioIOError, decode_from_first_frame
+
     dst.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i", str(src),
-        "-vn",
-        "-ac", "1",
-        "-ar", str(sample_rate),
-        "-c:a", "pcm_s16le",
-        str(dst),
-    ]
-    out = subprocess.run(cmd, capture_output=True, text=True)
-    if out.returncode != 0:
-        raise FFmpegError(out.stderr.strip() or "ffmpeg audio extraction failed")
+    try:
+        decode_from_first_frame(src, dst, ["-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"])
+    except AudioIOError as e:
+        raise FFmpegError(str(e) or "ffmpeg audio extraction failed") from e
     return dst
 
 

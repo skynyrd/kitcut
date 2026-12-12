@@ -37,11 +37,23 @@ def run(cmd: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def _seconds(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):  # missing or "N/A"
+        return None
+
+
 def probe(path: Path) -> dict:
-    """Duration and stream facts via ffprobe ({} when the file can't be read)."""
+    """Duration and stream facts via ffprobe ({} when the file can't be read).
+    ``start_time`` is where the stream starts on the file's timeline, in
+    seconds (None if unknown): the audio extract's sample 0 is the audio
+    stream's start, so a sound that starts later or earlier than the picture
+    shows up as a difference between the two."""
     r = run([
         "ffprobe", "-v", "error", "-show_entries",
-        "format=duration:stream=codec_type,codec_name,sample_rate,channels,r_frame_rate,width,height",
+        "format=duration:stream=codec_type,codec_name,sample_rate,channels,r_frame_rate,width,height,"
+        "start_time",
         "-of", "json", str(path),
     ])
     if r.returncode != 0:
@@ -57,6 +69,7 @@ def probe(path: Path) -> dict:
                 "codec": s.get("codec_name"),
                 "sample_rate": int(s.get("sample_rate") or 0),
                 "channels": int(s.get("channels") or 0),
+                "start_time": _seconds(s.get("start_time")),
             }
         if s.get("codec_type") == "video" and "video" not in out:
             out["video"] = {
@@ -64,6 +77,7 @@ def probe(path: Path) -> dict:
                 "fps": s.get("r_frame_rate"),
                 "width": s.get("width"),
                 "height": s.get("height"),
+                "start_time": _seconds(s.get("start_time")),
             }
     return out
 

@@ -58,7 +58,7 @@ from typing import Mapping, Protocol, runtime_checkable
 
 import numpy as np
 
-from .audio_io import AudioIOError, WavReader, WavWriter, wav_info
+from .audio_io import AudioIOError, WavReader, WavWriter, decode_from_first_frame, wav_info
 from .plan import EditPlan, Seam
 from .splice import crossfade_join
 
@@ -216,15 +216,14 @@ def ensure_render_wav(src: Path, dst: Path, sr: int = 48000) -> Path:
     rendering (channel count kept; 16-bit unless the source is deeper).
     Skipped when ``dst`` is newer than ``src`` and already at ``sr``.
 
-    Time zero: this is the same ffmpeg invocation as the analysis extraction
-    (``ffmpeg_utils.extract_audio``: ``-i src -vn -ar ...``, default stream
-    choice, no filters, no -map), only without ``-ac 1`` and at another rate,
-    so sample 0 here is sample 0 there (verified in the tests to better than
-    one 16 kHz sample). Measured with ffmpeg 6.1: that sample 0 is the first
-    audio sample ffmpeg decodes, NOT the container's or the video's time 0;
-    an audio stream that starts later than the video (``start_time`` > 0) has
-    its offset dropped. That affects the whole app's sync and is deliberately
-    not corrected here (see the tests)."""
+    Time zero: sample 0 is the moment of the file's first video frame (for
+    audio-only files: the first audio sample), exactly as in the analysis
+    audio (``ffmpeg_utils.extract_audio``): both are decoded by
+    ``audio_io.decode_from_first_frame`` from the stream ffmpeg chooses on its
+    own, so they agree to within a sample. A render WAV made before that
+    existed is kept while it is newer than its source; for a file whose sound
+    and picture start at different times it is, like that clip's analysis,
+    on the old time zero (the first audio sample)."""
     src, dst = Path(src), Path(dst)
     if not src.exists():
         raise AudioIOError(f"file not found: {src}")
@@ -237,12 +236,11 @@ def ensure_render_wav(src: Path, dst: Path, sr: int = 48000) -> Path:
     codec = _render_codec(src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(src), "-vn",
-           "-ar", str(int(sr)), "-c:a", codec, "-rf64", "auto", "-f", "wav", str(tmp)]
-    out = subprocess.run(cmd, capture_output=True, text=True)
-    if out.returncode != 0:
+    try:
+        decode_from_first_frame(src, tmp, ["-ar", str(int(sr)), "-c:a", codec, "-rf64", "auto", "-f", "wav"])
+    except BaseException:
         tmp.unlink(missing_ok=True)
-        raise AudioIOError(out.stderr.strip() or "ffmpeg audio extraction failed")
+        raise
     os.replace(tmp, dst)
     return dst
 

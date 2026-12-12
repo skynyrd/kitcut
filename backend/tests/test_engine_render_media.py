@@ -2,7 +2,8 @@
 
 The plan's source seconds are measured on the analysis audio
 (``ffmpeg_utils.extract_audio``: 16 kHz mono). The render WAV must have the
-same sample 0. Test media are built with ffmpeg so that the audio stream
+same sample 0 (where that is, the first video frame, is tested in
+test_time_zero.py). Test media are built with ffmpeg so that the audio stream
 starts late or early against the container/video (``-itsoffset``: an MP4/MOV
 edit list or shifted Matroska timestamps) or carries AAC encoder priming,
 with tone bursts ("clicks") at known stream times; the bursts are located in
@@ -10,7 +11,6 @@ both extractions by matched filtering with sub-sample interpolation.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -67,12 +67,6 @@ def ffmpeg(*args: str) -> None:
         pytest.skip(f"ffmpeg cannot build this test file here: {r.stderr[-300:]}")
 
 
-def start_times(path: Path) -> dict[str, float]:
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,start_time",
-                        "-of", "json", str(path)], capture_output=True, text=True)
-    return {s["codec_type"]: float(s.get("start_time", "nan")) for s in json.loads(r.stdout)["streams"]}
-
-
 @pytest.fixture(scope="module")
 def media(tmp_path_factory) -> dict[str, Path]:
     d = tmp_path_factory.mktemp("timezero")
@@ -127,40 +121,6 @@ def test_render_wav_has_the_analysis_audio_time_zero(media, tmp_path, name):
     for t16, t48 in zip(c16, c48):
         assert abs(t48 - t16) <= 1.0 / 16000, (name, c16, c48)
     assert abs(y48.shape[0] / 48000 - y16.shape[0] / sr16) <= 1.0 / 16000
-
-
-def test_time_zero_is_the_first_audio_sample_not_the_video_start(media, tmp_path):
-    """What plain extraction does (ffmpeg 6.1 measured; recorded here so a
-    change of behaviour is noticed): sample 0 of both extractions is the
-    first audio sample ffmpeg decodes, wherever the audio stream starts
-    against the video. This test describes, it does not endorse: the app's
-    picture positions count from the video's frame 0, so an audio stream that
-    starts late (or a video that starts late) puts sound and picture out of
-    sync by that offset everywhere in the app. Not corrected here."""
-    # audio stream 0.5 s after the video: the click (container time 1.25 s,
-    # video-relative 1.25 s) is found at stream time 0.75 s: offset dropped
-    p = media["mov pcm16, audio 0.5 s late"]
-    st = start_times(p)
-    assert st["video"] == 0.0 and st["audio"] == pytest.approx(0.5)
-    r = ensure_render_wav(p, tmp_path / "late.wav")
-    assert find_clicks(read_wav(r)[0], 48000) == pytest.approx(list(CLICKS_S), abs=2e-5)
-    # video 0.5 s after the audio: clicks at container time; against the
-    # video's own frame 0 the sound is then 0.5 s early
-    p = media["mov pcm24 44.1k, video 0.5 s late"]
-    st = start_times(p)
-    assert st["video"] == pytest.approx(0.5) and st["audio"] == 0.0
-    r = ensure_render_wav(p, tmp_path / "vlate.wav")
-    assert find_clicks(read_wav(r)[0], 48000) == pytest.approx(list(CLICKS_S), abs=2e-5)
-    # audio starting 0.25 s before the container start: the part before 0 is
-    # dropped and the rest is on container time
-    p = media["mp4 aac, audio 0.25 s early"]
-    r = ensure_render_wav(p, tmp_path / "early.wav")
-    assert find_clicks(read_wav(r)[0], 48000) == pytest.approx([c - 0.25 for c in CLICKS_S], abs=2e-5)
-    # AAC priming in Matroska (no edit list): the 1024 priming samples are
-    # decoded as sound, so everything arrives 21.3 ms late
-    p = media["mkv aac (priming at negative time)"]
-    r = ensure_render_wav(p, tmp_path / "mkv.wav")
-    assert find_clicks(read_wav(r)[0], 48000) == pytest.approx([c + 1024 / 48000 for c in CLICKS_S], abs=2e-5)
 
 
 def test_ensure_render_wav_keeps_channels_and_depth_and_decodes_once(tmp_path):

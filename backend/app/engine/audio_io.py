@@ -14,13 +14,19 @@ Sample arrays are float32 in [-1, 1], shape ``(n,)`` for mono and
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import struct
 import subprocess
 import wave
+from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+
+log = logging.getLogger("kitcut.audio_io")
 
 
 class AudioIOError(RuntimeError):
@@ -355,6 +361,17 @@ class WavWriter:
         return (b"RIFF" + struct.pack("<I", riff) + b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt
                 + extra + b"data" + struct.pack("<I", data))
 
+    def write_bytes(self, raw: bytes | memoryview) -> None:
+        """Append sample frames already in this file's format (interleaved,
+        little-endian), copied as they are."""
+        if len(raw) % self.block_align:
+            raise AudioIOError("not a whole number of sample frames")
+        n = len(raw) // self.block_align
+        if self._declared is not None and self.frames_written + n > self._declared:
+            raise AudioIOError("more frames than declared")
+        self._f.write(raw)
+        self.frames_written += n
+
     def write(self, x: np.ndarray) -> int:
         """Append sample frames (float, shape (n,) or (n, channels))."""
         x = np.asarray(x)
@@ -408,3 +425,228 @@ class WavWriter:
 
     def __exit__(self, *exc) -> None:
         self.close()
+
+
+def prepend_silence(path: str | Path, frames: int) -> None:
+    """Put ``frames`` sample frames of digital silence in front of the sound of
+    a WAV file (16/24-bit PCM or 32-bit float). The file is rewritten through
+    a temporary file; its own samples are copied byte for byte."""
+    path = Path(path)
+    if frames <= 0:
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.pad")
+    try:
+        with WavReader(path) as r, WavWriter(tmp, r.sr, r.channels, bits=r.bits, float_format=r.float_format,
+                                             frames=frames + r.frames) as w:
+            step = max(1, (1 << 20) // r.block_align)
+            zeros = bytes(min(frames, step) * r.block_align)
+            for k in range(0, frames, step):
+                w.write_bytes(zeros[: min(step, frames - k) * r.block_align])
+            for k in range(0, r.frames, step):
+                n = min(step, r.frames - k)
+                w.write_bytes(r._pread(n * r.block_align, r.data_offset + k * r.block_align))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+# --------------------------------------------------------------------------
+# Time zero: decoded sound starts with the first video frame
+# --------------------------------------------------------------------------
+START_TOL_S = 0.0005  # sound and picture starting closer than this count as together
+
+_MAPPING = re.compile(r"Stream #0:(\d+)\S* -> #0:0\b")  # ffmpeg's report of the stream it chose
+
+
+@dataclass(frozen=True)
+class MediaStart:
+    """Where a file's sound and picture start on the container's timeline
+    (presentation timestamps after edit lists and decoder sample skipping)."""
+
+    audio_stream: int | None   # index of the audio stream ffmpeg decodes
+    audio_rate: int | None     # its sample rate, Hz
+    audio_s: Fraction | None   # seconds: its first decoded sample
+    video_s: Fraction | None   # seconds: the first video frame (None: no video)
+
+    @property
+    def offset_s(self) -> Fraction:
+        """How much later the sound starts than the picture (0 without video)."""
+        if self.audio_s is None or self.video_s is None:
+            return Fraction(0)
+        return self.audio_s - self.video_s
+
+
+def _ffprobe(args: list[str]) -> dict:
+    out = subprocess.run(["ffprobe", "-v", "error", *args, "-of", "json"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise AudioIOError(out.stderr.strip() or "ffprobe failed")
+    return json.loads(out.stdout or "{}")
+
+
+def _time_base(s: dict) -> Fraction | None:
+    try:
+        num, den = (int(v) for v in str(s.get("time_base", "")).split("/"))
+        return Fraction(num, den) if den else None
+    except ValueError:
+        return None
+
+
+def media_start(src: str | Path, audio_stream: int | None = None) -> MediaStart:
+    """Measure where the sound and the picture of ``src`` start.
+
+    Picture: the first video stream that is not cover art; its start is the
+    smallest presentation timestamp among its first packets that the demuxer
+    does not mark for discarding (the first frame shown, B-frames included;
+    skipped packets in front of it, as an edit list leaves them, are passed
+    over).
+    Sound: ``audio_stream`` (default: the one ffmpeg chooses on its own:
+    default disposition, then most channels, then lowest index); its start is
+    the timestamp of its first decoded frame, i.e. after encoder priming that
+    the container marks for skipping has been dropped."""
+    info = _ffprobe(["-show_entries",
+                     "stream=index,codec_type,channels,sample_rate,time_base:stream_disposition=default,attached_pic",
+                     str(src)])
+    streams = info.get("streams", [])
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    video = [s for s in streams if s.get("codec_type") == "video"
+             and not int((s.get("disposition") or {}).get("attached_pic", 0))]
+    if audio_stream is None and audio:
+        audio_stream = int(max(audio, key=lambda s: (int((s.get("disposition") or {}).get("default", 0)),
+                                                     int(s.get("channels") or 0), -int(s["index"])))["index"])
+    a_s = v_s = rate = None
+    a_info = next((s for s in audio if int(s["index"]) == audio_stream), None)
+    if a_info is not None and _time_base(a_info) is not None:
+        rate = int(a_info.get("sample_rate") or 0) or None
+        a_s = _first_sound_s(src, audio_stream, _time_base(a_info))
+    if video and _time_base(video[0]) is not None:
+        v_s = _first_picture_s(src, int(video[0]["index"]), _time_base(video[0]))
+    return MediaStart(audio_stream, rate, a_s, v_s)
+
+
+# How many packets of a stream are read from the start of the file to find its
+# first sample or frame that is played. An edit list (a clip trimmed without
+# re-encoding) can put any number of skipped packets in front of it, so the
+# window grows until something is found or the stream ends.
+_PROBE_PACKETS = (64, 1024, 16384)
+_REORDER_PACKETS = 32  # a frame shown earlier can come this many packets later (B-frames)
+
+
+def _first_sound_s(src: str | Path, stream: int, tb: Fraction) -> Fraction | None:
+    """Timestamp of the first decoded frame of an audio stream (packets the
+    container marks for skipping decode to nothing)."""
+    for n in _PROBE_PACKETS:
+        rows = _ffprobe(["-select_streams", str(stream), "-read_intervals", f"%+#{n}", "-show_entries",
+                         "packet=flags:frame=best_effort_timestamp,pts", str(src)]).get("packets_and_frames", [])
+        for r in rows:
+            if r.get("type") == "frame":
+                ts = r.get("best_effort_timestamp", r.get("pts"))
+                if ts is not None:
+                    return int(ts) * tb
+        if sum(1 for r in rows if r.get("type") == "packet") < n:
+            break  # that was the whole stream
+    return None
+
+
+def _first_picture_s(src: str | Path, stream: int, tb: Fraction) -> Fraction | None:
+    """Smallest presentation timestamp among the packets of a video stream
+    that are not marked for discarding: the first frame shown."""
+    for n in _PROBE_PACKETS:
+        packets = _ffprobe(["-select_streams", str(stream), "-read_intervals", f"%+#{n}",
+                            "-show_entries", "packet=pts,flags", str(src)]).get("packets", [])
+        shown = [(k, int(p["pts"])) for k, p in enumerate(packets)
+                 if p.get("pts") is not None and "D" not in str(p.get("flags", ""))]
+        whole = len(packets) < n
+        if shown and (whole or shown[0][0] + _REORDER_PACKETS <= len(packets)):
+            return min(pts for _k, pts in shown) * tb
+        if whole:
+            break
+    return None
+
+
+_checked_filters = False
+
+
+def _check_filters() -> None:
+    """Fail clearly when this ffmpeg lacks what the alignment relies on:
+    atrim's start_sample (drop that many decoded samples, counted from the
+    first) and asetpts."""
+    global _checked_filters
+    if _checked_filters:
+        return
+    for name, needs in (("atrim", "start_sample"), ("asetpts", "expr")):
+        out = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"filter={name}"], capture_output=True, text=True)
+        if needs not in out.stdout:
+            raise AudioIOError(f"this ffmpeg has no '{name}' filter with a '{needs}' option: cannot line the "
+                               "sound up with the first video frame")
+    _checked_filters = True
+
+
+def decode_from_first_frame(src: str | Path, dst: str | Path, output_args: list[str]) -> MediaStart:
+    """Decode the sound of ``src`` into the file ``dst`` with
+    ``ffmpeg -nostdin -y -i src -vn <output_args> dst`` such that sample 0 of
+    ``dst`` is the moment the first video frame is shown. The one place where
+    kitcut's sound files get their time zero: the analysis audio
+    (``ffmpeg_utils.extract_audio``) and the render audio
+    (``render.ensure_render_wav``) both come through here, so they share it.
+
+    * Sound and picture starting together (within START_TOL_S), or no video
+      at all (audio-only files, cover art): the plain command's output is
+      kept as it is, byte for byte what kitcut always produced.
+    * Otherwise the plain command loses the offset: its sample 0 is the
+      first decoded audio sample, wherever that is.
+      Sound that starts later: that much digital silence is put in front of
+      the plain decode, at ``dst``'s rate (rounded to the nearest sample).
+      Sound that starts earlier: the same stream (the one ffmpeg chose, as it
+      reports) is decoded again with
+      ``-af atrim=start_sample=N,asetpts=PTS-STARTPTS``, which drops its first
+      N decoded samples (N = the offset at the stream's own rate, counted from
+      its first sample, as a player plays it) and starts what is left at
+      timestamp 0, so no ffmpeg version has a gap to fill by itself. The
+      result's length is checked against the plain decode.
+
+    Returns what was measured (``offset_s`` is what was corrected, or what was
+    left alone when below the tolerance). When the starts cannot be measured
+    (ffprobe fails on a file ffmpeg decoded), the plain output is kept and a
+    warning is logged. Raises AudioIOError when decoding fails."""
+    src, dst = Path(src), Path(dst)
+    plain = ["ffmpeg", "-nostdin", "-y", "-i", str(src), "-vn", *output_args, str(dst)]
+    out = subprocess.run(plain, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise AudioIOError(out.stderr.strip() or "ffmpeg audio extraction failed")
+    chosen = _MAPPING.search(out.stderr)
+    try:
+        start = media_start(src, int(chosen.group(1)) if chosen else None)
+    except (AudioIOError, OSError, ValueError, KeyError, TypeError) as exc:
+        # the sound itself decoded fine: keep it as kitcut always made it
+        log.warning("could not measure where the sound and the picture of %s start (%s); the sound is kept "
+                    "as decoded, from its first sample", src.name, exc)
+        return MediaStart(None, None, None, None)
+    if (start.video_s is None or start.audio_s is None or not start.audio_rate
+            or abs(start.offset_s) < START_TOL_S):
+        return start
+    if start.offset_s > 0:
+        prepend_silence(dst, round(start.offset_s * wav_info(dst).sr))
+        return start
+    _check_filters()
+    drop = round(-start.offset_s * start.audio_rate)  # decoded samples before the first frame
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.align")
+    fixed = ["ffmpeg", "-nostdin", "-y", "-i", str(src), "-vn", "-map", f"0:{start.audio_stream}",
+             "-af", f"atrim=start_sample={drop},asetpts=PTS-STARTPTS", *output_args, "-f", "wav", str(tmp)]
+    try:
+        out = subprocess.run(fixed, capture_output=True, text=True)
+        if out.returncode != 0:
+            raise AudioIOError(out.stderr.strip() or "ffmpeg audio extraction failed")
+        # The trim must have dropped exactly `drop` samples: compare with the plain decode. The
+        # tolerance (resampler rounding; measured 0-1 samples) is half the smallest offset that is
+        # corrected, so a filter that dropped nothing, or twice as much, cannot pass.
+        plain_n, got = wav_info(dst), wav_info(tmp)
+        want = plain_n.frames - round(Fraction(drop * got.sr, start.audio_rate))
+        if abs(got.frames - max(want, 0)) > max(2, round(got.sr * START_TOL_S / 2)):
+            raise AudioIOError(f"aligning {src.name} to its first video frame: expected {want} samples "
+                               f"after dropping {drop}, ffmpeg gave {got.frames}")
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return start
