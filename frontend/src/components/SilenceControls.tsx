@@ -1,5 +1,6 @@
 import { memo } from 'react'
 import type { CutParams, CutStats } from '../api'
+import { removedSummary } from '../cutStats'
 
 export type ApplyScope = 'all' | 'clip'
 
@@ -61,6 +62,7 @@ export const SilenceControls = memo(function SilenceControls({
 }: Props) {
   const set = (patch: Partial<CutParams>) => onChange({ ...params, ...patch })
   const adaptive = params.mode === 'adaptive'
+  const removed = removedSummary(stats)
   const reset = (which: 'clip' | 'all') => {
     const what = which === 'clip' ? 'this video' : 'every video in the project'
     if (
@@ -113,6 +115,7 @@ export const SilenceControls = memo(function SilenceControls({
           </span>
         )}
       </div>
+      {removed && <div className="removed-by muted">Removed: {removed}</div>}
 
       <div className="sliders">
         <Slider
@@ -143,20 +146,64 @@ export const SilenceControls = memo(function SilenceControls({
         />
       </div>
 
+      <fieldset className="broll">
+        <legend>Start and end of each video</legend>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={params.trim_edges}
+            onChange={(e) => set({ trim_edges: e.target.checked })}
+          />
+          Cut what comes before the first word and after the last
+        </label>
+        <div className="sliders">
+          <Slider
+            label="Keep before the first word"
+            value={params.lead_in_ms}
+            min={0}
+            max={1500}
+            step={50}
+            unit="ms"
+            disabled={!params.trim_edges}
+            onChange={(v) => set({ lead_in_ms: v })}
+          />
+          <Slider
+            label="Keep after the last word"
+            value={params.lead_out_ms}
+            min={0}
+            max={2000}
+            step={50}
+            unit="ms"
+            disabled={!params.trim_edges}
+            onChange={(v) => set({ lead_out_ms: v })}
+          />
+        </div>
+      </fieldset>
+
       {adaptive && (
         <fieldset className="broll">
-          <legend>B-roll / non-speech</legend>
+          <legend>Long gaps</legend>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={params.cut_dead_air}
+              onChange={(e) => set({ cut_dead_air: e.target.checked })}
+            />
+            Cut long quiet gaps (dead air)
+          </label>
           <label className="check">
             <input
               type="checkbox"
               checked={params.keep_nonspeech}
               onChange={(e) => set({ keep_nonspeech: e.target.checked })}
             />
-            Keep non-speech silence (preserve b-roll)
+            {params.cut_dead_air
+              ? 'Keep long gaps that have sound in them (b-roll)'
+              : 'Keep long gaps (b-roll)'}
           </label>
           <div className="sliders">
             <Slider
-              label="B-roll threshold"
+              label="A gap is long from"
               value={params.broll_min_ms}
               min={500}
               max={8000}

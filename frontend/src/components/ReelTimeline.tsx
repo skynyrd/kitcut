@@ -42,6 +42,7 @@ const REMOVED_FILL = 'rgba(150, 165, 190, 0.16)'
 const CUT_BAND = 'rgba(150, 165, 190, 0.09)'
 const CAP_SPEECH = '#c0392b'
 const CAP_BROLL = '#e67e22'
+const CAP_QUIET = '#4aa3df' // dead air and the trimmed start / end of a video
 const WORD_COLOR = '#9b59b6'
 const MANUAL_DASH = 'rgba(236, 110, 95, 0.95)'
 const TRANS_GOLD = '#ffc233'
@@ -414,7 +415,8 @@ export const ReelTimeline = memo(function ReelTimeline({
         ctx.fillRect(x0, bandTop, dw, bandH)
         ctx.fillStyle = REMOVED_FILL
         ctx.fillRect(x0, cutTop, dw, cutH)
-        ctx.fillStyle = cut.kind === 'nonspeech' ? CAP_BROLL : CAP_SPEECH
+        ctx.fillStyle =
+          cut.kind === 'nonspeech' ? CAP_BROLL : cut.kind === 'speech' ? CAP_SPEECH : CAP_QUIET
         ctx.fillRect(x0, cutTop, dw, 3)
         if (cut.source === 'manual') {
           ctx.save()
@@ -1357,6 +1359,7 @@ export const ReelTimeline = memo(function ReelTimeline({
       <p className="hint">
         <span className="legend cap-speech" /> speech cut
         <span className="legend cap-broll" /> b-roll
+        <span className="legend cap-quiet" /> dead air / start / end
         <span className="legend cap-word" /> transcript
         <span className="legend cap-manual" /> manual
         <span className="legend cap-trans" /> transition

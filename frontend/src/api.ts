@@ -30,9 +30,21 @@ export interface CutParams {
   broll_min_ms: number
   broll_keep_ms: number
   keep_nonspeech: boolean
+  /** Cut a long gap between speech like a pause when it is quiet (adaptive mode). */
+  cut_dead_air: boolean
+  /** Cut each video's start up to its first speech and its end after its last. */
+  trim_edges: boolean
+  lead_in_ms: number // left before the first speech
+  lead_out_ms: number // left after the last speech
 }
 
-export type SilenceKind = 'speech' | 'nonspeech'
+/** What a gap without speech is: a `speech` pause, a long gap with sound in it
+ *  (`nonspeech`, b-roll), a long quiet gap (`dead_air`), or the part of a video
+ *  before its first speech (`head`) or after its last (`tail`). */
+export type SilenceKind = 'speech' | 'nonspeech' | 'dead_air' | 'head' | 'tail'
+
+/** What removed time: cuts made by hand, removed words, or an automatic cut of a kind. */
+export type RemovedKind = 'manual' | 'words' | SilenceKind
 
 export interface CutRegion {
   id: string
@@ -49,6 +61,8 @@ export interface CutStats {
   removed_s: number
   final_s: number
   original_s: number
+  /** Seconds removed by each kind of cut; they add up to `removed_s`. */
+  removed_by_kind?: Partial<Record<RemovedKind, number>>
 }
 
 export interface CutsPayload {
@@ -133,6 +147,7 @@ export interface ReelTotals {
   removed_s: number
   n_cuts: number
   removed_words: number
+  removed_by_kind?: Partial<Record<RemovedKind, number>>
 }
 
 export interface ReelTimeline {

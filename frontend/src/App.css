@@ -612,6 +612,9 @@ header {
 .legend.cap-broll {
   background: #e67e22;
 }
+.legend.cap-quiet {
+  background: #4aa3df;
+}
 .legend.cap-word {
   background: #9b59b6;
 }
@@ -710,6 +713,13 @@ header {
   font-family: ui-monospace, monospace;
   font-size: 0.8rem;
   opacity: 0.85;
+}
+
+.removed-by {
+  margin-top: -8px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.72rem;
+  text-align: right;
 }
 
 .reset-row {

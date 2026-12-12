@@ -21,6 +21,10 @@ const P = (pad_ms: number, extra: Partial<CutParams> = {}): CutParams => ({
   broll_min_ms: 2000,
   broll_keep_ms: 1000,
   keep_nonspeech: false,
+  cut_dead_air: true,
+  trim_edges: true,
+  lead_in_ms: 300,
+  lead_out_ms: 400,
   ...extra,
 })
 
