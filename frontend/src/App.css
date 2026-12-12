@@ -711,6 +711,27 @@ header {
   opacity: 0.85;
 }
 
+.reset-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.reset-row button {
+  font-size: 0.75rem;
+  padding: 3px 10px;
+  border-radius: 5px;
+  border: 1px solid #1e3a5f;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.reset-row button:hover {
+  background: #1e3a5f;
+  color: #fff;
+}
+
 .sliders {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));

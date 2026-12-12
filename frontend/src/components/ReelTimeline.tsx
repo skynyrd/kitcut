@@ -502,8 +502,9 @@ export const ReelTimeline = memo(function ReelTimeline({
     }
     return list
   }
-  function commitClip(clipId: string) {
-    onCutsRef.current(clipId, editsRef.current.get(clipId) ?? [])
+  /** Save a clip's draft; resolves once it is saved (when the parent says so). */
+  function commitClip(clipId: string): Promise<unknown> {
+    return Promise.resolve(onCutsRef.current(clipId, editsRef.current.get(clipId) ?? []))
   }
 
   /** Magnet `t` (page-local seconds) to the nearest clip boundary / other cut
@@ -554,14 +555,18 @@ export const ReelTimeline = memo(function ReelTimeline({
     draw()
     return onCutsRef.current(clipId, copyCuts(list), true)
   }
-  /** Record one gesture's cut-list changes (one or several clips) as one step. */
-  function recordCuts(label: string, changes: CutsChange[]) {
+  /** Record one gesture's cut-list changes (one or several clips) as one step;
+   *  `saved` is its save, so later history steps wait for it. */
+  function recordCuts(label: string, changes: CutsChange[], saved?: Promise<unknown>) {
     if (!changes.length) return
-    historyRef.current.record({
-      label,
-      undo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.before))),
-      redo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.after))),
-    })
+    historyRef.current.record(
+      {
+        label,
+        undo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.before))),
+        redo: () => Promise.all(changes.map((c) => restoreCuts(c.clipId, c.after))),
+      },
+      saved,
+    )
   }
 
   /** Scrub, snapping the target to a nearby edge (clip boundary / cut / transcript),
@@ -575,8 +580,8 @@ export const ReelTimeline = memo(function ReelTimeline({
     const list = beginEdit(sel.clipId).filter((c) => c.id !== sel.cutId)
     editsRef.current.set(sel.clipId, list)
     if (selectedRef.current?.cutId === sel.cutId) selectedRef.current = null
-    commitClip(sel.clipId)
-    recordCuts('delete cut', [{ clipId: sel.clipId, before, after: copyCuts(list) }])
+    const saved = commitClip(sel.clipId)
+    recordCuts('delete cut', [{ clipId: sel.clipId, before, after: copyCuts(list) }], saved)
     draw()
   }
   function deleteSelected() {
@@ -660,8 +665,8 @@ export const ReelTimeline = memo(function ReelTimeline({
         c.id === s.cutId ? { ...c, transition: !c.transition } : c,
       )
       editsRef.current.set(s.clipId, list)
-      commitClip(s.clipId)
-      recordCuts('toggle transition', [{ clipId: s.clipId, before, after: copyCuts(list) }])
+      const saved = commitClip(s.clipId)
+      recordCuts('toggle transition', [{ clipId: s.clipId, before, after: copyCuts(list) }], saved)
       draw()
     } else {
       const { leftId, on } = s
@@ -751,43 +756,65 @@ export const ReelTimeline = memo(function ReelTimeline({
   }, [])
 
   // ─── Playhead driven by the active video (rAF while playing) ─────────────
+  // App re-creates the <video> for every clip (and on the original→proxy
+  // upgrade), so this must not hold on to one element: listening on the element
+  // seen at mount left the playhead frozen after the first clip change. Media
+  // events don't bubble but do pass the document in the capture phase, so listen
+  // there and follow whatever element videoRef points at now.
   useEffect(() => {
-    const v = videoRef.current
-    if (!v) return
     let raf = 0
+    const isPlayer = (e: Event) => e.target === videoRef.current
     const sync = () => {
+      const v = videoRef.current
+      if (!v) return
       const c = clipsRef.current.find((cl) => cl.id === activeIdRef.current)
       cursorRef.current = c ? srcToPage(c, v.currentTime) : null
       positionPlayhead()
       if (playingRef.current) followPlayhead()
     }
+    const stop = () => {
+      playingRef.current = false
+      cancelAnimationFrame(raf)
+    }
     const loop = () => {
+      const v = videoRef.current
+      if (!v || v.paused) {
+        // the element we followed was swapped out (a detached video pauses
+        // without the event reaching the document); the next one's 'play' resumes
+        stop()
+        sync()
+        return
+      }
       sync()
       raf = requestAnimationFrame(loop)
     }
-    const onPlay = () => {
+    const start = () => {
       playingRef.current = true
       cancelAnimationFrame(raf)
       raf = requestAnimationFrame(loop)
     }
-    const onPause = () => {
-      playingRef.current = false
-      cancelAnimationFrame(raf)
+    const onPlay = (e: Event) => {
+      if (isPlayer(e)) start()
+    }
+    const onPause = (e: Event) => {
+      if (!isPlayer(e)) return
+      stop()
       sync()
     }
-    const onSeek = () => sync()
-    v.addEventListener('play', onPlay)
-    v.addEventListener('pause', onPause)
-    v.addEventListener('seeked', onSeek)
+    const onSeek = (e: Event) => {
+      if (isPlayer(e)) sync()
+    }
+    document.addEventListener('play', onPlay, true)
+    document.addEventListener('pause', onPause, true)
+    document.addEventListener('seeked', onSeek, true)
     sync()
-    if (!v.paused) onPlay()
+    if (videoRef.current && !videoRef.current.paused) start()
     return () => {
       cancelAnimationFrame(raf)
-      v.removeEventListener('play', onPlay)
-      v.removeEventListener('pause', onPause)
-      v.removeEventListener('seeked', onSeek)
+      document.removeEventListener('play', onPlay, true)
+      document.removeEventListener('pause', onPause, true)
+      document.removeEventListener('seeked', onSeek, true)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [videoRef])
 
   // ─── Discrete cursor sync for paused scrubs / page switches ──────────────
@@ -795,7 +822,6 @@ export const ReelTimeline = memo(function ReelTimeline({
     if (playingRef.current) return
     cursorRef.current = globalTime
     positionPlayhead()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [globalTime])
 
   // ─── Reconcile: drop a local draft once props catch up to it ─────────────
@@ -1104,8 +1130,8 @@ export const ReelTimeline = memo(function ReelTimeline({
       if (committed.length) {
         const anchor = committed.find((c) => c.clipId === d.anchorClipId) ?? committed[0]
         selectCut({ clipId: anchor.clipId, cutId: d.cutIds.get(anchor.clipId)! })
-        for (const { clipId } of committed) commitClip(clipId)
-        recordCuts('create cut', committed)
+        const saved = Promise.all(committed.map(({ clipId }) => commitClip(clipId)))
+        recordCuts('create cut', committed, saved)
       }
       // clips whose piece was discarded end up unchanged → drop their clean drafts
       for (const cid of createUndoRef.current.keys()) dropEditIfClean(cid)
@@ -1118,11 +1144,13 @@ export const ReelTimeline = memo(function ReelTimeline({
     if (d.moved) {
       const pending = pendingUndoRef.current
       pendingUndoRef.current = null
-      commitClip(d.clipId)
+      const saved = commitClip(d.clipId)
       if (pending)
-        recordCuts(d.mode === 'move' ? 'move cut' : 'resize cut', [
-          { clipId: pending.clipId, before: pending.prev, after: copyCuts(cutsForClipId(d.clipId)) },
-        ])
+        recordCuts(
+          d.mode === 'move' ? 'move cut' : 'resize cut',
+          [{ clipId: pending.clipId, before: pending.prev, after: copyCuts(cutsForClipId(d.clipId)) }],
+          saved,
+        )
     } else {
       // a click on a cut: no edit to save, but still move the playhead there
       pendingUndoRef.current = null

@@ -80,8 +80,7 @@ describe("Phase 8.3: Viewport-Based Rendering", () => {
     it("should calculate visible time range from scroll position", () => {
       const scrollLeft = 0;
       const containerWidth = 1000;
-      const pxPerSec = 50; // pixels per second
-      const duration = 3600; // 1 hour
+      const pxPerSec = 50; // pixels per second (on a 1-hour reel)
 
       const startTime = (scrollLeft / pxPerSec);
       const endTime = ((scrollLeft + containerWidth) / pxPerSec);

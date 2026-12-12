@@ -226,6 +226,54 @@ describe('EditHistory', () => {
     await idle
     expect(done).toBe(true)
   })
+
+  it('recordQueued: the entry is undoable at once, its write runs after queued steps', async () => {
+    const h = new EditHistory()
+    const log: string[] = []
+    const gate = deferred()
+    h.record({ label: 'a', undo: () => {}, redo: () => {} }, gate.promise.then(() => log.push('write a')))
+    const entry: EditEntry = {
+      label: 'b',
+      undo: () => log.push('undo b'),
+      redo: () => log.push('redo b'),
+    }
+    const performed = h.recordQueued(entry, () => log.push('write b'))
+    expect(h.isLatest(entry)).toBe(true)
+    void h.undo() // asked for before either write has landed
+    expect(log).toEqual([])
+    gate.resolve()
+    await performed
+    await h.idle()
+    expect(log).toEqual(['write a', 'write b', 'undo b'])
+    expect(h.isLatest(entry)).toBe(false)
+    expect(h.canRedo).toBe(true)
+  })
+
+  it('recordQueued drops the redo branch; a failed write is reported', async () => {
+    const onError = vi.fn()
+    const h = new EditHistory(100, onError)
+    h.record({ label: 'a', undo: () => {}, redo: () => {} })
+    await h.undo()
+    await h.recordQueued({ label: 'b', undo: () => {}, redo: () => {} }, () =>
+      Promise.reject(new Error('boom')),
+    )
+    expect(h.canRedo).toBe(false)
+    expect(onError).toHaveBeenCalledTimes(1)
+  })
+
+  it('run() queues a step without recording it', async () => {
+    const h = new EditHistory()
+    const log: string[] = []
+    const gate = deferred()
+    h.recordQueued({ label: 'a', undo: () => {}, redo: () => {} }, () => gate.promise.then(() => log.push('a')))
+    const ran = h.run(() => log.push('more'))
+    gate.resolve()
+    await ran
+    expect(log).toEqual(['a', 'more'])
+    expect(h.canUndo).toBe(true)
+    await h.undo()
+    expect(h.canUndo).toBe(false) // only the one entry
+  })
 })
 
 describe('historyAction', () => {
@@ -263,5 +311,18 @@ describe('isTypingTarget', () => {
     expect(isTypingTarget(document.createElement('div'))).toBe(false)
     expect(isTypingTarget(document.body)).toBe(false)
     expect(isTypingTarget(null)).toBe(false)
+  })
+
+  it('leaves ⌘Z to the history on inputs that take no text (a slider just moved)', () => {
+    const input = (type: string) => {
+      const el = document.createElement('input')
+      el.type = type
+      return el
+    }
+    expect(isTypingTarget(input('range'))).toBe(false)
+    expect(isTypingTarget(input('checkbox'))).toBe(false)
+    expect(isTypingTarget(input('text'))).toBe(true)
+    expect(isTypingTarget(input('number'))).toBe(true)
+    expect(isTypingTarget(input('search'))).toBe(true)
   })
 })

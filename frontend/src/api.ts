@@ -203,6 +203,21 @@ export async function updateCutParams(
   return res.json()
 }
 
+/** Back to purely automatic cuts for one clip under its own settings (drops its
+ *  hand edits to the cuts; removed words stay). */
+export async function resetCuts(id: string): Promise<CutsPayload> {
+  const res = await fetch(`/api/projects/${id}/cuts/reset`, { method: 'POST' })
+  if (!res.ok) throw new Error(`reset cuts failed: ${res.status}`)
+  return res.json()
+}
+
+/** `resetCuts` for every clip of a reel, each under its own settings. */
+export async function resetReelCuts(id: string): Promise<ReelDetail> {
+  const res = await fetch(`/api/reels/${id}/cuts/reset`, { method: 'POST' })
+  if (!res.ok) throw new Error(`reset reel cuts failed: ${res.status}`)
+  return res.json()
+}
+
 export async function replaceCuts(
   id: string,
   regions: CutRegion[],

@@ -131,10 +131,9 @@ describe("Phase 8.2: Debounce & Batch Updates", () => {
 
     it("should reduce React re-renders when editing cuts", () => {
       const rapidCutEdits = 50;
-      const debounceTime = 200;
 
       // Without debounce: 50 renders
-      // With debounce: ~2-3 renders (initial + final)
+      // With debounce (200 ms): ~2-3 renders (initial + final)
       const rendersWithDebounce = 2;
       const rendersWithoutDebounce = rapidCutEdits;
 

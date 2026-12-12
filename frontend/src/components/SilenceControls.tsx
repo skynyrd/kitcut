@@ -10,6 +10,9 @@ interface Props {
   scope: ApplyScope
   onScopeChange: (scope: ApplyScope) => void
   onChange: (params: CutParams) => void
+  /** Drop the hand edits to the cuts of the active clip / of every clip (after
+   *  the user confirms); undoable. */
+  onReset?: (which: 'clip' | 'all') => void
 }
 
 interface SliderProps {
@@ -54,9 +57,19 @@ export const SilenceControls = memo(function SilenceControls({
   scope,
   onScopeChange,
   onChange,
+  onReset,
 }: Props) {
   const set = (patch: Partial<CutParams>) => onChange({ ...params, ...patch })
   const adaptive = params.mode === 'adaptive'
+  const reset = (which: 'clip' | 'all') => {
+    const what = which === 'clip' ? 'this video' : 'every video in the project'
+    if (
+      window.confirm(
+        `Reset the cuts of ${what}? Cuts you added, moved, resized or deleted go back to the automatic ones from the current settings. Removed words stay removed. You can undo this with ⌘Z.`,
+      )
+    )
+      onReset?.(which)
+  }
 
   return (
     <div className="silence-controls">
@@ -163,6 +176,13 @@ export const SilenceControls = memo(function SilenceControls({
             />
           </div>
         </fieldset>
+      )}
+
+      {onReset && (
+        <div className="reset-row">
+          <button onClick={() => reset('clip')}>Reset this clip's cuts</button>
+          <button onClick={() => reset('all')}>Reset all clips</button>
+        </div>
       )}
     </div>
   )

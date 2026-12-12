@@ -30,6 +30,8 @@ import {
   renameReel,
   reorderReel,
   replaceCuts,
+  resetCuts,
+  resetReelCuts,
   resetTranscription,
   setHiddenWords,
   setJunctionTransition,
@@ -59,6 +61,7 @@ import { ReelTimeline } from './components/ReelTimeline'
 import { ReelTranscript } from './components/ReelTranscript'
 import { SilenceControls } from './components/SilenceControls'
 import { EditHistory, historyAction, isTypingTarget } from './editHistory'
+import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
@@ -102,9 +105,28 @@ function App() {
   const [history] = useState(() => new EditHistory(100, (e) => setError(String(e))))
 
   const paramTimer = useRef<number | null>(null)
+  // the settings change waiting out its debounce, and the history step of the
+  // latest one with the pointer/key gesture it came from (a drag that pauses
+  // extends that step instead of adding one per pause)
+  const pendingParams = useRef<{
+    next: CutParams
+    scope: 'all' | 'clip'
+    reelId: string
+    clipId: string | null
+  } | null>(null)
+  const settingsGesture = useRef(0)
+  const openSettings = useRef<{
+    step: SettingsStep
+    gesture: number
+    scope: 'all' | 'clip'
+    clipId: string | null
+  } | null>(null)
   // per-clip debounce timers: a single cross-clip cut commits several clips in one
-  // tick, so one shared timer would let each call cancel the previous clip's save
-  const cutTimers = useRef<Map<string, number>>(new Map())
+  // tick, so one shared timer would let each call cancel the previous clip's save.
+  // `done` settles once the clip's latest requested list is saved.
+  const cutTimers = useRef<Map<string, { timer: number; done: Promise<void>; resolve: () => void }>>(
+    new Map(),
+  )
   // bumped on any clip-membership change (add/remove/reorder) so the background
   // proxy poll can discard a getReel result that raced with the mutation
   const clipMutation = useRef(0)
@@ -214,6 +236,7 @@ function App() {
   // Open a reel: swap in its clips/timeline/player and persist it as the active
   // project. Shared by bootstrap, the switcher, and post-create/-delete flows.
   async function openReel(detail: ReelDetail) {
+    flushParams() // a slider change still in its debounce belongs to the previous project
     history.clear() // entries point at the previous project's clips
     setReel(detail.reel)
     setClips(detail.clips)
@@ -342,10 +365,20 @@ function App() {
       const action = historyAction(e)
       if (!action || isTypingTarget(document.activeElement)) return
       e.preventDefault()
+      flushParams() // a settings change still in its debounce becomes the latest step
       void (action === 'undo' ? history.undo() : history.redo())
     }
+    // every press starts a new settings gesture (see flushParams)
+    const nextGesture = () => (settingsGesture.current += 1)
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    window.addEventListener('keydown', nextGesture, true)
+    window.addEventListener('pointerdown', nextGesture, true)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', nextGesture, true)
+      window.removeEventListener('pointerdown', nextGesture, true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [history])
 
   // The active clip's playback proxy may still be building. Drive the player off
@@ -810,53 +843,130 @@ function App() {
     setStats(payload.stats)
   }
 
+  // after an undo/redo of settings or cuts: the reel (when it came back), the
+  // active clip's editing state and the timeline
+  async function refreshCutState(detail: ReelDetail | null = null) {
+    if (detail) {
+      setReel(detail.reel)
+      setClips(detail.clips)
+    }
+    const id = activeIdRef.current
+    if (id) await reloadActiveCuts(id)
+    await refreshTimeline()
+  }
+
+  // send one settings value ('all': the reel default + every clip; 'clip': one clip)
+  async function writeParams(reelId: string, scope: 'all' | 'clip', id: string | null, next: CutParams) {
+    if (scope === 'all') {
+      const detail = await updateReelCutParams(reelId, next, 'all')
+      setReel(detail.reel)
+      setClips(detail.clips)
+      if (id) await reloadActiveCuts(id)
+    } else if (id) {
+      const payload = await updateCutParams(id, next)
+      setCutParams(payload.cut_params)
+      setKept(payload.kept)
+      setStats(payload.stats)
+    }
+    await refreshTimeline()
+  }
+
+  // Write the settings change waiting out its debounce, as one history step: a
+  // new one, or the latest one again while the same drag goes on. The write runs
+  // in the history queue, behind pending cut saves and undo/redo steps.
+  function flushParams() {
+    if (paramTimer.current) clearTimeout(paramTimer.current)
+    paramTimer.current = null
+    const pending = pendingParams.current
+    pendingParams.current = null
+    if (!pending) return
+    const { next, scope, reelId, clipId } = pending
+    const open = openSettings.current
+    let done: Promise<void>
+    if (
+      open &&
+      open.gesture === settingsGesture.current &&
+      open.scope === scope &&
+      open.clipId === clipId &&
+      history.isLatest(open.step.entry)
+    ) {
+      done = history.run(open.step.extend(next))
+    } else {
+      const step = settingsStep({
+        api: serverApi,
+        reelId,
+        scope,
+        clipId,
+        next,
+        reelClipIds: () => clipsRef.current.map((c) => c.id),
+        write: (p) => writeParams(reelId, scope, clipId, p),
+        refresh: refreshCutState,
+      })
+      openSettings.current = { step, gesture: settingsGesture.current, scope, clipId }
+      done = history.recordQueued(step.entry, step.perform)
+    }
+    void done.then(() => {
+      if (!pendingParams.current) setCutBusy(false)
+    })
+  }
+
   const applyParams = useCallback(function applyParams(next: CutParams) {
     const scope = scopeRef.current
     // optimistic: 'all' edits the reel default, 'clip' edits the active clip
     if (scope === 'all') setReel((r) => (r ? { ...r, default_cut_params: next } : r))
     else setCutParams(next)
 
-    const id = activeIdRef.current
     const r = reelRef.current
+    if (!r) return
+    pendingParams.current = { next, scope, reelId: r.id, clipId: activeIdRef.current }
     if (paramTimer.current) clearTimeout(paramTimer.current)
     setCutBusy(true)
-    paramTimer.current = window.setTimeout(async () => {
-      try {
-        if (scope === 'all' && r) {
-          const detail = await updateReelCutParams(r.id, next, 'all')
-          setReel(detail.reel)
-          setClips(detail.clips)
-          if (id) await reloadActiveCuts(id)
-        } else if (id) {
-          const payload = await updateCutParams(id, next)
-          setCutParams(payload.cut_params)
-          setKept(payload.kept)
-          setStats(payload.stats)
+    paramTimer.current = window.setTimeout(flushParams, 250)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // "Reset this clip's cuts" / "Reset all clips": back to purely automatic cuts
+  // (hand edits dropped). One history step; its undo re-sends the old lists.
+  const onResetCuts = useCallback(function onResetCuts(which: 'clip' | 'all') {
+    const r = reelRef.current
+    const id = activeIdRef.current
+    if (!r || (which === 'clip' && !id)) return
+    flushParams()
+    const reelId = r.id
+    const step = resetStep({
+      api: serverApi,
+      reelId,
+      clipId: which === 'clip' ? id : null,
+      reset: async () => {
+        if (which === 'all') await refreshCutState(await resetReelCuts(reelId))
+        else if (id) {
+          await resetCuts(id)
+          await refreshCutState()
         }
-        await refreshTimeline()
-      } catch (e) {
-        setError(String(e))
-      } finally {
-        setCutBusy(false)
-      }
-    }, 250)
+      },
+      refresh: refreshCutState,
+    })
+    setCutBusy(true)
+    void history.recordQueued(step.entry, step.perform).then(() => setCutBusy(false))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // persist a cut edit to its owning clip (active or not); refresh the timeline.
   // Debounced per clip; `immediate` (undo/redo) saves now and drops a pending save
   // for that clip, so the most recently requested list is the one that sticks.
+  // Resolves once saved (a superseded save resolves with the one replacing it),
+  // so the history can queue later steps behind it.
   const onClipCutsChange = useCallback(function onClipCutsChange(
     clipId: string,
     next: CutRegion[],
     immediate = false,
-  ): Promise<void> | void {
+  ): Promise<void> {
     // keep the active project's cuts in sync so transcript-gap edits read a current
     // list (the debounced save below is the source of truth for kept/timeline)
     setProject((prev) => (prev && prev.id === clipId ? { ...prev, cuts: next } : prev))
     const timers = cutTimers.current
     const existing = timers.get(clipId)
-    if (existing) clearTimeout(existing)
+    if (existing) clearTimeout(existing.timer)
     timers.delete(clipId)
     const save = async () => {
       try {
@@ -870,14 +980,19 @@ function App() {
         setError(String(e))
       }
     }
-    if (immediate) return save()
-    timers.set(
-      clipId,
-      window.setTimeout(() => {
-        timers.delete(clipId)
-        void save()
-      }, 200),
-    )
+    if (immediate) {
+      const saved = save()
+      if (existing) void saved.then(existing.resolve)
+      return saved
+    }
+    let resolve = existing?.resolve
+    const done = existing?.done ?? new Promise<void>((r) => (resolve = r))
+    const timer = window.setTimeout(() => {
+      timers.delete(clipId)
+      void save().then(resolve)
+    }, 200)
+    timers.set(clipId, { timer, done, resolve: resolve! })
+    return done
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1377,6 +1492,7 @@ function App() {
                       scope={scope}
                       onScopeChange={setScope}
                       onChange={applyParams}
+                      onReset={onResetCuts}
                     />
                   )}
                 </section>

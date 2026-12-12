@@ -191,8 +191,10 @@ export const ReelTranscript = memo(function ReelTranscript({
     const allWordsRemoved = words.every((t) => removedSet.has(pkey(t.segId, t.idx)))
     const allSilCut = sils.every((t) => t.cut)
     const restore = allWordsRemoved && allSilCut
-    for (const t of words)
-      restore ? removedSet.delete(pkey(t.segId, t.idx)) : removedSet.add(pkey(t.segId, t.idx))
+    for (const t of words) {
+      if (restore) removedSet.delete(pkey(t.segId, t.idx))
+      else removedSet.add(pkey(t.segId, t.idx))
+    }
     let cuts = clip.cuts
     for (const t of sils) {
       cuts = restore
@@ -223,8 +225,10 @@ export const ReelTranscript = memo(function ReelTranscript({
     )
     const existing = new Set(hiddenPairsOf(clip).map(([s, i]) => pkey(s, i)))
     const allHidden = toks.every((t) => existing.has(pkey(t.segId, t.idx)))
-    for (const t of toks)
-      allHidden ? existing.delete(pkey(t.segId, t.idx)) : existing.add(pkey(t.segId, t.idx))
+    for (const t of toks) {
+      if (allHidden) existing.delete(pkey(t.segId, t.idx))
+      else existing.add(pkey(t.segId, t.idx))
+    }
     onSetHiddenWords(clip.id, [...existing].map((k) => k.split(':').map(Number) as [number, number]))
   }
 
@@ -409,8 +413,10 @@ export const ReelTranscript = memo(function ReelTranscript({
         const tokens = tokensFor(clip)
         const wordPos = new Map<string, number>()
         const silPos = new Map<number, number>()
-        for (const t of tokens)
-          t.kind === 'word' ? wordPos.set(pkey(t.segId, t.idx), t.pos) : silPos.set(t.start, t.pos)
+        for (const t of tokens) {
+          if (t.kind === 'word') wordPos.set(pkey(t.segId, t.idx), t.pos)
+          else silPos.set(t.start, t.pos)
+        }
         const sils = silenceRows(clip)
         // a split half renders only the segments that own words in its window
         const segsInWindow = clip.segments.filter((seg) =>

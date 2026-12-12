@@ -54,6 +54,25 @@ export class EditHistory {
     }
   }
 
+  /** Record an edit whose write has not started yet: the entry goes on the stack
+   *  now, `perform` runs in the queue once the steps before it are done (for a
+   *  write that must see the server state those steps leave). */
+  recordQueued(entry: EditEntry, perform: () => unknown): Promise<void> {
+    this.record(entry)
+    return this.enqueue(perform)
+  }
+
+  /** Run `step` in the queue without recording anything (e.g. a further write
+   *  that belongs to the latest entry). */
+  run(step: () => unknown): Promise<void> {
+    return this.enqueue(step)
+  }
+
+  /** True when `entry` is the most recent edit (the next one ⌘Z would undo). */
+  isLatest(entry: EditEntry): boolean {
+    return this.done[this.done.length - 1] === entry
+  }
+
   /** Undo the most recent edit. The stacks move immediately (so repeated presses
    *  each take the next entry); the step itself runs after any queued ones.
    *  Resolves false when there was nothing to undo. */
@@ -112,9 +131,23 @@ export function historyAction(ev: {
   return null
 }
 
+// inputs that take no typed text: ⌘Z there is ours (e.g. right after moving a slider)
+const NON_TEXT_INPUTS = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'color',
+  'file',
+  'image',
+])
+
 /** True while focus is in a text field, where ⌘Z belongs to the field itself. */
 export function isTypingTarget(el: Element | null): boolean {
   if (!el) return false
   const h = el as HTMLElement
-  return h.tagName === 'INPUT' || h.tagName === 'TEXTAREA' || !!h.isContentEditable
+  if (h.tagName === 'INPUT') return !NON_TEXT_INPUTS.has((h as HTMLInputElement).type)
+  return h.tagName === 'TEXTAREA' || !!h.isContentEditable
 }
