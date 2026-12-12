@@ -12,6 +12,14 @@ app passes through to the child:
     KITCUT_STUB_OUTPUT   JSON to return as structured_output
     KITCUT_STUB_REMOVE   comma-separated words: return a removal for every
                          numbered word "[N]word" on stdin with that text
+    KITCUT_STUB_FIX      proofreading requests (schema with "corrections"):
+                         JSON list of {"match": "her kes", "text": "herkes",
+                         "kind": ..., "confidence": ...}; a correction for
+                         every run of numbered words reading `match`
+    KITCUT_STUB_UNCLEAR  comma-separated words reported as unclear
+    KITCUT_STUB_CANDIDATES  JSON list returned as glossary_candidates
+    KITCUT_STUB_FAIL_IF  a request whose stdin contains this text fails (exit 1),
+                         the others are answered: one part of a reel failing
     KITCUT_STUB_AUTH     JSON printed by `auth status`
     KITCUT_STUB_UNKNOWN_FLAGS  comma-separated flags this "version" does not
                          know: refused like the real option parser does
@@ -54,6 +62,12 @@ if rec:
         }) + "\n")
 
 
+fail_if = os.environ.get("KITCUT_STUB_FAIL_IF")
+if fail_if and fail_if in stdin:
+    sys.stderr.write("this part broke\n")
+    sys.exit(1)
+
+
 # like the real option parser: refuse before any request, first offender wins
 unknown = {f for f in os.environ.get("KITCUT_STUB_UNKNOWN_FLAGS", "").split(",") if f}
 bad_value = {f for f in os.environ.get("KITCUT_STUB_BAD_VALUE_FLAGS", "").split(",") if f}
@@ -81,6 +95,9 @@ def answer():
     out = os.environ.get("KITCUT_STUB_OUTPUT")
     if out:
         return json.loads(out)
+    schema = args[args.index("--json-schema") + 1] if "--json-schema" in args else ""
+    if '"corrections"' in schema:
+        return proofread_answer()
     targets = {t for t in os.environ.get("KITCUT_STUB_REMOVE", "").split(",") if t}
     removals = []
     for m in re.finditer(r"\[(\d+)\](\S+)", stdin):
@@ -89,6 +106,25 @@ def answer():
             removals.append({"start": i, "end": i, "kind": "retake",
                              "confidence": 0.9, "note": "stub"})
     return {"removals": removals}
+
+
+def proofread_answer():
+    numbered = [(int(m.group(1)), m.group(2)) for m in re.finditer(r"\[(\d+)\](\S+)", stdin)]
+    corrections = []
+    for rule in json.loads(os.environ.get("KITCUT_STUB_FIX") or "[]"):
+        want = rule["match"].split()
+        for k in range(len(numbered) - len(want) + 1):
+            run = numbered[k:k + len(want)]
+            if [t for _, t in run] == want and all(
+                run[j + 1][0] == run[j][0] + 1 for j in range(len(run) - 1)
+            ):
+                corrections.append({"start": run[0][0], "end": run[-1][0], "text": rule["text"],
+                                    "kind": rule.get("kind", "spelling"),
+                                    "confidence": rule.get("confidence", 0.9), "note": "stub"})
+    targets = {t for t in os.environ.get("KITCUT_STUB_UNCLEAR", "").split(",") if t}
+    unclear = [{"start": i, "end": i, "note": "stub"} for i, t in numbered if t in targets]
+    candidates = json.loads(os.environ.get("KITCUT_STUB_CANDIDATES") or "[]")
+    return {"corrections": corrections, "unclear": unclear, "glossary_candidates": candidates}
 
 
 if mode == "ok":

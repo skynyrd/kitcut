@@ -1102,6 +1102,11 @@ def reject_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
     return {"result": autoclean.load_result(reel_id), "autoclean": outcome}
 
 
+from .proofread_api import router as proofread_router  # noqa: E402 - proofreading + glossary
+
+app.include_router(proofread_router)
+
+
 class TranscribeRequest(BaseModel):
     model_size: str = DEFAULT_MODEL
     language: str | None = None  # None = auto-detect (tr/en)

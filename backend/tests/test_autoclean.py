@@ -260,6 +260,25 @@ class TestValidation:
         )
         assert [s["id"] for s in again] == [s["id"] for s in sugg]  # stable ids
 
+    def test_one_suggestion_per_id(self):
+        # a range across the clip boundary and a surer one of the same kind
+        # inside clip b leave the same words of clip b: listed once, the surer
+        a = Project(id="a", name="a", source_filename="s", duration=20,
+                    segments=[flow("bir iki üç dört", sid=3)])
+        b = Project(id="b", name="b", source_filename="s", duration=20,
+                    segments=[flow("üç dört beş altı", sid=7)])
+        t = autoclean.build_transcript([a, b])
+        merged = autoclean.merge_ranges([
+            autoclean.Range(2, 5, "retake", 0.6, "cross", "claude"),
+            autoclean.Range(4, 5, "retake", 0.9, "inside", "claude"),
+        ])
+        assert len(merged) == 2
+        sugg = autoclean.to_suggestions(merged, t)
+        assert [(s["clip_id"], s["words"], s["confidence"], s["note"]) for s in sugg] == [
+            ("a", [[3, 2], [3, 3]], 0.6, "cross"),
+            ("b", [[7, 0], [7, 1]], 0.9, "inside"),
+        ]
+
     def test_over_removal_counts_distinct_words(self):
         a = Project(id="a", name="a", source_filename="s", duration=20,
                     segments=[flow("bir iki üç dört beş")])
@@ -599,6 +618,92 @@ class TestReanalysis:
         res = autoclean.load_result("r1")["suggestions"]
         assert [(s["text"], s["status"]) for s in res] == [("ııı", "suggested")]
         assert ids["ben"] not in {s["id"] for s in res}
+
+
+class TestUnreadWords:
+    """Words Claude did not read in a run keep what Claude said about them."""
+
+    # global indices: clip a 0 Merhaba 1 tekrar 2 ııı 3 bugün 4 kamera | 5 anlatacağım
+    # 6 ben 7 ben 8 aldım; clip b 9 Sonra 10 tekrar 11 görüşürüz
+    CLAUDE = {"removals": [
+        {"start": i, "end": i, "kind": k, "confidence": 0.9, "note": "x"}
+        for i, k in [(1, "retake"), (2, "filler"), (4, "retake"), (10, "retake")]
+    ]}
+
+    def _first_run(self, monkeypatch):
+        _demo_reel()
+        monkeypatch.setenv("KITCUT_STUB_OUTPUT", json.dumps(self.CLAUDE))
+        autoclean.analyze_reel("r1", max_chunk_words=9)  # clip a, clip b: two parts
+        res = autoclean.load_result("r1")
+        assert res["parts"] == 2 and res["llm"]["chunks_ok"] == 2
+        ids = {(s["clip_id"], s["text"]): s["id"] for s in res["suggestions"]}
+        assert {k: s["source"] for k, s in zip(ids, res["suggestions"])} == {
+            ("r1_a", "tekrar"): "claude", ("r1_a", "ııı"): "claude+lexicon",
+            ("r1_a", "kamera"): "claude", ("r1_b", "tekrar"): "claude"}
+        autoclean.reject_suggestions("r1", [ids[("r1_b", "tekrar")], ids[("r1_a", "kamera")],
+                                            ids[("r1_a", "ııı")]])
+        return ids
+
+    def test_a_failed_run_keeps_claudes_suggestions_and_rejections(self, media, stub, monkeypatch):
+        ids = self._first_run(monkeypatch)
+        before = {s["id"]: s for s in autoclean.load_result("r1")["suggestions"]}
+        monkeypatch.setenv("KITCUT_STUB_MODE", "exit1")
+        monkeypatch.setattr(llm, "_status_cache", None)
+        summary = autoclean.analyze_reel("r1", max_chunk_words=9)
+        res = autoclean.load_result("r1")
+        assert res["engine"] == "lexicon" and any("not used" in w for w in res["warnings"])
+        got = {s["id"]: s for s in res["suggestions"]}
+        for key in [("r1_a", "tekrar"), ("r1_a", "kamera"), ("r1_b", "tekrar")]:
+            assert got[ids[key]] == before[ids[key]], key  # Claude's, kept as they were
+        # the lexicon ran again: its "ııı" has the same id and replaces the old
+        # one, still rejected; the weak "ben ben" is back as nobody checked it
+        iii = got[ids[("r1_a", "ııı")]]
+        assert (iii["source"], iii["status"]) == ("lexicon", "rejected")
+        assert sorted(s["text"] for s in res["suggestions"]) == [
+            "ben", "kamera", "tekrar", "tekrar", "ııı"]
+        assert summary["kept"] == 3 and len(got) == len(res["suggestions"])
+        # the next run (one step, auto-apply) still knows what was rejected
+        monkeypatch.setenv("KITCUT_STUB_MODE", "ok")
+        monkeypatch.setattr(llm, "_status_cache", None)
+        autoclean.make_work("r1", auto_apply=True, min_confidence=0.5)(
+            lambda v, m="": None, lambda: False)
+        status = {s["id"]: s["status"] for s in autoclean.load_result("r1")["suggestions"]}
+        assert status == {ids[("r1_a", "tekrar")]: "applied", ids[("r1_a", "ııı")]: "rejected",
+                          ids[("r1_a", "kamera")]: "rejected", ids[("r1_b", "tekrar")]: "rejected"}
+        assert _words("r1_b") == [False, False, False]
+        assert _words("r1_a") == [False, True, True, False, False, False]
+
+    def test_a_failed_part_keeps_only_its_own_words(self, media, stub, monkeypatch):
+        ids = self._first_run(monkeypatch)
+        p = storage.load_project("r1_a")
+        p.segments[0].words[5].removed = True  # "kamera" cut by hand: no longer numbered
+        storage.save_project(p)
+        # clip b's part fails; clip a is read again and Claude finds nothing there now
+        monkeypatch.setenv("KITCUT_STUB_FAIL_IF", "### Clip 2 of 2")
+        monkeypatch.setenv("KITCUT_STUB_OUTPUT", json.dumps({"removals": []}))
+        summary = autoclean.analyze_reel("r1", max_chunk_words=9)
+        res = autoclean.load_result("r1")
+        assert res["llm"]["chunks_failed"] == 1 and "1 of 2 parts failed" in res["warnings"][0]
+        got = {(s["clip_id"], s["text"]): (s["id"], s["status"], s["source"])
+               for s in res["suggestions"]}
+        assert got == {
+            ("r1_a", "ııı"): (ids[("r1_a", "ııı")], "rejected", "lexicon"),  # new, same id
+            ("r1_b", "tekrar"): (ids[("r1_b", "tekrar")], "rejected", "claude"),  # kept
+        }
+        assert summary["kept"] == 1
+
+    def test_a_lexicon_only_run_keeps_claudes_suggestions(self, media, stub, monkeypatch):
+        ids = self._first_run(monkeypatch)
+        autoclean.analyze_reel("r1", use_llm=False)
+        got = {(s["clip_id"], s["text"]): (s["id"], s["status"], s["source"])
+               for s in autoclean.load_result("r1")["suggestions"]}
+        assert got == {
+            ("r1_a", "tekrar"): (ids[("r1_a", "tekrar")], "suggested", "claude"),
+            ("r1_a", "ııı"): (ids[("r1_a", "ııı")], "rejected", "lexicon"),
+            ("r1_a", "kamera"): (ids[("r1_a", "kamera")], "rejected", "claude"),
+            ("r1_a", "ben"): (got[("r1_a", "ben")][0], "suggested", "lexicon"),
+            ("r1_b", "tekrar"): (ids[("r1_b", "tekrar")], "rejected", "claude"),
+        }
 
 
 # ---- endpoints ----------------------------------------------------------------------------------

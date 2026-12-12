@@ -15,10 +15,15 @@ Pipeline (`analyze_reel`):
      hits, split at clip boundaries and turned into suggestions that map back
      to (segment_id, word_index) pairs.
   5. The result is stored as a sidecar `media/reels/<reel_id>.autoclean.json`,
-     together with still-valid applied suggestions of the previous run.
+     together with still-valid applied suggestions of the previous run and,
+     for words Claude did not read this time (a failed part, Claude not
+     used), what Claude suggested or the user rejected there before.
      Nothing in the clips changes until `apply_suggestions`; each applied
      suggestion records the words it flipped, so `revert_suggestions` can undo
      exactly that.
+
+The transcript, chunking, model runner and sidecar helpers are shared with
+`proofread` and live in `reeltext`.
 """
 
 from __future__ import annotations
@@ -27,29 +32,43 @@ import hashlib
 import json
 import logging
 import re
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable
 
-from . import llm, storage
+from . import reeltext, storage
 from .models import Project, Word
+from .reeltext import (  # noqa: F401 - re-exported: autoclean.build_transcript etc.
+    CHUNK_TIMEOUT_S,
+    CONTEXT_WORDS,
+    MAX_CHUNK_WORDS,
+    PAUSE_S,
+    Cancelled,
+    Chunk,
+    ClipWords,
+    Piece,
+    ProgressFn,
+    Transcript,
+    WordEdit,
+    WordRef,
+    as_int,
+    build_transcript,
+    clip_word_refs,
+    fmt_pause,
+    make_chunks,
+    normalize,
+    plain_text,
+)
+from .reeltext import split_long as _split_long  # noqa: F401
 
 log = logging.getLogger("kitcut.autoclean")
 
-PAUSE_S = 0.3  # gaps at least this long are shown to the model as pauses
-MAX_CHUNK_WORDS = 2500  # live words per model request (split at clip boundaries)
-CONTEXT_WORDS = 60  # read-only words shown from each neighbouring chunk
 OVER_REMOVAL_FRACTION = 0.6  # flag suggestions that would remove more of a clip
 DEFAULT_MIN_CONFIDENCE = 0.7  # threshold for "apply all"
-CHUNK_TIMEOUT_S = 600
 KINDS = ("retake", "false_start", "filler")
 RESULT_VERSION = 1
-
-ProgressFn = Callable[[float, str], None]
 
 
 # ---- prompt ---------------------------------------------------------------------
@@ -114,75 +133,7 @@ SCHEMA: dict = {
 }
 
 
-# ---- transcript -------------------------------------------------------------------
-
-
-@dataclass
-class WordRef:
-    clip_pos: int  # position of the clip in the reel's running order
-    clip_id: str
-    seg_id: int
-    word_idx: int
-    text: str
-    start: float
-    end: float
-    removed: bool
-    gidx: int = -1  # global index among live words; -1 for removed words
-
-
-@dataclass
-class ClipWords:
-    pos: int
-    clip_id: str
-    words: list[WordRef]  # transcript order, removed words included
-
-    @property
-    def live(self) -> list[WordRef]:
-        return [w for w in self.words if not w.removed]
-
-
-@dataclass
-class Transcript:
-    clips: list[ClipWords]
-    live: list[WordRef]  # live[gidx] is the word with that global index
-    n_clips: int = 0  # clips in the reel (headers say "Clip k of n")
-
-
-def clip_word_refs(p: Project, pos: int) -> list[WordRef]:
-    """The clip's words in transcript order. Split clips keep the full source
-    transcript, so only words whose midpoint is inside the clip's window
-    belong to it (midpoint < src_out → left half, as merge does)."""
-    lo = p.src_in if p.src_in > 0 else float("-inf")
-    hi = p.src_out if p.src_out is not None else float("inf")
-    out: list[WordRef] = []
-    for seg in p.segments:
-        for i, w in enumerate(seg.words):
-            if not w.text.strip():
-                continue
-            mid = (w.start + w.end) / 2
-            if lo <= mid < hi:
-                out.append(
-                    WordRef(pos, p.id, seg.id, i, w.text, w.start, w.end, w.removed)
-                )
-    return out
-
-
-def build_transcript(clips: list[Project]) -> Transcript:
-    """`clips` in running order. Assigns global indices to live words."""
-    out: list[ClipWords] = []
-    live: list[WordRef] = []
-    for pos, p in enumerate(clips):
-        words = clip_word_refs(p, pos)
-        for w in words:
-            if not w.removed:
-                w.gidx = len(live)
-                live.append(w)
-        out.append(ClipWords(pos, p.id, words))
-    return Transcript(out, live, len(clips))
-
-
-def _fmt_pause(gap: float) -> str:
-    return f"(pause {gap:.1f}s)"
+# ---- transcript ----------------------------------------------------------------------------
 
 
 def numbered_lines(words: list[WordRef]) -> list[str]:
@@ -200,7 +151,7 @@ def numbered_lines(words: list[WordRef]) -> list[str]:
                 if cur:
                     lines.append(" ".join(cur))
                     cur = []
-                lines.append(_fmt_pause(gap))
+                lines.append(fmt_pause(gap))
                 in_cut = False
             elif w.seg_id != prev.seg_id and cur:
                 lines.append(" ".join(cur))
@@ -217,108 +168,6 @@ def numbered_lines(words: list[WordRef]) -> list[str]:
     if cur:
         lines.append(" ".join(cur))
     return lines
-
-
-def plain_text(words: list[WordRef]) -> str:
-    """Read-only rendering: live words only, inline pause markers, no indices."""
-    parts: list[str] = []
-    prev: WordRef | None = None
-    for w in words:
-        if prev is not None and w.start - prev.end >= PAUSE_S:
-            parts.append(_fmt_pause(w.start - prev.end))
-        parts.append(w.text.strip())
-        prev = w
-    return " ".join(parts)
-
-
-# ---- chunking ---------------------------------------------------------------------
-
-
-@dataclass
-class Piece:
-    clip_pos: int
-    words: list[WordRef]  # removed words included
-    continued: bool = False  # a later piece of a clip too long for one chunk
-
-    @property
-    def live(self) -> list[WordRef]:
-        return [w for w in self.words if not w.removed]
-
-
-@dataclass
-class Chunk:
-    pieces: list[Piece]
-    before: list[WordRef] = field(default_factory=list)  # read-only context
-    after: list[WordRef] = field(default_factory=list)  # read-only context
-    lo: int = 0  # editable global index range, inclusive
-    hi: int = -1
-
-    @property
-    def n_live(self) -> int:
-        return self.hi - self.lo + 1
-
-
-def _split_long(words: list[WordRef], max_words: int) -> list[list[WordRef]]:
-    """Split one over-long clip into pieces of ≤ max_words live words, cutting
-    at the longest gap within the last 30% of each piece."""
-    if sum(1 for w in words if not w.removed) <= max_words:
-        return [words]
-    pieces: list[list[WordRef]] = []
-    cur: list[WordRef] = []
-    n = 0
-    for w in words:
-        cur.append(w)
-        n += not w.removed
-        if n >= max_words:
-            first = max(1, int(len(cur) * 0.7))
-            best_i, best_gap = len(cur), float("-inf")
-            for i in range(first, len(cur)):
-                gap = cur[i].start - cur[i - 1].end
-                if gap > best_gap:
-                    best_i, best_gap = i, gap
-            pieces.append(cur[:best_i])
-            cur = cur[best_i:]
-            n = sum(1 for x in cur if not x.removed)
-    if cur:
-        pieces.append(cur)
-    return [p for p in pieces if p]
-
-
-def make_chunks(
-    t: Transcript, max_words: int = MAX_CHUNK_WORDS, context_words: int = CONTEXT_WORDS
-) -> list[Chunk]:
-    """Group clips (in order) into chunks of ≤ max_words live words, splitting
-    only at clip boundaries (a single over-long clip is split at a pause).
-    Each chunk gets the end of the previous chunk and the start of the next
-    one as read-only context, so retakes across a chunk boundary are visible."""
-    pieces: list[Piece] = []
-    for c in t.clips:
-        if not c.live:
-            continue
-        for j, ws in enumerate(_split_long(c.words, max_words)):
-            if any(not w.removed for w in ws):
-                pieces.append(Piece(c.pos, ws, continued=j > 0))
-
-    groups: list[list[Piece]] = []
-    cur: list[Piece] = []
-    n = 0
-    for pc in pieces:
-        k = len(pc.live)
-        if cur and n + k > max_words:
-            groups.append(cur)
-            cur, n = [], 0
-        cur.append(pc)
-        n += k
-    if cur:
-        groups.append(cur)
-
-    chunks: list[Chunk] = []
-    for i, g in enumerate(groups):
-        live = [w for pc in g for w in pc.live]
-        before = groups[i - 1][-1].live[-context_words:] if i > 0 else []
-        after = groups[i + 1][0].live[:context_words] if i + 1 < len(groups) else []
-        chunks.append(Chunk(g, before, after, live[0].gidx, live[-1].gidx))
-    return chunks
 
 
 def render_chunk(ch: Chunk, n_clips: int) -> str:
@@ -365,16 +214,6 @@ def validate_removals(data: Any, lo: int, hi: int) -> tuple[list[Range], list[st
         return [], ["answer had no 'removals' list"]
     ok: list[Range] = []
     bad: list[str] = []
-
-    def as_int(v: Any) -> int | None:
-        if isinstance(v, bool):
-            return None
-        if isinstance(v, int):
-            return v
-        if isinstance(v, float) and v.is_integer():
-            return int(v)
-        return None
-
     for item in data["removals"]:
         if not isinstance(item, dict):
             bad.append("non-object item")
@@ -456,9 +295,7 @@ def merge_ranges(ranges: list[Range]) -> list[Range]:
 
 # ---- deterministic pre-pass ---------------------------------------------------------
 
-_TR_UPPER = str.maketrans({"I": "ı", "İ": "i"})
 _SENTENCE_END = re.compile(r"[.!?…:;]\W*$")
-_EDGE_PUNCT = re.compile(r"^[\W_]+|[\W_]+$")
 
 # (pattern on the normalised token, confidence, strong). "strong" hits stay
 # even when the model did not confirm them.
@@ -495,14 +332,6 @@ _STUTTER_PRONE = {
     "da", "ki", "için", "gibi", "ne", "şimdi", "the", "a", "an", "i", "and", "to",
     "of", "in", "it", "we", "you", "this", "my",
 }
-
-
-def normalize(text: str) -> str:
-    """Lower-case and strip edge punctuation. Turkish casing (I→ı, İ→i) unless
-    the token is plain ASCII (so the English "I" or roman "II" stay i/ii)."""
-    t = text.strip()
-    t = t.lower() if t.isascii() else t.translate(_TR_UPPER).lower()
-    return _EDGE_PUNCT.sub("", t)
 
 
 def filler_hit(text: str) -> tuple[float, bool] | None:
@@ -563,10 +392,6 @@ def _suggestion_id(clip_id: str, kind: str, refs: list[list[int]]) -> str:
     return "ac_" + hashlib.sha1(raw.encode()).hexdigest()[:12]
 
 
-def _join(words: list[WordRef]) -> str:
-    return " ".join(w.text.strip() for w in words)
-
-
 def to_suggestions(ranges: list[Range], t: Transcript, context: int = 6) -> list[dict]:
     """Split each range at clip boundaries and map it back to
     (segment_id, word_index) pairs, with a little surrounding text."""
@@ -593,9 +418,9 @@ def to_suggestions(ranges: list[Range], t: Transcript, context: int = 6) -> list
                     "confidence": round(r.confidence, 2),
                     "note": r.note,
                     "source": r.source,
-                    "text": _join(grp),
-                    "before": _join(live[max(0, first - context) : first]),
-                    "after": _join(live[last + 1 : last + 1 + context]),
+                    "text": reeltext.join_words(grp),
+                    "before": reeltext.join_words(live[max(0, first - context) : first]),
+                    "after": reeltext.join_words(live[last + 1 : last + 1 + context]),
                     "start": round(grp[0].start, 3),
                     "end": round(grp[-1].end, 3),
                     "status": "suggested",
@@ -603,7 +428,14 @@ def to_suggestions(ranges: list[Range], t: Transcript, context: int = 6) -> list
                     "flag_reason": None,
                 }
             )
-    return out
+    # Two ranges can leave the same words of a clip (one across a clip
+    # boundary, a surer one of the same kind inside it): one suggestion per
+    # id, the surer one wins.
+    best: dict[str, dict] = {}
+    for s in out:
+        if s["id"] not in best or s["confidence"] > best[s["id"]]["confidence"]:
+            best[s["id"]] = s
+    return list(best.values())
 
 
 def flag_over_removal(
@@ -642,24 +474,16 @@ def flag_over_removal(
 
 # ---- persistence ------------------------------------------------------------------------
 
-_LOCK = threading.RLock()
+_LOCK = reeltext.LOCK  # shared with proofread
 
 
 def result_path(reel_id: str) -> Path:
-    """Sidecar next to the reel JSON. It deliberately has no top-level "name"
-    key, so `storage.list_reels` can never mistake it for a reel; `delete_reel`
-    removes it with the reel (`<reel_id>.*`)."""
-    return storage.reel_json_path(reel_id).with_name(f"{reel_id}.autoclean.json")
+    """`media/reels/<reel_id>.autoclean.json` (see `reeltext.sidecar_path`)."""
+    return reeltext.sidecar_path(reel_id, "autoclean")
 
 
 def load_result(reel_id: str) -> dict | None:
-    path = result_path(reel_id)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text())
-    except Exception:  # noqa: BLE001 - unreadable sidecar = no result
-        return None
+    data = reeltext.read_json(result_path(reel_id))
     if not isinstance(data, dict):
         return None
     data["counts"] = status_counts(data)
@@ -682,26 +506,12 @@ def status_counts(result: dict) -> dict:
 
 def save_result(reel_id: str, result: dict) -> None:
     result.pop("name", None)
+    result.pop("id", None)
     result["counts"] = status_counts(result)
-    path = result_path(reel_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(result, ensure_ascii=False, indent=1))
-    tmp.replace(path)
+    reeltext.write_json_atomic(result_path(reel_id), result)
 
 
 # ---- analysis ----------------------------------------------------------------------------
-
-
-class Cancelled(RuntimeError):
-    pass
-
-
-def _load_clips(reel_id: str) -> list[Project]:
-    reel = storage.load_reel(reel_id)
-    if reel is None:
-        raise ValueError(f"reel {reel_id} not found")
-    return [p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None]
 
 
 def _run_model(
@@ -710,89 +520,23 @@ def _run_model(
     progress: ProgressFn,
     cancelled: Callable[[], bool],
 ) -> tuple[list[Range], set[int], dict]:
-    """Send chunks to Claude (≤ llm.MAX_CONCURRENT at once). Returns the
-    validated ranges, the indices of the chunks that succeeded, and a report."""
-    info: dict[str, Any] = {
-        "used": False,
-        "error": None,
-        "chunks": len(chunks),
-        "chunks_ok": 0,
-        "chunks_failed": 0,
-        "errors": [],
-        "rejected_items": [],
-        "usage": {"input_tokens": 0, "output_tokens": 0,
-                  "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-        "cost_usd_estimate": 0.0,
-        "duration_s": 0.0,
-        "models": [],
-        "model_fallback": False,
-    }
-    stop = threading.Event()
-
-    def halted() -> bool:
-        return stop.is_set() or cancelled()
-
-    def one(i: int, ch: Chunk) -> tuple[llm.LLMResult, list[Range], list[str]]:
-        if halted():
-            raise llm.LLMCancelled("skipped")
-        res = llm.run_json(
+    """Send chunks to Claude. Returns the validated ranges, the indices of the
+    chunks that succeeded, and a report."""
+    payloads, info = reeltext.run_chunks(
+        chunks,
+        request=lambda i, ch: (
             TASK_PROMPT.format(part=i + 1, parts=len(chunks), lo=ch.lo, hi=ch.hi),
-            SCHEMA,
-            system=SYSTEM_PROMPT,
-            input_text=render_chunk(ch, t.n_clips),
-            timeout_s=CHUNK_TIMEOUT_S,
-            is_cancelled=halted,
-        )
-        ranges, bad = validate_removals(res.data, ch.lo, ch.hi)
-        return res, ranges, bad
-
-    ranges: list[Range] = []
-    ok: set[int] = set()
-    models: set[str] = set()
-    done = 0
-    progress(0.1, f"asking Claude (0/{len(chunks)} parts)")
-    with ThreadPoolExecutor(max_workers=llm.MAX_CONCURRENT) as pool:
-        futs = {pool.submit(one, i, ch): i for i, ch in enumerate(chunks)}
-        for fut in as_completed(futs):
-            i = futs[fut]
-            try:
-                res, rs, bad = fut.result()
-            except llm.LLMCancelled:
-                pass
-            except llm.LLMUnavailable as exc:
-                stop.set()
-                info["error"] = str(exc)
-            except llm.LLMFailed as exc:
-                info["chunks_failed"] += 1
-                info["errors"].append(f"part {i + 1}: {exc}")
-            except Exception as exc:  # noqa: BLE001 - one bad part must not sink the rest
-                info["chunks_failed"] += 1
-                info["errors"].append(f"part {i + 1}: {exc}")
-            else:
-                ok.add(i)
-                ranges.extend(rs)
-                info["rejected_items"].extend(f"part {i + 1}: {b}" for b in bad)
-                for k in info["usage"]:
-                    v = res.usage.get(k)
-                    if isinstance(v, (int, float)):
-                        info["usage"][k] += v
-                if res.cost_usd is not None:
-                    info["cost_usd_estimate"] += res.cost_usd
-                info["duration_s"] += res.duration_s
-                models.update(res.models)
-                info["model_fallback"] |= res.model_fallback
-            done += 1
-            progress(0.1 + 0.85 * done / len(chunks), f"asking Claude ({done}/{len(chunks)} parts)")
-    if cancelled():
-        raise Cancelled("autoclean cancelled")
-    info["chunks_ok"] = len(ok)
-    info["used"] = bool(ok)
-    info["models"] = sorted(models)
-    info["cost_usd_estimate"] = round(info["cost_usd_estimate"], 4)
-    info["duration_s"] = round(info["duration_s"], 1)
-    if not ok and info["error"] is None and info["errors"]:
-        info["error"] = info["errors"][0]
-    return ranges, ok, info
+            render_chunk(ch, t.n_clips),
+        ),
+        system=SYSTEM_PROMPT,
+        schema=SCHEMA,
+        validate=lambda data, ch: validate_removals(data, ch.lo, ch.hi),
+        progress=progress,
+        cancelled=cancelled,
+        name="autoclean",
+    )
+    ranges = [r for i in sorted(payloads) for r in payloads[i]]
+    return ranges, set(payloads), info
 
 
 def analyze_reel(
@@ -814,7 +558,8 @@ def analyze_reel(
 
     check()
     progress(0.02, "reading transcripts")
-    clips = _load_clips(reel_id)
+    clips = reeltext.load_clips(reel_id)
+    shapes = {p.id: reeltext.clip_shape(p) for p in clips}
     t = build_transcript(clips)
     lex = lexicon_pass(t)
     check()
@@ -822,6 +567,7 @@ def analyze_reel(
     model_ranges: list[Range] = []
     llm_info: dict[str, Any] = {"used": False, "error": None, "skipped": not use_llm}
     chunks: list[Chunk] = []
+    ok_chunks: set[int] = set()
     if use_llm and t.live:
         chunks = make_chunks(t, max_words=max_chunk_words)
         model_ranges, ok_chunks, llm_info = _run_model(chunks, t, progress, cancelled)
@@ -855,7 +601,8 @@ def analyze_reel(
     elif llm_info.get("chunks_failed"):
         warnings.append(
             f"{llm_info['chunks_failed']} of {llm_info['chunks']} parts failed; "
-            "those parts only got the filler/repeat check."
+            "those parts only got the filler/repeat check (what Claude found there "
+            "before is kept)."
         )
     for cs in clip_stats:
         if cs["flagged"]:
@@ -881,22 +628,61 @@ def analyze_reel(
     check()
     with _LOCK:
         previous = load_result(reel_id) or {}
+        # a clip whose words were split or joined (proofread) during the
+        # analysis has shifted refs: its new suggestions would hit wrong words
+        now = reeltext.load_clips(reel_id)
+        changed = {p.id for p in now if p.id in shapes and reeltext.clip_shape(p) != shapes[p.id]}
+        if changed:
+            suggestions = [s for s in suggestions if s["clip_id"] not in changed]
+            warnings.append(
+                f"{len(changed)} clip(s) changed during the analysis and were skipped; "
+                "run it again."
+            )
+        order = {p.id: i for i, p in enumerate(now)}
+        # Words Claude did not read in this run (a failed part, no Claude at
+        # all, a clip that changed meanwhile) keep what Claude said about them
+        # before, rejections included; the lexicon pass ran either way, and
+        # where it found the same suggestion the new one is listed instead.
+        unread = (reeltext.unread_words(t, chunks, ok_chunks) if chunks
+                  else reeltext.word_keys(t))
+        numbered = reeltext.word_keys(build_transcript(now))
+        new_keys = {s["id"] for s in suggestions}
+        kept = [
+            s for s in previous.get("suggestions", [])
+            if s.get("status") in ("suggested", "rejected")
+            and "claude" in str(s.get("source", "")).split("+")
+            and reeltext.about_unread(s, unread, changed, numbered)
+            and _suggestion_id(s["clip_id"], s["kind"], s["words"]) not in new_keys
+        ]
+        for s in kept:
+            s["clip_index"] = order[s["clip_id"]]
+        # matched on the words as they are now: proofreading may have moved
+        # their refs since (ids are given once and never change)
         rejected = {
-            s.get("id") for s in previous.get("suggestions", []) if s.get("status") == "rejected"
+            _suggestion_id(s["clip_id"], s["kind"], s["words"]): s["id"]
+            for s in previous.get("suggestions", [])
+            if s.get("status") == "rejected" and s.get("clip_id") and s.get("words")
         }
         for s in suggestions:
             if s["id"] in rejected:
-                s["status"] = "rejected"
-        carried = _carry_applied(previous, clips)
-        carried_ids = {s["id"] for s in carried}
+                s["id"], s["status"] = rejected[s["id"]], "rejected"
+        carried = _carry_applied(previous, now)
+        # an old id whose refs have moved since: a new suggestion never takes it
+        rejected_again = [s for s in suggestions if s["status"] == "rejected"]
+        reeltext.unique_ids(
+            [s for s in suggestions if s["status"] != "rejected"],
+            {s["id"] for s in carried + kept + rejected_again},
+            lambda s: _suggestion_id(s["id"], s["kind"], s["words"]),
+        )
         result["suggestions"] = sorted(
-            carried + [s for s in suggestions if s["id"] not in carried_ids],
+            carried + kept + suggestions,
             key=lambda s: (s["clip_index"], s["start"], -s["end"]),
         )
         save_result(reel_id, result)
     progress(1.0, f"{len(suggestions)} suggestions")
     return {
         "suggestions": len(suggestions),
+        "kept": len(kept),
         "applied_before": len(carried),
         "engine": result["engine"],
         "warnings": warnings,
@@ -954,7 +740,10 @@ _STALE = "transcript changed since the analysis"
 
 def _resolve_words(project: Project, s: dict) -> list[Word] | None:
     """The suggestion's words in the clip, or None when any of them no longer
-    exists or no longer has the text it had at analysis time."""
+    exists or no longer reads as the word it was at analysis time. Texts are
+    compared after `normalize` (case and edge punctuation ignored): a comma or
+    a capital letter added by proofreading or by hand is still the same word,
+    and removing it is still right."""
     segs = {seg.id: seg for seg in project.segments}
     texts = s.get("word_texts") or [None] * len(s["words"])
     out: list[Word] = []
@@ -962,10 +751,38 @@ def _resolve_words(project: Project, s: dict) -> list[Word] | None:
         seg = segs.get(seg_id)
         if seg is None or not (0 <= wi < len(seg.words)):
             return None
-        if txt is not None and seg.words[wi].text != txt:
+        if txt is not None and normalize(seg.words[wi].text) != normalize(txt):
             return None
         out.append(seg.words[wi])
     return out if len(out) == len(s["words"]) else None
+
+
+# ---- following text corrections (proofread) --------------------------------------------------
+
+_REF_KEYS = ("words", "changed_words")
+
+
+def blocks_edit(result: dict | None, edit: WordEdit) -> bool:
+    """True when changing the number of words in `edit` would leave a stored
+    suggestion covering only part of them (proofread then refuses the split
+    or join: the suggestion could no longer say which part it meant)."""
+    if not result or edit.delta == 0:
+        return False
+    return reeltext.covers_part(result.get("suggestions", []), edit, _REF_KEYS)
+
+
+def follow_edit(result: dict | None, edit: WordEdit) -> bool:
+    """Keep the stored suggestions on the same words after proofread changed
+    word texts or split/joined words (see `reeltext.follow_edit`): refs move
+    with the words and word_texts take the new texts (so the stale check
+    stays meaningful after a spelling fix). Ids do not change. Returns True
+    when anything changed."""
+    if not result:
+        return False
+    changed = reeltext.follow_edit(result.get("suggestions", []), edit, keys=_REF_KEYS)
+    for s in changed:
+        s["text"] = " ".join((t or "").strip() for t in s.get("word_texts") or [])
+    return bool(changed)
 
 
 def _select(suggestions: list[dict], ids: list[str] | str, min_confidence: float) -> tuple[list[dict], list[str]]:
