@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
@@ -115,6 +116,47 @@ def _timecode_frames(tc: str, nominal_fps: int) -> tuple[int, bool]:
     return naive, drop
 
 
+@dataclass(frozen=True)
+class ClipGrid:
+    """How Final Cut sees one clip's frames.
+
+    fd:       one source frame in seconds, (num, den)
+    t0:       the start timecode as a frame index on that grid (0 without one);
+              Final Cut places the media there, so in points are t0 + frame
+    tcfmt:    "DF" or "NDF"
+    n_frames: the true number of video frames (the asset's duration)
+    """
+
+    fd: tuple[int, int]
+    t0: int
+    tcfmt: str
+    n_frames: int
+
+
+def clip_grid(project: Project, source_path: Path) -> ClipGrid:
+    """The one place that decides a clip's frame grid, used by every export.
+
+    Anchors to the source's start timecode: Final Cut places the media there,
+    so clip in/out points must be timecode-relative, not 0-based. Drop-frame
+    timecode only exists for 29.97/59.94; DJI &c. report a slightly off fps
+    (e.g. 29.939) that would otherwise format as 30 NDF and make Final Cut
+    reject tcFormat="DF", so a DF timecode selects the true 29.97/59.94 grid.
+    The frame count is the video stream's own: the container duration can be
+    longer (audio padding), which over-declares frames and makes Final Cut
+    reject edits that reach past the last real frame ("no respective media")."""
+    fps = project.fps or 25.0
+    fd = _frame_duration(fps)
+    tc, nb_frames = _probe_meta(project, source_path)
+    if tc:
+        t0, drop = _timecode_frames(tc, max(1, round(fps)))
+    else:
+        t0, drop = 0, False
+    if drop:
+        fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
+    n_frames = nb_frames or int((project.duration or 0.0) * fd[1] / fd[0])
+    return ClipGrid(fd=fd, t0=t0, tcfmt="DF" if drop else "NDF", n_frames=n_frames)
+
+
 # Subtitle wrapping: a single Basic Title line runs off-screen past ~60 chars at
 # fontSize 60 in the 1080-based title coordinate space. Longer lines are broken at
 # word boundaries into balanced lines, and the title is nudged up one line height
@@ -205,30 +247,13 @@ def _subtitle_piece(
 def build_fcpxml(
     project: Project, source_path: Path, subtitle_mode: str = "title"
 ) -> str:
-    fps = project.fps or 25.0
-    fd = _frame_duration(fps)
     width = project.width or 1920
     height = project.height or 1080
-    duration = project.duration or 0.0
     audio_rate = project.audio_rate or 48000
 
-    # Anchor to the source's start timecode — Final Cut places the media there,
-    # so clip in/out points must be timecode-relative, not 0-based.
-    tc, nb_frames = _probe_meta(project, source_path)
-    if tc:
-        t0, drop = _timecode_frames(tc, max(1, round(fps)))
-    else:
-        t0, drop = 0, False
-    # Drop-frame timecode only exists for 29.97/59.94. DJI &c. report a slightly
-    # off fps (e.g. 29.939) that would otherwise format as 30 NDF and make FCP
-    # reject tcFormat="DF". Trust the timecode and use the true DF frame rate.
-    if drop:
-        fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
-    tcfmt = "DF" if drop else "NDF"
-    # Use the video stream's true frame count — the container duration can be
-    # longer (audio padding), which over-declares frames and makes FCP reject
-    # edits that reach past the last real frame ("no respective media").
-    asset_dur_frames = nb_frames or int(duration * fd[1] / fd[0])
+    # timecode anchor, drop-frame grid and true frame count: see clip_grid
+    grid = clip_grid(project, source_path)
+    fd, t0, tcfmt, asset_dur_frames = grid.fd, grid.t0, grid.tcfmt, grid.n_frames
 
     kept = cutlib.project_kept(project)
     if not kept:
@@ -348,15 +373,16 @@ def _render_transition(off_frames: int, seq_fd: tuple[int, int]) -> str:
 
 
 def _render_sfx_child(
-    rec: dict, half: int, seq_fd: tuple[int, int], dur_str: str
+    rec: dict, half: int, seq_fd: tuple[int, int], dur_str: str, lane: int = -1
 ) -> str:
-    """Connected swipe sound on lane -1, nested in the preceding clip and anchored
-    at the transition's first frame (= 3 frames before that clip's out-point)."""
+    """Connected swipe sound (lane -1 unless that lane is taken), nested in the
+    preceding clip and anchored at the transition's first frame (= 3 frames
+    before that clip's out-point)."""
     sd = _frame_s(seq_fd)
     parent_start = (rec["t0"] + rec["in_frames"]) * _frame_s(rec["fd"])  # local time
     off_frames = _nearest((parent_start + (rec["len_frames"] - half) * sd) / sd)
     return (
-        f'            <asset-clip ref="rSfx" lane="-1" offset="{_tf(off_frames, seq_fd)}" '
+        f'            <asset-clip ref="rSfx" lane="{lane}" offset="{_tf(off_frames, seq_fd)}" '
         f'name="Air Swipe 05" duration="{dur_str}" format="rSfxF" audioRole="dialogue"/>'
     )
 
@@ -410,25 +436,13 @@ def build_reel_fcpxml(
     clips_meta: list[dict] = []
 
     for idx, (clip, src) in enumerate(clips):
-        fps = clip.fps or 25.0
-        fd = _frame_duration(fps)
-        duration = clip.duration or 0.0
         width = clip.width or 1920
         height = clip.height or 1080
         audio_rate = clip.audio_rate or 48000
         lang = clip.language or "en"
 
-        tc, nb_frames = _probe_meta(clip, src)
-        if tc:
-            t0, drop = _timecode_frames(tc, max(1, round(fps)))
-        else:
-            t0, drop = 0, False
-        if drop:  # see build_fcpxml: DF formats must use the true 29.97/59.94 rate
-            fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
-        tcfmt = "DF" if drop else "NDF"
-        asset_dur_frames = nb_frames or int(
-            duration * fd[1] / fd[0]
-        )  # true video frames; see build_fcpxml
+        grid = clip_grid(clip, src)  # timecode anchor, DF grid, true frame count
+        fd, t0, tcfmt, asset_dur_frames = grid.fd, grid.t0, grid.tcfmt, grid.n_frames
         if idx == 0:
             seq_tcfmt = tcfmt
 
