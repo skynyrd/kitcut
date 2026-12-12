@@ -156,7 +156,8 @@ def test_the_kinds_of_cuts_covered():
             modes |= {sides["left"]["mode"], sides["right"]["mode"]}
             if m.patches:
                 flags.add("patched")
-    assert {"room_tone", "patched", "breath_close", "tight", "level_jump"} <= flags
+    # (no level_jump: these talks have no step in the voice's level, and the flag places nothing)
+    assert {"room_tone", "patched", "breath_close", "tight"} <= flags
     assert {"pause", "close", "tight"} <= modes
 
 

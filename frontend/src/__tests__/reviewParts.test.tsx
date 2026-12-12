@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { CutList } from '../review/CutList'
 import { CutFixer } from '../review/CutFixer'
 import { ExportPanel } from '../review/ExportPanel'
@@ -280,6 +280,34 @@ describe('fixing a cut', () => {
     expect(screen.getByText('The planner treats it as a pause between two sentences.')).toBeInTheDocument()
     expect(screen.getByText('How sure it is: 42%.')).toBeInTheDocument()
     expect(calls[0].url).toBe('/api/reels/r1/plan/seams/explain?key=d6%3A100-200')
+    // no step in the voice was marked: nothing is said about its level
+    expect(screen.queryByText(/The voice is about/)).not.toBeInTheDocument()
+  })
+
+  it('says which way and how much the voice steps at a cut marked for it', async () => {
+    const answer = (level: object, parts: object) =>
+      stubFetch((url) => (url.includes('/plan/seams/explain') ? json({ key: 'd6:100-200', kind: 'pause', score: 0.7, score_parts: parts, level }) : undefined))
+    const open = () => {
+      const details = screen.getByText('Why is the cut here?').closest('details')!
+      details.open = true
+      fireEvent(details, new Event('toggle'))
+    }
+    answer({ before: -27.6, after: -18.2, speech_s: [1.4, 1.1] }, { level_jump: 0.83 })
+    fixer(NO_ADJUST)
+    open()
+    expect(await screen.findByText('The voice is about 9 dB louder after the cut than before it.')).toBeInTheDocument()
+    cleanup()
+    answer({ before: -20, after: -32.4, speech_s: [1.4, 1.1] }, { level_jump: 0.68 })
+    fixer(NO_ADJUST)
+    open()
+    expect(await screen.findByText('The voice is about 12 dB softer after the cut than before it.')).toBeInTheDocument()
+    cleanup()
+    // measured, but no step marked (and a side with too little speech): nothing said
+    answer({ before: -27.6, after: null, speech_s: [1.4, null] }, {})
+    fixer(NO_ADJUST)
+    open()
+    expect(await screen.findByText('How sure it is: 70%.')).toBeInTheDocument()
+    expect(screen.queryByText(/The voice is about/)).not.toBeInTheDocument()
   })
 })
 

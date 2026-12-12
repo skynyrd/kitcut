@@ -216,6 +216,8 @@ export interface SeamExplain {
   breaths?: [number, number, number][]
   score?: number
   score_parts?: Record<string, number>
+  /** The voice's level (dB) in the sound kept before and after the cut; null: too little speech there to say. */
+  level?: { before: number | null; after: number | null }
   chosen?: { pause?: number; xfade?: number }
   targets?: Record<string, { target_s: number; source: string; n_gaps: number }>
   pause_by_hand?: {

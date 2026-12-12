@@ -179,8 +179,10 @@ def test_breath_stuck_to_a_word_stays_with_it(room):
     """An inhale running into the word: no cut between them (it would land in
     the breath and take the word's start hidden under it); the breath is kept
     and flagged where the planner tells it from the word, or kept as the
-    word's start where it cannot. A seam told to remove its breath cuts at the
-    transition all the same."""
+    word's start where it cannot. A seam told to remove its breath keeps the
+    pause and the cut as they are, with room tone in place of the breath's
+    sound (but for what of it lies inside the word); without room tone it cuts
+    at the transition, and says so where that leaves the pause short."""
     n_kept = 0
     for seed in SEEDS:
         tk, f = scene(seed, room, "stuck")
@@ -202,10 +204,20 @@ def test_breath_stuck_to_a_word_stays_with_it(room):
                 continue
             n_kept += 1
             R = pl.segments[m.left + 1]
-            adj = plan(tk, f, p, adjust={m.key: P.SeamAdjust(breaths="remove")})
+            w = min((w for w in tk.words if w.a0 >= R.src_start - 0.1), key=lambda w: w.a0)
+            ev = min((e for e in tk.breaths if not e.meta.get("exhale")), key=lambda e: abs(e.end - w.a0))
+            remove = {m.key: P.SeamAdjust(breaths="remove")}
+            adj = plan(tk, f, p, adjust=remove)
             m1 = next(x for x in adj.seams if x.key == m.key)
-            assert "breath_kept" not in m1.flags and "adjusted" in m1.flags
-            assert adj.segments[m.left + 1].a_in > R.a_in + 0.1
+            assert "breath_kept" not in m1.flags and {"adjusted", "room_tone"} <= set(m1.flags)
+            assert (m1.pause, m1.removed_s) == (m.pause, m.removed_s)
+            assert heard(tk, adj, ev) <= tk.audible(ev, 3.0)[1] - w.a0 + 0.006, (seed, m.key)
+            same_elsewhere(pl, adj, m)
+            off = plan(tk, f, p, P.PlanParams(room_tone=False), adjust=remove)
+            m0 = next(x for x in off.seams if x.key == m.key)
+            assert "breath_kept" not in m0.flags and "adjusted" in m0.flags
+            assert off.segments[m.left + 1].a_in > R.a_in + 0.1
+            assert m0.pause >= 0.5 * m0.target_pause or "short_pause" in m0.flags
     assert n_kept >= 2
 
 
@@ -281,3 +293,67 @@ def test_a_seam_told_to_remove_its_inhale_does_in_keep_mode(room):
         assert heard(tk, adj, next(ev for ev in tk.breaths if tk.audible(ev, 3.0) == sp)) <= 0.003
         same_elsewhere(pl, adj, m)
         whole(audit_plan(tk, p, adj.segments, adj.seams, set()))
+
+
+def test_keep_never_shortens_the_pause_nor_removes_more():
+    """Every cut of a few talks (words removed; breaths and clicks in the
+    pauses, room tone in place of some; breaths right next to and stuck to the
+    words), told to keep its breaths one cut at a time in a reel that removes
+    them: its pause is never shorter and no more is removed than without the
+    choice, but for the frame grid: keeping an inhale can move pause time from
+    one side of the cut to the other, and the two sides round to the frame
+    differently (at most one frame)."""
+    from tests.test_engine_planner import removals, scene as talk
+
+    sq = P.frame_s(FD30)
+    cases = [(talk(seed, -55.0), removals(talk(seed, -55.0)[0], seed)) for seed in range(4)]
+    cases += [(scene(seed, -50.0, kind), set()) for seed in SEEDS for kind in ("close", "stuck")]
+    n = 0
+    for (tk, f), rem in cases:
+        p = project(tk, 0, rem)
+        base = plan(tk, f, p)
+        for m in base.seams:
+            n += 1
+            m1 = next(x for x in plan(tk, f, p, adjust={m.key: P.SeamAdjust(breaths="keep")}).seams
+                      if x.key == m.key)
+            assert m1.pause >= m.pause - sq - 1e-6, (m.key, m.pause, m1.pause, m.flags, m1.flags)
+            assert m1.removed_s <= m.removed_s + sq + 1e-6, (m.key, m.removed_s, m1.removed_s)
+    assert n >= 60
+
+
+def test_remove_after_a_part_without_words_keeps_a_natural_pause():
+    """The voice detector took a stretch of a pause for speech (no words there),
+    and the inhale after it runs into the next word (kept with it): told to
+    remove that breath, the seam keeps its pause and cut, room tone in place of
+    the breath's sound, and removes no more than before (it used to cut at the
+    transition and lose the breath's time: next to a part without words the
+    pause is not judged, so nothing said so)."""
+    from app import cuts as cutlib
+    from app.models import CutParams
+
+    n = 0
+    for room in (-65.0, -55.0):
+        tk = close_breath_talk(2, room, n_sentences=4, lead_gap_s=(0.0, 0.02), trail_gap_s=(0.0, 0.04),
+                               silence_s=(2.2, 2.4), stuck_s=(0.01, 0.03))
+        f = F.analyze(tk.scene.x, tk.scene.sr)
+        p = talk_project(tk, seed=2, silence_cuts=False)
+        dur = tk.scene.x.size / tk.scene.sr
+        regs = sorted([(max(0.0, w.a0 - 0.03), min(dur, w.a1 + 0.03)) for w in tk.words]
+                      + [(tk.words[3].a1 + 0.5, tk.words[3].a1 + 1.7)])
+        p.cut_params = CutParams()
+        p.silences = cutlib.recompute_auto(p, regs, p.cut_params)
+        p.cuts = cutlib.build_auto_cuts(p.silences, p.cut_params)
+        base = plan(tk, f, p)
+        for m in base.seams:
+            if not {"nonspeech", "breath_kept"} <= set(m.flags):
+                continue
+            n += 1
+            adj = plan(tk, f, p, adjust={m.key: P.SeamAdjust(breaths="remove")})
+            m1 = next(x for x in adj.seams if x.key == m.key)
+            assert {"adjusted", "room_tone"} <= set(m1.flags) and "breath_kept" not in m1.flags
+            assert (m1.pause, m1.removed_s) == (m.pause, m.removed_s)
+            w = tk.words[4]
+            ev = min((e for e in tk.breaths if not e.meta.get("exhale")), key=lambda e: abs(e.end - w.a0))
+            assert heard(tk, adj, ev) <= tk.audible(ev, 3.0)[1] - w.a0 + 0.006
+            same_elsewhere(base, adj, m)
+    assert n == 2

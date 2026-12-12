@@ -31,6 +31,7 @@ from app.engine.splice import fade_gains
 from app.models import CutParams, PlanSettings
 from tests.engine_synth import (Scene, SceneBuilder, Talk, TalkWord, _word_span, audible_span, audit_plan,
                                 close_breath_talk, talk_project, talk_scene)
+from tests.engine_synth import heard as synth_heard
 from tests.test_engine_render import coded, make_plan, random_reel
 
 SR = 48000
@@ -585,22 +586,40 @@ def test_a_user_pause_longer_than_the_quiet_is_reached_with_room_tone(seed):
 
 
 def test_breaths_kept_are_never_replaced():
-    """breaths="keep" (the reel's or a seam's): no room tone there; a seam told
-    to keep its breaths changes nothing elsewhere."""
+    """breaths="keep" in the reel: no room tone. A seam told to keep its
+    breaths in a reel that removes them keeps what keep mode keeps (the inhale
+    into the right speech, heard as it is, never replaced); whatever else room
+    tone replaced there stays replaced, so its pause is not shorter and nothing
+    more is removed than without the choice; nothing changes elsewhere."""
     tk, f = talk(101, -55.0)
     p = talk_project(tk, seed=101)
     keep = plan_of(tk, f, p, P.PlanParams(breaths="keep"))
     assert not any(m.patches or "room_tone" in m.flags or "no_room_tone" in m.flags for m in keep.seams)
     base = plan_of(tk, f, p)
     patched = [m for m in base.seams if m.patches]
-    assert len(patched) >= 2
+    assert len(patched) >= 3
+    all_patches = lambda pl: [q for m in pl.seams for q in m.patches]  # noqa: E731
+    inhales = [ev for ev in tk.breaths if not ev.meta.get("exhale")]
+    n_kept = n_tone = 0
     for m in patched:
         adj = plan_of(tk, f, p, adjust={m.key: P.SeamAdjust(breaths="keep")})
         for a, b in zip(base.seams, adj.seams):
-            if a.key == m.key:
-                assert b.patches == [] and "room_tone" not in b.flags and "adjusted" in b.flags
-            else:
+            if a.key != m.key:
                 assert a.patches == b.patches and a.to_dict() == b.to_dict()
+                continue
+            assert "adjusted" in b.flags
+            assert b.pause >= a.pause - 1e-9 and b.removed_s <= a.removed_s + 1e-9, (a, b)
+            L, R = adj.segments[a.left], adj.segments[a.left + 1]
+            mine = [ev for ev in inhales if L.src_end - 0.05 <= ev.start and ev.end <= R.src_start + 0.3]
+            for ev in mine:
+                sp = tk.audible(ev, 3.0)
+                assert synth_heard(sp, adj.segments, all_patches(adj)) >= synth_heard(sp, keep.segments,
+                                                                                    all_patches(keep)) - 1e-9
+            n_kept += "breath_kept" in b.flags
+            if not mine:  # nothing for it to keep: as without the choice
+                n_tone += 1
+                assert b.patches == a.patches and b.pause == a.pause
+    assert n_kept >= 2 and n_tone >= 1
 
 
 def test_both_subframe_settings():
@@ -693,15 +712,21 @@ def test_heard_counts_only_what_room_tone_leaves():
     assert heard((2.2, 2.6), [seg], [q]) == 0.0
 
 
-def test_a_breath_stuck_to_the_word_is_never_replaced():
+def stuck_talk(seed: int):
+    tk = close_breath_talk(seed, -55.0, lead_gap_s=(0.0, 0.02), trail_gap_s=(0.0, 0.04), stuck_s=(0.01, 0.03))
+    return tk, F.analyze(tk.scene.x, tk.scene.sr)
+
+
+def test_a_breath_stuck_to_the_word_that_a_seam_removes_is_replaced():
     """An inhale running into the word hides the word's start: a seam told to
-    remove it gets no room tone and is cut exactly as without room tone (at
-    the transition)."""
+    remove it keeps the cut and the pause it had with the breath, and room tone
+    takes the place of the breath's sound up to the word (into the word no
+    further than the breath itself reaches: what it hid is lost either way).
+    Without room tone it is cut at the transition, the pause losing the
+    breath's time, and a pause left short says so."""
     n = 0
     for seed in (0, 1):
-        tk = close_breath_talk(seed, -55.0, lead_gap_s=(0.0, 0.02), trail_gap_s=(0.0, 0.04),
-                               stuck_s=(0.01, 0.03))
-        f = F.analyze(tk.scene.x, tk.scene.sr)
+        tk, f = stuck_talk(seed)
         p = talk_project(tk, seed=seed)
         base = plan_of(tk, f, p)
         for m in base.seams:
@@ -710,15 +735,38 @@ def test_a_breath_stuck_to_the_word_is_never_replaced():
             n += 1
             adj = {m.key: P.SeamAdjust(breaths="remove")}
             on = plan_of(tk, f, p, adjust=adj)
-            off = plan_of(tk, f, p, P.PlanParams(room_tone=False), adjust=adj)
             m1 = next(x for x in on.seams if x.key == m.key)
-            assert m1.patches == [] and "room_tone" not in m1.flags and "no_room_tone" not in m1.flags
-            m0 = next(x for x in off.seams if x.key == m.key)
-            assert (on.segments[m.left].a_out, on.segments[m.left + 1].a_in, m1.delta, m1.xfade, m1.pause) == \
-                (off.segments[m.left].a_out, off.segments[m.left + 1].a_in, m0.delta, m0.xfade, m0.pause)
+            assert m1.patches and {"room_tone", "adjusted"} <= set(m1.flags) and "breath_kept" not in m1.flags
+            assert (on.segments[m.left].a_out, on.segments[m.left + 1].a_in, m1.delta, m1.xfade, m1.pause,
+                    m1.removed_s) == (base.segments[m.left].a_out, base.segments[m.left + 1].a_in, m.delta,
+                                      m.xfade, m.pause, m.removed_s)
             a = audit_plan(tk, p, on.segments, on.seams, set())
-            assert a.patched_words == []
-            # (cutting at the transition may clip the word's hidden start: the seam was told to)
-            assert [c[:5] for c in a.clipped] == [c[:5] for c in audit_plan(tk, p, off.segments, off.seams,
-                                                                            set()).clipped]
+            assert a.clipped == [] and a.unclean_tone == []
+            for i, _, a0, _, key, ov in a.patched_words:
+                ev = min(tk.breaths, key=lambda e: abs(e.end - a0))
+                assert key == m.key and ov <= ev.end - a0 + 1e-3, (seed, m.key, ov, ev.end - a0)
+            off = plan_of(tk, f, p, P.PlanParams(room_tone=False), adjust=adj)
+            m0 = next(x for x in off.seams if x.key == m.key)
+            assert m0.patches == [] and off.segments[m.left + 1].a_in > base.segments[m.left + 1].a_in + 0.1
+            assert m0.pause >= 0.5 * m0.target_pause or "short_pause" in m0.flags
     assert n >= 2
+
+
+def test_a_stuck_breath_without_room_tone_for_it_says_so(monkeypatch):
+    """No room tone found to take a removed stuck breath's place: it is cut at
+    the transition, as without room tone, and the seam says why (flag
+    no_room_tone, the reason in its evidence)."""
+    tk, f = stuck_talk(0)
+    p = talk_project(tk, seed=0)
+    base = plan_of(tk, f, p)
+    m = next(x for x in base.seams if "breath_kept" in x.flags)
+    adj = {m.key: P.SeamAdjust(breaths="remove")}
+    off = plan_of(tk, f, p, P.PlanParams(room_tone=False), adjust=adj)
+    monkeypatch.setattr(PL, "_find_tone", lambda *a, **k: (None, [], "no quiet stretch to take it from"))
+    res = PL._plan(p, f, P.PlanParams(), FD30, None, None, tk.scene.x, adj, explain=True)
+    m1 = next(x for x in res.plan.seams if x.key == m.key)
+    assert m1.patches == [] and "no_room_tone" in m1.flags and "adjusted" in m1.flags
+    assert res.plan.segments[m.left + 1].a_in == off.segments[m.left + 1].a_in and m1.pause == next(
+        x for x in off.seams if x.key == m.key).pause
+    why = res.evidence[m.key]["room_tone"]["reason"]
+    assert "transition" in why and "no quiet stretch to take it from" in why

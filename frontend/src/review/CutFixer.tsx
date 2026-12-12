@@ -211,6 +211,12 @@ function ExplainBody({ data }: { data: SeamExplain }) {
   if (data.breaths?.length) {
     lines.push(`Breaths found near the cut: ${data.breaths.length} (${data.breath_mode === 'keep' ? 'kept' : 'removed'}).`)
   }
+  const lv = data.level
+  if (data.score_parts?.level_jump != null && lv?.before != null && lv.after != null) {
+    // the mark "Voice gets louder or softer here": which way, and by how much
+    const step = Math.round(Math.abs(lv.after - lv.before))
+    lines.push(`The voice is about ${step} dB ${lv.after > lv.before ? 'louder' : 'softer'} after the cut than before it.`)
+  }
   if (data.score != null) lines.push(`How sure it is: ${Math.round(Math.max(0, Math.min(1, data.score)) * 100)}%.`)
   return (
     <ul className="rv-explain-list">

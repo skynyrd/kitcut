@@ -120,7 +120,11 @@ class PlanParams:
     # whose quiet is then shorter than its target (by more than 1.5 frames) keeps the time of breaths
     # instead and their sound is replaced by room tone from a quiet stretch of the same clip
     # (Seam.patches, flag room_tone). Off for the Final Cut export of the clips' own sound, which cannot
-    # carry it (planning.plan_params). Breaths kept by breaths="keep" are never replaced.
+    # carry it (planning.plan_params). Breaths kept by breaths="keep" are never replaced; a seam told to
+    # keep its breaths in a reel that removes them keeps at least the pause it has without that choice
+    # (what else room tone replaced there stays replaced); a breath stuck to the speech that a seam is
+    # told to remove keeps its time with room tone in place of its sound (cut off at the transition
+    # only where no room tone is found for it: flag no_room_tone).
     room_tone: bool = True
     room_tone_fade_s: float = 0.015     # fade between the clip's sound and the tone at either end (equal
     #                                     power: the two are unrelated noise)
@@ -214,7 +218,19 @@ class PlanParams:
     score_tight: float = 0.5        # × for a cut inside continuous speech
     score_no_valley: float = 0.5    # × more when even the valley is shallow
     edge_penalty_db: float = 24.0   # edge level above quiet_db costs 1/this per dB (up to 0.7)
-    level_jump_db: float = 6.0      # speech level differs more than this across the seam: penalised
+    level_jump_db: float = 6.0      # the voice is more than this louder or softer after a seam than before
+    #                                 it (a retake closer to the microphone, a clip recorded with another
+    #                                 gain): flag level_jump, penalised. Its level on either side: the
+    #                                 power mean of the speech frames (the loud vowels decide it: the
+    #                                 decay at a sentence's end and the attack at the next one's start
+    #                                 hardly move it) ...
+    level_window_s: float = 2.0     # ... over this much of the audio kept next to the seam, counted from
+    #                                 the speech nearest to it (never beyond the other end of its piece;
+    #                                 at a junction through the clip's kept pieces) ...
+    level_min_speech_s: float = 0.25  # ... holding at least this much speech; a side with less, or one
+    #                                 without speech (a part without words), gives no verdict
+    level_sure_speech_s: float = 0.5  # with less speech than this on a side (a word or two, as loud as
+    level_jump_short_db: float = 12.0  # that word happens to be) the step must exceed this instead
     choppy_s: float = 0.4           # kept pieces shorter than this are choppy
 
     def to_dict(self) -> dict:

@@ -314,6 +314,9 @@ class TestPlan:
         assert r.status_code == 200
         body = r.json()
         assert body["key"] == inner["key"] and body["kind"] == "pause" and "chosen" in body
+        # the voice's level either side of the cut (the interface says which way a marked step goes)
+        assert set(body["level"]) >= {"before", "after"}
+        assert all(v is None or isinstance(v, float) for v in (body["level"]["before"], body["level"]["after"]))
         junction = next(s for s in plan["seams"] if s["kind"] == "junction")
         r = world.client.get(f"/api/reels/{REEL}/plan/seams/explain", params={"key": junction["key"]})
         assert r.status_code == 400
