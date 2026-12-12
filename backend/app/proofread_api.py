@@ -51,6 +51,7 @@ class ProofreadStart(BaseModel):
     auto_apply: bool = False  # apply what is safe right after the analysis
     min_confidence: float | None = Field(None, ge=0, le=1)  # extra floor for auto_apply
     normalize_spoken: bool = False  # colloquial forms → written forms ("yapıcam" → "yapacağım")
+    only_unread: bool = False  # read only the clips the stored result has not read yet
 
 
 class ProofreadSelection(BaseModel):
@@ -70,13 +71,22 @@ def _outcome(reel_id: str, key: str, outcome: dict) -> dict:
 @router.post("/api/reels/{reel_id}/proofread")
 async def start_proofread(reel_id: str, body: ProofreadStart | None = None) -> dict:
     """Proofread the reel in a background job and store the result. Clips are
-    not changed unless `auto_apply` is set. A second request while one runs
-    returns the running job."""
+    not changed unless `auto_apply` is set. With `only_unread`, only the clips
+    the stored result has not read are read (see `unread_clips` of the GET;
+    409 when there are none); what it says about the others stays. A second
+    request while one runs returns the running job."""
     _require_reel(reel_id)
     running = jobs.get(_jobs.get(reel_id, ""))
     if running is not None and running.state.value in ("pending", "running"):
         return {"job_id": running.id, "already_running": True}
     opts = body or ProofreadStart()
+    clip_ids: list[str] | None = None
+    if opts.only_unread:
+        result = proofread.load_result(reel_id)
+        if result is not None:
+            clip_ids = [c["id"] for c in proofread.unread_clips(reel_id, result)]
+            if not clip_ids:
+                raise HTTPException(status_code=409, detail="every video is proofread already")
     job = jobs.create("proofread")
     _jobs[reel_id] = job.id
     work = proofread.make_work(
@@ -84,6 +94,7 @@ async def start_proofread(reel_id: str, body: ProofreadStart | None = None) -> d
         auto_apply=opts.auto_apply,
         min_confidence=opts.min_confidence,
         normalize_spoken=opts.normalize_spoken,
+        clip_ids=clip_ids,
     )
     asyncio.create_task(jobs.run(job, work))
     return {"job_id": job.id}
@@ -92,11 +103,14 @@ async def start_proofread(reel_id: str, body: ProofreadStart | None = None) -> d
 @router.get("/api/reels/{reel_id}/proofread")
 def get_proofread(reel_id: str, refresh: bool = False) -> dict:
     """The stored result (None before the first analysis; `result.counts` has
-    per-status counts), Claude's status and the latest job."""
+    per-status counts), the transcribed clips it has not read yet
+    (`unread_clips`: [{"id", "name"}]), Claude's status and the latest job."""
     _require_reel(reel_id)
     job = jobs.get(_jobs.get(reel_id, ""))
+    result = proofread.load_result(reel_id)
     return {
-        "result": proofread.load_result(reel_id),
+        "result": result,
+        "unread_clips": proofread.unread_clips(reel_id, result),
         "llm": llm.status(refresh=refresh),
         "job": job.snapshot() if job is not None else None,
     }

@@ -1182,6 +1182,31 @@ class TestSomeClips:
         assert list(read) == ["a", "b", "e"]
         assert read["a"] == read["e"] == legacy["created_at"] < read["b"]
 
+    def test_the_clips_not_read_yet_are_named(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")), clip("b", flow("sonra geldik", sid=3)),
+                         clip("e")])  # not transcribed yet
+        fixes(monkeypatch, *self.RULES)
+        assert proofread.unread_clips("r1", None) == []  # nothing was read at all
+        proofread.analyze_reel("r1", clip_ids=["a"])
+        res = proofread.load_result("r1")
+        assert proofread.unread_clips("r1", res) == [{"id": "b", "name": storage.load_project("b").name}]
+        with TestClient(app) as client:
+            assert [c["id"] for c in client.get("/api/reels/r1/proofread").json()["unread_clips"]] == ["b"]
+        proofread.analyze_reel("r1", clip_ids=["b"])
+        assert proofread.unread_clips("r1", proofread.load_result("r1")) == []
+        # removing words (the clean-up, the editor) leaves nothing unread
+        p = storage.load_project("a")
+        p.segments[0].words[0].removed = True
+        storage.save_project(p)
+        assert proofread.unread_clips("r1", proofread.load_result("r1")) == []
+        # a clip transcribed since is to read
+        storage.save_project(clip("e", flow("tekrar gittik")))
+        assert [c["id"] for c in proofread.unread_clips("r1", proofread.load_result("r1"))] == ["e"]
+        # a result from before results named their clips: nothing is called unread
+        legacy = proofread.load_result("r1")
+        del legacy["read_clips"]
+        assert proofread.unread_clips("r1", legacy) == []
+
     def test_an_undone_correction_is_not_applied_again(self, media, stub, monkeypatch):
         make_reel("r1", [clip("a", flow("merhaba her kes geldi"))])
         fixes(monkeypatch, CASE, JOIN)
@@ -1298,6 +1323,41 @@ class TestEndpoints:
             assert snap["state"] == "done"
             assert "2 corrections, 1 applied, 1 to check" in snap["message"]
         assert texts("a") == [" Merhaba,", " her", " kes", " bugün"]
+
+    def test_a_run_for_only_the_clips_not_read_yet(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")), clip("b", flow("merhaba geldik", sid=3))])
+        fixes(monkeypatch, CASE)
+        proofread.analyze_reel("r1", clip_ids=["a"])
+
+        def requests():
+            return [json.loads(x)["stdin"] for x in stub.read_text().splitlines()
+                    if "### Clip" in json.loads(x).get("stdin", "")]
+
+        before = len(requests())
+        with TestClient(app) as client:
+            r = client.post("/api/reels/r1/proofread", json={"only_unread": True, "auto_apply": True})
+            assert _wait_job(client, r.json()["job_id"])["state"] == "done"
+            body = client.get("/api/reels/r1/proofread").json()
+            assert body["unread_clips"] == []
+            # only clip b was read now: its correction is made, a's waits as before
+            assert texts("b")[0] == " Merhaba," and texts("a")[0] == " merhaba"
+            assert {c["clip_id"]: c["status"] for c in body["result"]["corrections"]} == {
+                "a": "suggested", "b": "applied"}
+            # nothing is left to read
+            r = client.post("/api/reels/r1/proofread", json={"only_unread": True})
+            assert r.status_code == 409 and "proofread already" in r.json()["detail"]
+        sent = requests()[before:]
+        assert len(sent) == 1 and "### Clip 2 of 2" in sent[0] and "### Clip 1 of 2" not in sent[0]
+
+    def test_only_unread_reads_everything_when_nothing_was_read(self, media, stub, monkeypatch):
+        make_reel("r1", [clip("a", flow("merhaba her kes")), clip("b", flow("merhaba geldik", sid=3))])
+        fixes(monkeypatch, CASE)
+        with TestClient(app) as client:
+            r = client.post("/api/reels/r1/proofread", json={"only_unread": True})
+            assert _wait_job(client, r.json()["job_id"])["state"] == "done"
+            body = client.get("/api/reels/r1/proofread").json()
+            assert sorted(c["clip_id"] for c in body["result"]["corrections"]) == ["a", "b"]
+            assert body["unread_clips"] == []
 
     def test_second_start_returns_the_running_job(self, media, stub, monkeypatch, tmp_path):
         make_reel("r1", [clip("a", flow("merhaba"))])

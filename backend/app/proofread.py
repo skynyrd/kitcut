@@ -668,6 +668,19 @@ def read_clips(result: dict | None) -> dict[str, float] | None:
     return dict(clips) if isinstance(clips, dict) else None
 
 
+def unread_clips(reel_id: str, result: dict | None) -> list[dict]:
+    """The reel's transcribed clips this result has not read completely, in
+    reel order ([{"id", "name"}]): added or transcribed for the first time
+    since it ran, or a part of them failed. Empty without a result (nothing
+    was read at all, which its absence says) and for a result stored before
+    results named the clips they read."""
+    read = read_clips(result)
+    if not result or read is None:
+        return []
+    return [{"id": p.id, "name": p.name} for p in reeltext.load_clips(reel_id)
+            if p.segments and p.id not in read]
+
+
 # ---- analysis -------------------------------------------------------------------------------------
 
 
