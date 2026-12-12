@@ -1,0 +1,860 @@
+/* ── Review screen: the finished video, its cuts, fixing them, overlays, export ── */
+
+.view-switch {
+  margin-left: 6px;
+}
+
+.rv-layout {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr) clamp(300px, 25vw, 430px);
+  gap: 16px;
+  align-items: start;
+}
+
+/* narrow windows: the library goes under everything, the picture keeps its room */
+@media (max-width: 1250px) {
+  .rv-layout {
+    grid-template-columns: minmax(0, 1fr) clamp(290px, 30vw, 360px);
+  }
+  .rv-side {
+    grid-column: 1 / -1;
+    order: 3;
+    position: static;
+    max-height: none;
+  }
+}
+
+.rv-side {
+  min-width: 0;
+}
+
+.rv-main {
+  min-width: 0;
+}
+
+.rv-main > .panel:first-child,
+.rv-main > .rv-banner + .panel,
+.rv-main > .panel.rv-player {
+  margin-top: 0;
+}
+
+.rv-banner {
+  margin: 0 0 10px;
+  font-size: 0.85rem;
+}
+
+.rv-note {
+  border: 1px solid #8885;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.rv-warn-box {
+  border: 1px solid #e67e22;
+  border-left-width: 4px;
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.rv-warn {
+  color: #d35400;
+}
+
+.rv-state h2 {
+  margin-bottom: 8px;
+}
+
+.rv-state p {
+  margin-bottom: 10px;
+}
+
+/* ── the player ── */
+
+.rv-player {
+  --rv-stage-h: min(60vh, 760px);
+  padding: 12px 14px;
+}
+
+.rv-stage-wrap {
+  display: flex;
+  justify-content: center;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.rv-stage {
+  position: relative;
+  background: #000;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+/* both pictures fill the stage; the front one covers the one being prepared */
+.rv-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  z-index: 0;
+}
+
+.rv-video[data-front='1'] {
+  z-index: 1;
+}
+
+.rv-nopic {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  text-align: center;
+  color: #ddd;
+  background: #151515;
+  font-size: 0.9rem;
+}
+
+.rv-ov-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.rv-ov {
+  position: absolute;
+  pointer-events: auto;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.rv-ov img,
+.rv-ov video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.rv-ov.full {
+  background: #000;
+}
+
+.rv-ov.selected {
+  outline: 2px dashed #4da3ff;
+  outline-offset: 1px;
+}
+
+.rv-ov.selected.over {
+  cursor: move;
+}
+
+.rv-ov.inactive {
+  opacity: 0.45;
+}
+
+.rv-ov.audio {
+  left: 2%;
+  top: 3%;
+}
+
+.rv-ov-sound {
+  display: inline-block;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.rv-ov-size {
+  position: absolute;
+  right: -7px;
+  bottom: -7px;
+  width: 14px;
+  height: 14px;
+  background: #4da3ff;
+  border: 2px solid #fff;
+  border-radius: 3px;
+  cursor: nwse-resize;
+  box-sizing: border-box;
+}
+
+/* ── seek bar ── */
+
+.rv-track {
+  position: relative;
+  height: 36px;
+  margin-top: 8px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+}
+
+.rv-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 10px;
+  height: 6px;
+  background: #8884;
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.rv-fill {
+  width: 0;
+  height: 100%;
+  background: #1e3a5f;
+}
+
+.rv-marks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 4px;
+  height: 18px;
+  pointer-events: none;
+}
+
+.rv-mark {
+  position: absolute;
+  top: 4px;
+  width: 1px;
+  height: 10px;
+  background: #8889;
+}
+
+.rv-mark.check {
+  top: 0;
+  width: 2px;
+  height: 18px;
+  margin-left: -1px;
+  background: #e67e22d9; /* a little see-through: where many are to check, the bar still shows */
+}
+
+.rv-mark.selected {
+  top: 0;
+  width: 3px;
+  height: 18px;
+  margin-left: -1px;
+  background: #4da3ff;
+}
+
+.rv-ov-lane {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 25px;
+  height: 9px;
+}
+
+.rv-ov-bar {
+  position: absolute;
+  height: 9px;
+  min-width: 4px;
+  background: #8e44ad;
+  border-radius: 3px;
+  cursor: grab;
+}
+
+.rv-ov-bar.moved {
+  background: repeating-linear-gradient(45deg, #8e44ad, #8e44ad 4px, #b277d1 4px, #b277d1 8px);
+}
+
+.rv-ov-bar.selected {
+  background: #c084fc;
+  box-shadow: 0 0 0 1px #fff;
+}
+
+.rv-head {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #e74c3c;
+  pointer-events: none;
+}
+
+.rv-hover {
+  position: absolute;
+  top: -18px;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #000c;
+  color: #fff;
+  font-size: 0.7rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* ── buttons ── */
+
+.rv-btn {
+  font-size: 0.85rem;
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid #1e3a5f;
+  background: #1e3a5f;
+  color: #fff;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rv-btn:hover:not(:disabled) {
+  background: #16304d;
+}
+
+.rv-btn:disabled,
+.rv-step:disabled,
+.rv-link:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.rv-btn.subtle {
+  background: transparent;
+  color: inherit;
+}
+
+.rv-btn.subtle:hover:not(:disabled) {
+  background: #1e3a5f;
+  color: #fff;
+}
+
+.rv-btn.danger {
+  background: transparent;
+  border-color: #c0392b;
+  color: #c0392b;
+}
+
+.rv-btn.danger:hover {
+  background: #c0392b;
+  color: #fff;
+}
+
+.rv-step {
+  font-size: 0.78rem;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid #1e3a5f;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rv-step:hover:not(:disabled) {
+  background: #1e3a5f;
+  color: #fff;
+}
+
+.rv-link {
+  border: none;
+  background: none;
+  padding: 2px 4px;
+  color: #4a90d9;
+  font-size: 0.8rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* ── transport ── */
+
+/* the buttons stay together; the time and clip go under them when there is no room */
+.rv-transport {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 0.85rem;
+}
+
+.rv-transport-buttons,
+.rv-transport-info {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.rv-transport-info {
+  gap: 8px;
+  margin-left: auto;
+}
+
+.rv-play {
+  min-width: 96px;
+}
+
+.rv-time {
+  font-family: var(--mono);
+  font-size: 0.85rem;
+  color: var(--text-h);
+}
+
+.rv-frame {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+}
+
+.rv-clip {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8rem;
+}
+
+/* ── cut list ── */
+
+.rv-cuts {
+  position: sticky;
+  top: 12px;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 24px);
+  min-height: 320px;
+  box-sizing: border-box;
+  padding: 12px 10px 8px 12px;
+}
+
+.rv-cuts-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.rv-cuts-head h2 {
+  margin: 0;
+}
+
+.rv-count {
+  font-size: 0.8rem;
+  opacity: 0.6;
+}
+
+.rv-to-check {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #d35400;
+}
+
+.rv-to-check.none {
+  font-weight: 400;
+  color: #1a8917;
+}
+
+.rv-cuts-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.rv-cuts-scroll {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.rv-cuts-list {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rv-cut {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  padding: 6px 8px 6px 7px;
+  border-bottom: 1px solid #8883;
+  border-left: 3px solid transparent;
+  font-size: 0.8rem;
+  line-height: 1.3;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.rv-cut:hover {
+  background: #8881;
+}
+
+.rv-cut.to-check {
+  border-left-color: #e67e22;
+}
+
+.rv-cut.current {
+  background: #1e3a5f1f;
+}
+
+.rv-cut.selected {
+  background: #1e3a5f40;
+  border-left-color: #4da3ff;
+}
+
+.rv-cut-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+}
+
+.rv-cut-n {
+  min-width: 2.2em;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.rv-cut-time {
+  font-family: var(--mono);
+  opacity: 0.8;
+}
+
+.rv-cut-kind {
+  margin-left: auto;
+  opacity: 0.6;
+  white-space: nowrap;
+}
+
+.rv-cut-mark {
+  display: flex;
+  align-items: center;
+}
+
+.rv-cut-mark input {
+  margin: 0;
+  cursor: pointer;
+}
+
+.rv-tag {
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.64rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.rv-tag.check {
+  color: #d35400;
+}
+
+.rv-tag.done {
+  color: #1a8917;
+}
+
+.rv-tag.adjusted {
+  color: #4a90d9;
+}
+
+.rv-cut-words {
+  margin: 3px 0 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-h);
+}
+
+.rv-cutmark {
+  margin: 0 5px;
+  color: #4a90d9;
+  font-weight: 600;
+}
+
+.removed {
+  margin: 0 4px;
+  color: #c0392b;
+  opacity: 0.6;
+}
+
+.rv-cut-meta {
+  display: flex;
+  gap: 10px;
+  overflow: hidden;
+  font-size: 0.72rem;
+  opacity: 0.8;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rv-flags {
+  color: #d35400;
+}
+
+.rv-empty {
+  padding: 12px 4px;
+  font-size: 0.85rem;
+}
+
+/* ── fixing a cut, an overlay ── */
+
+.rv-fix-where {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}
+
+.rv-saving {
+  font-size: 0.75rem;
+  color: #4a90d9;
+}
+
+.rv-fix-words {
+  margin: 2px 0 4px;
+  color: var(--text-h);
+  font-size: 0.92rem;
+}
+
+.rv-fix-facts {
+  font-size: 0.8rem;
+  opacity: 0.9;
+}
+
+.rv-fix-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.rv-fix-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rv-fix-head .check,
+.rv-export-options .check {
+  margin: 0;
+}
+
+.rv-fix-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.rv-fix-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+}
+
+.rv-fix-label {
+  min-width: 11.5em;
+  font-size: 0.8rem;
+  opacity: 0.85;
+}
+
+.rv-feel-row .rv-fix-label {
+  min-width: 0;
+}
+
+.rv-fix-value {
+  min-width: 14em;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  color: var(--text-h);
+}
+
+.rv-set {
+  color: #4a90d9;
+}
+
+.rv-fix-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rv-fix-hint {
+  font-size: 0.75rem;
+}
+
+.rv-fix-empty {
+  font-size: 0.9rem;
+}
+
+.rv-explain {
+  margin-left: auto;
+  font-size: 0.8rem;
+}
+
+/* opened, the explanation takes a line of its own under the buttons */
+.rv-explain[open] {
+  flex-basis: 100%;
+  margin-left: 0;
+}
+
+.rv-explain summary {
+  cursor: pointer;
+}
+
+.rv-explain-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.rv-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 180px;
+  font-size: 0.75rem;
+}
+
+.rv-ovi-name {
+  font-weight: 400;
+}
+
+.rv-ovi-when {
+  font-size: 0.82rem;
+}
+
+/* ── feel, export, keys ── */
+
+.rv-feel-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rv-feel-numbers {
+  margin-top: 10px;
+  font-size: 0.85rem;
+}
+
+.rv-feel-numbers strong {
+  color: var(--text-h);
+}
+
+.rv-export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rv-export-go {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.rv-export-folder {
+  max-width: 50ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+}
+
+.rv-export-progress {
+  margin-top: 12px;
+  max-width: 520px;
+}
+
+.rv-export-result {
+  margin-top: 10px;
+  font-size: 0.85rem;
+}
+
+.rv-export-notes {
+  margin: 4px 0;
+  padding-left: 18px;
+  font-size: 0.8rem;
+}
+
+.rv-export-files {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rv-export-files li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0;
+  font-size: 0.82rem;
+}
+
+.rv-export-files .rv-fix-label {
+  min-width: 8.5em;
+}
+
+.rv-export-files code {
+  min-width: 0;
+  padding: 2px 6px;
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rv-export-files .rv-link {
+  white-space: nowrap;
+}
+
+.rv-keys summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.rv-keys dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 4px 16px;
+  margin: 8px 0 0;
+  font-size: 0.8rem;
+}
+
+.rv-keys dl div {
+  display: flex;
+  gap: 8px;
+}
+
+.rv-keys dt {
+  min-width: 6.5em;
+}
+
+.rv-keys dd {
+  margin: 0;
+}
+
+.rv-keys kbd {
+  padding: 0 5px;
+  border: 1px solid #8886;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 0.74rem;
+}

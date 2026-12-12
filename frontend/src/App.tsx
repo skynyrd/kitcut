@@ -66,12 +66,23 @@ import { EditHistory, historyAction, isTypingTarget } from './editHistory'
 import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
 import { busyClipIds, isRunning, stageTextById } from './processing'
 import { useReelProcessing, type ReelProcessing } from './useReelProcessing'
+import { ReviewScreen } from './review/ReviewScreen'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
 const REEL_KEY = 'kitcut.reelId'
 const LANGUAGE_KEY = 'kitcut.language'
 const LANGUAGES = ['auto', 'tr', 'en']
+const VIEW_KEY = 'kitcut.view'
+type View = 'edit' | 'review'
+
+function storedView(): View {
+  try {
+    return localStorage.getItem(VIEW_KEY) === 'review' ? 'review' : 'edit'
+  } catch {
+    return 'edit'
+  }
+}
 
 function storedLanguage(): string {
   try {
@@ -85,6 +96,10 @@ const PAGE_SIZE = 5 // clips per timeline page
 
 function App() {
   const [health, setHealth] = useState<Health | null>(null)
+  // the classic editor, or the Review screen of the finished video (remembered per browser)
+  const [view, setView] = useState<View>(storedView)
+  const viewRef = useRef(view)
+  viewRef.current = view
 
   // reel state
   const [reel, setReel] = useState<Reel | null>(null)
@@ -371,6 +386,7 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== 'Space' && e.key !== ' ') return
+      if (viewRef.current !== 'edit') return // the Review screen has its own keys
       const ae = document.activeElement as HTMLElement | null
       if (
         ae &&
@@ -395,6 +411,7 @@ function App() {
     const onKey = (e: KeyboardEvent) => {
       const action = historyAction(e)
       if (!action || isTypingTarget(document.activeElement)) return
+      if (viewRef.current !== 'edit') return // the Review screen has its own history
       e.preventDefault()
       flushParams() // a settings change still in its debounce becomes the latest step
       void (action === 'undo' ? history.undo() : history.redo())
@@ -690,34 +707,48 @@ function App() {
   // Library card "＋" / insert at the playhead (phase 21.4): mid-clip → split
   // there first, then drop the asset into the fresh junction; near a junction
   // (or no playable position) → plain junction insert.
-  const onInsertAssetAtPlayhead = useCallback(async function onInsertAssetAtPlayhead(
-    asset: LibraryAsset,
-  ) {
+  const onInsertAssetAtPlayhead = useCallback(function onInsertAssetAtPlayhead(asset: LibraryAsset) {
     const v = videoRef.current
-    const active = pageClipsRef.current.find((c) => c.id === activeIdRef.current)
     const activeReelIdx = clipsRef.current.findIndex((c) => c.id === activeIdRef.current)
-    if (!v || !active || activeReelIdx < 0) {
+    if (!v || activeReelIdx < 0) {
       // nothing playing: append after the active clip, else at the reel end
       void insertAsset(asset.id, activeReelIdx >= 0 ? activeReelIdx + 1 : undefined)
       return
     }
+    void insertAssetAt(asset, clipsRef.current[activeReelIdx].id, v.currentTime)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Put an asset in at source second srcT of a clip: near its start or end →
+  // before or after it, else split the clip there first (the Review screen
+  // inserts at its playhead this way too). No clip: at the reel end.
+  const insertAssetAt = useCallback(async function insertAssetAt(
+    asset: LibraryAsset,
+    clipId: string | null,
+    srcT: number,
+  ) {
+    const idx = clipId ? clipsRef.current.findIndex((c) => c.id === clipId) : -1
+    const clip = clipId ? timelineRef.current?.clips.find((c) => c.id === clipId) : undefined
+    if (idx < 0 || !clip) {
+      await insertAsset(asset.id)
+      return
+    }
     const EDGE = 0.3 // s — treat the playhead as "on the junction" this close in
-    const srcT = v.currentTime
-    const lo = active.src_in ?? 0
-    const hi = lo + (active.duration || 0)
+    const lo = clip.src_in ?? 0
+    const hi = lo + (clip.duration || 0)
     if (srcT <= lo + EDGE) {
-      void insertAsset(asset.id, activeReelIdx) // before the active clip
+      await insertAsset(asset.id, idx) // before the clip
     } else if (srcT >= hi - EDGE) {
-      void insertAsset(asset.id, activeReelIdx + 1) // after it
+      await insertAsset(asset.id, idx + 1) // after it
     } else {
       try {
-        const detail = await splitClip(active.id, srcT)
+        const detail = await splitClip(clip.id, srcT)
         clipMutation.current += 1
         setReel(detail.reel)
         setClips(detail.clips)
-        const idx = detail.reel.clip_ids.indexOf(active.id) + 1
-        await insertAsset(asset.id, idx) // refreshes reel + timeline itself
-        if (activeIdRef.current === active.id) await loadEditingState(active.id)
+        const at = detail.reel.clip_ids.indexOf(clip.id) + 1
+        await insertAsset(asset.id, at) // refreshes reel + timeline itself
+        if (activeIdRef.current === clip.id) await loadEditingState(clip.id)
       } catch (e) {
         setError(String(e))
       }
@@ -1203,7 +1234,8 @@ function App() {
   }
 
   // The player element, re-created per clip (and on the original→proxy upgrade).
-  const playerKey = project ? `${activeId ?? project.id}:${proxyReady}` : null
+  // (and on coming back from the Review screen, which unmounts the editor)
+  const playerKey = project ? `${activeId ?? project.id}:${proxyReady}:${view}` : null
 
   // Preview skip, per frame: while the video plays, check on every presented
   // frame (requestVideoFrameCallback; requestAnimationFrame where that's missing)
@@ -1322,6 +1354,36 @@ function App() {
     [onInsertAssetAtPlayhead],
   )
 
+  const switchView = useCallback((next: View) => {
+    if (next === viewRef.current) return
+    const v = videoRef.current
+    if (v) {
+      // the editor's player comes back where it was
+      v.pause()
+      pendingSeekRef.current = v.currentTime
+    }
+    setView(next)
+    try {
+      localStorage.setItem(VIEW_KEY, next)
+    } catch {
+      /* not remembered */
+    }
+  }, [])
+  const openEditor = useCallback(() => switchView('edit'), [switchView])
+
+  const reviewSide = useMemo(
+    () => (
+      <ProcessingPanel
+        status={processing.status}
+        cleanup={processing.cleanup}
+        onCancel={onProcessingCancel}
+        onRetry={onProcessingRetry}
+      />
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [processing.status, processing.cleanup],
+  )
+
   // processing panel + library panel, one stable element for the same reason
   const sidebarExtras = useMemo(
     () => (
@@ -1370,6 +1432,14 @@ function App() {
           onDelete={removeProject}
           onNewFromFolder={openFolderDialog}
         />
+        <div className="seg-toggle view-switch" role="group" aria-label="View">
+          <button className={view === 'edit' ? 'active' : ''} onClick={() => switchView('edit')}>
+            Edit
+          </button>
+          <button className={view === 'review' ? 'active' : ''} onClick={() => switchView('review')}>
+            Review
+          </button>
+        </div>
         <span className={`badge ${health?.ffmpeg ? 'good' : 'bad'}`}>
           {health?.ffmpeg ? 'backend ok' : 'backend down'}
         </span>
@@ -1378,232 +1448,244 @@ function App() {
 
       {error && <p className="bad error-box">{error}</p>}
 
-      <div className="reel-layout">
-        <ReelSidebar
+      {view === 'review' && reel && (
+        <ReviewScreen
+          reel={reel}
           clips={clips}
-          activeId={activeId}
-          busyIds={sidebarBusyIds}
-          stageText={stageText}
-          progressMsg={progressMsg}
-          pageSize={PAGE_SIZE}
-          model={model}
-          onSelect={(id) => goToClip(id, 0)}
-          onReorder={onReorder}
-          onRemove={onRemoveClip}
-          onAddVideos={onAddVideos}
-          onTranscribeAll={onTranscribeAll}
-          onStopTranscribe={onStopTranscribe}
-        >
-          {sidebarExtras}
-        </ReelSidebar>
+          side={reviewSide}
+          onInsertAsset={insertAssetAt}
+          onOpenEditor={openEditor}
+        />
+      )}
 
-        <div className="editor">
-          {!project && (
-            <section className="panel muted">
-              Add videos with “+ Add videos”, then select one to start editing.
-              {!clips.length && (
-                <div className="start-folder">
-                  <button onClick={openFolderDialog}>New video from folder…</button>
-                </div>
-              )}
-            </section>
-          )}
+      {(view === 'edit' || !reel) && (
+        <div className="reel-layout">
+          <ReelSidebar
+            clips={clips}
+            activeId={activeId}
+            busyIds={sidebarBusyIds}
+            stageText={stageText}
+            progressMsg={progressMsg}
+            pageSize={PAGE_SIZE}
+            model={model}
+            onSelect={(id) => goToClip(id, 0)}
+            onReorder={onReorder}
+            onRemove={onRemoveClip}
+            onAddVideos={onAddVideos}
+            onTranscribeAll={onTranscribeAll}
+            onStopTranscribe={onStopTranscribe}
+          >
+            {sidebarExtras}
+          </ReelSidebar>
 
-          {project && (
-            <>
-              <section className="panel controls">
-                {/* library-asset clips have nothing to transcribe — hide those controls */}
-                {!project.asset_id && (
-                  <>
-                    <label>
-                      Model{' '}
-                      <select value={model} onChange={onModel} disabled={activeBusy}>
-                        {MODELS.map((m) => (
-                          <option key={m} value={m}>
-                            {m}
-                            {m === 'medium' || m === 'large-v3' ? ' (better TR)' : ''}
-                            {m === 'large-v3-turbo' ? ' (fast, near-equal TR)' : ''}
-                          </option>
+          <div className="editor">
+            {!project && (
+              <section className="panel muted">
+                Add videos with “+ Add videos”, then select one to start editing.
+                {!clips.length && (
+                  <div className="start-folder">
+                    <button onClick={openFolderDialog}>New video from folder…</button>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {project && (
+              <>
+                <section className="panel controls">
+                  {/* library-asset clips have nothing to transcribe — hide those controls */}
+                  {!project.asset_id && (
+                    <>
+                      <label>
+                        Model{' '}
+                        <select value={model} onChange={onModel} disabled={activeBusy}>
+                          {MODELS.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                              {m === 'medium' || m === 'large-v3' ? ' (better TR)' : ''}
+                              {m === 'large-v3-turbo' ? ' (fast, near-equal TR)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Language{' '}
+                        <select
+                          value={language}
+                          onChange={(e) => setLanguage(e.target.value)}
+                          disabled={activeBusy}
+                        >
+                          <option value="auto">auto</option>
+                          <option value="tr">Turkish</option>
+                          <option value="en">English</option>
+                        </select>
+                      </label>
+                      <button onClick={onTranscribeActive} disabled={activeBusy}>
+                        {activeBusy ? 'working…' : transcribed ? 'Re-transcribe' : 'Transcribe'}
+                      </button>
+                      {activeBusy && busyIds.includes(activeId ?? '') && (
+                        <div className="progress">
+                          <div className="bar" style={{ width: `${Math.round(progress * 100)}%` }} />
+                          <span className="progress-label">{progressMsg} · {model}</span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                  <div className="meta">
+                    {project.asset_id && <span title="library asset">★ </span>}
+                    <strong>{project.name}</strong> · {project.duration?.toFixed(1)}s ·{' '}
+                    {project.width}×{project.height} · {project.status}
+                    {project.language && ` · ${project.language}`}
+                  </div>
+                </section>
+
+                <div className="workspace">
+                  <section className="panel pane video-pane">
+                    <div className="video-wrap">
+                      <video
+                        ref={videoRef}
+                        className="video"
+                        controls
+                        src={proxyUrl(activeId ?? project.id)}
+                        key={playerKey}
+                        data-clip={activeId ?? project.id}
+                        onTimeUpdate={onTimeUpdate}
+                        onLoadedMetadata={onVideoLoaded}
+                        onEnded={onVideoEnded}
+                      />
+                      {activeSub && <div className="subtitle-overlay">{activeSub}</div>}
+                    </div>
+                    {/* Preload the rest of this part's clips so switching doesn't wait on
+                        the network — the main player gets them from cache on swap. Other
+                        parts cost nothing until you open them. */}
+                    <div className="clip-preloaders" aria-hidden="true">
+                      {pageClips
+                        .filter((c) => c.id !== activeId)
+                        .map((c) => (
+                          <video key={c.id} src={proxyUrl(c.id)} preload="auto" muted tabIndex={-1} />
                         ))}
-                      </select>
+                    </div>
+                    <label className="check inline cc-toggle">
+                      <input
+                        type="checkbox"
+                        checked={subs}
+                        onChange={(e) => setSubs(e.target.checked)}
+                      />
+                      Subtitles on video
                     </label>
-                    <label>
-                      Language{' '}
-                      <select
-                        value={language}
-                        onChange={(e) => setLanguage(e.target.value)}
-                        disabled={activeBusy}
-                      >
-                        <option value="auto">auto</option>
-                        <option value="tr">Turkish</option>
-                        <option value="en">English</option>
-                      </select>
-                    </label>
-                    <button onClick={onTranscribeActive} disabled={activeBusy}>
-                      {activeBusy ? 'working…' : transcribed ? 'Re-transcribe' : 'Transcribe'}
-                    </button>
-                    {activeBusy && busyIds.includes(activeId ?? '') && (
-                      <div className="progress">
-                        <div className="bar" style={{ width: `${Math.round(progress * 100)}%` }} />
-                        <span className="progress-label">{progressMsg} · {model}</span>
+                  </section>
+
+                  <section className="panel pane transcript-pane">
+                    <h2>Transcript</h2>
+                    <ReelTranscript
+                      data={reelTranscript}
+                      activeId={activeId}
+                      currentTime={currentTime}
+                      onSeekClip={onSeekClip}
+                      onApplyEdit={onApplyClipEdit}
+                      onSetHiddenWords={onSetClipHiddenWords}
+                      onEditWord={onEditClipWord}
+                      history={history}
+                    />
+                  </section>
+                </div>
+
+                {timeline && timeline.clips.length > 0 && (
+                  <section className="panel reel-timeline-panel">
+                    <div className="panel-head">
+                      <h2>Reel timeline</h2>
+                      <div className="head-tools">
+                        <label className="check inline">
+                          <input
+                            type="checkbox"
+                            checked={preview}
+                            onChange={(e) => setPreview(e.target.checked)}
+                          />
+                          Preview (skip cuts on playback)
+                        </label>
+                        {totals && (
+                          <span className="stats">
+                            {totals.n_clips} clips · {totals.original_s}s →{' '}
+                            {totals.final_s}s final (−{totals.removed_s}s)
+                          </span>
+                        )}
+                        {transcribed && (
+                          <a className="export-btn" href={fcpxmlUrl(project.id)}>
+                            Export clip
+                          </a>
+                        )}
+                        <a className="export-btn" href={reelFcpxmlUrl(timeline.reel.id)}>
+                          Export FCPXML
+                        </a>
+                      </div>
+                    </div>
+                    {pageCount > 1 && (
+                      <div className="pager">
+                        <button
+                          className="pager-arrow"
+                          onClick={() => setCurrentPage(Math.max(0, page - 1))}
+                          disabled={page === 0}
+                        >
+                          ‹
+                        </button>
+                        <span className="pager-label">
+                          Part {page + 1} / {pageCount}
+                        </span>
+                        <div className="page-dots">
+                          {Array.from({ length: pageCount }, (_, i) => (
+                            <button
+                              key={i}
+                              className={`page-dot${i === page ? ' active' : ''}`}
+                              onClick={() => setCurrentPage(i)}
+                              title={`Part ${i + 1}`}
+                            />
+                          ))}
+                        </div>
+                        <button
+                          className="pager-arrow"
+                          onClick={() => setCurrentPage(Math.min(pageCount - 1, page + 1))}
+                          disabled={page === pageCount - 1}
+                        >
+                          ›
+                        </button>
                       </div>
                     )}
-                  </>
+                    <ReelTimeline
+                      reelId={timeline.reel.id}
+                      clips={pageClips}
+                      clipIds={pageClipIds}
+                      activeId={activeId}
+                      globalTime={globalTime}
+                      audioRev={audioRev}
+                      disabledJunctions={timeline.reel.disabled_junctions ?? []}
+                      onScrub={onScrub}
+                      onClipCutsChange={onClipCutsChange}
+                      onRemoveClip={onRemoveClip}
+                      onToggleJunction={onToggleJunction}
+                      onInsertAsset={onInsertAssetAt}
+                      onSplitClip={onSplitClip}
+                      onMergeClips={onMergeClips}
+                      videoRef={videoRef}
+                      history={history}
+                    />
+                    {transcribed && cutParams && (
+                      <SilenceControls
+                        params={scope === 'all' && reel ? reel.default_cut_params : cutParams}
+                        stats={stats}
+                        busy={cutBusy}
+                        scope={scope}
+                        onScopeChange={setScope}
+                        onChange={applyParams}
+                        onReset={onResetCuts}
+                      />
+                    )}
+                  </section>
                 )}
-                <div className="meta">
-                  {project.asset_id && <span title="library asset">★ </span>}
-                  <strong>{project.name}</strong> · {project.duration?.toFixed(1)}s ·{' '}
-                  {project.width}×{project.height} · {project.status}
-                  {project.language && ` · ${project.language}`}
-                </div>
-              </section>
-
-              <div className="workspace">
-                <section className="panel pane video-pane">
-                  <div className="video-wrap">
-                    <video
-                      ref={videoRef}
-                      className="video"
-                      controls
-                      src={proxyUrl(activeId ?? project.id)}
-                      key={playerKey}
-                      data-clip={activeId ?? project.id}
-                      onTimeUpdate={onTimeUpdate}
-                      onLoadedMetadata={onVideoLoaded}
-                      onEnded={onVideoEnded}
-                    />
-                    {activeSub && <div className="subtitle-overlay">{activeSub}</div>}
-                  </div>
-                  {/* Preload the rest of this part's clips so switching doesn't wait on
-                      the network — the main player gets them from cache on swap. Other
-                      parts cost nothing until you open them. */}
-                  <div className="clip-preloaders" aria-hidden="true">
-                    {pageClips
-                      .filter((c) => c.id !== activeId)
-                      .map((c) => (
-                        <video key={c.id} src={proxyUrl(c.id)} preload="auto" muted tabIndex={-1} />
-                      ))}
-                  </div>
-                  <label className="check inline cc-toggle">
-                    <input
-                      type="checkbox"
-                      checked={subs}
-                      onChange={(e) => setSubs(e.target.checked)}
-                    />
-                    Subtitles on video
-                  </label>
-                </section>
-
-                <section className="panel pane transcript-pane">
-                  <h2>Transcript</h2>
-                  <ReelTranscript
-                    data={reelTranscript}
-                    activeId={activeId}
-                    currentTime={currentTime}
-                    onSeekClip={onSeekClip}
-                    onApplyEdit={onApplyClipEdit}
-                    onSetHiddenWords={onSetClipHiddenWords}
-                    onEditWord={onEditClipWord}
-                    history={history}
-                  />
-                </section>
-              </div>
-
-              {timeline && timeline.clips.length > 0 && (
-                <section className="panel reel-timeline-panel">
-                  <div className="panel-head">
-                    <h2>Reel timeline</h2>
-                    <div className="head-tools">
-                      <label className="check inline">
-                        <input
-                          type="checkbox"
-                          checked={preview}
-                          onChange={(e) => setPreview(e.target.checked)}
-                        />
-                        Preview (skip cuts on playback)
-                      </label>
-                      {totals && (
-                        <span className="stats">
-                          {totals.n_clips} clips · {totals.original_s}s →{' '}
-                          {totals.final_s}s final (−{totals.removed_s}s)
-                        </span>
-                      )}
-                      {transcribed && (
-                        <a className="export-btn" href={fcpxmlUrl(project.id)}>
-                          Export clip
-                        </a>
-                      )}
-                      <a className="export-btn" href={reelFcpxmlUrl(timeline.reel.id)}>
-                        Export FCPXML
-                      </a>
-                    </div>
-                  </div>
-                  {pageCount > 1 && (
-                    <div className="pager">
-                      <button
-                        className="pager-arrow"
-                        onClick={() => setCurrentPage(Math.max(0, page - 1))}
-                        disabled={page === 0}
-                      >
-                        ‹
-                      </button>
-                      <span className="pager-label">
-                        Part {page + 1} / {pageCount}
-                      </span>
-                      <div className="page-dots">
-                        {Array.from({ length: pageCount }, (_, i) => (
-                          <button
-                            key={i}
-                            className={`page-dot${i === page ? ' active' : ''}`}
-                            onClick={() => setCurrentPage(i)}
-                            title={`Part ${i + 1}`}
-                          />
-                        ))}
-                      </div>
-                      <button
-                        className="pager-arrow"
-                        onClick={() => setCurrentPage(Math.min(pageCount - 1, page + 1))}
-                        disabled={page === pageCount - 1}
-                      >
-                        ›
-                      </button>
-                    </div>
-                  )}
-                  <ReelTimeline
-                    reelId={timeline.reel.id}
-                    clips={pageClips}
-                    clipIds={pageClipIds}
-                    activeId={activeId}
-                    globalTime={globalTime}
-                    audioRev={audioRev}
-                    disabledJunctions={timeline.reel.disabled_junctions ?? []}
-                    onScrub={onScrub}
-                    onClipCutsChange={onClipCutsChange}
-                    onRemoveClip={onRemoveClip}
-                    onToggleJunction={onToggleJunction}
-                    onInsertAsset={onInsertAssetAt}
-                    onSplitClip={onSplitClip}
-                    onMergeClips={onMergeClips}
-                    videoRef={videoRef}
-                    history={history}
-                  />
-                  {transcribed && cutParams && (
-                    <SilenceControls
-                      params={scope === 'all' && reel ? reel.default_cut_params : cutParams}
-                      stats={stats}
-                      busy={cutBusy}
-                      scope={scope}
-                      onScopeChange={setScope}
-                      onChange={applyParams}
-                      onReset={onResetCuts}
-                    />
-                  )}
-                </section>
-              )}
-            </>
-          )}
+              </>
+            )}
+          </div>
         </div>
-      </div>
+      )}
       {folderOpen && (
         <FolderImportDialog
           model={model}
