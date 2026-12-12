@@ -428,6 +428,55 @@ class TestUndoResend:
         assert spans(out) == approx_spans([(s + 0.02, e - 0.02) for s, e in BASE])
         assert storage.load_project(clip).restored_spans == []
 
+    def test_undo_delete_after_settings_round_trip(self, client, clip):
+        """delete → setting change → setting back (the undo of that step) → undo
+        the delete. The re-sent list then differs from what the server holds in
+        that one cut only; it is the old automatic cut and follows again."""
+        cuts = put_params(client, clip)["cuts"]
+        put_cuts(client, clip, [c for c in cuts if abs(c["start"] - 5.08) > EPS])
+        put_params(client, clip, pad_ms=200)
+        back = put_params(client, clip, pad_ms=80)["cuts"]
+        assert not covers(back, (5.0, 6.0))
+
+        put_cuts(client, clip, cuts)  # undo the delete
+        out = put_params(client, clip, pad_ms=160)["cuts"]
+        assert spans(out) == approx_spans([(s + 0.08, e - 0.08) for s, e in BASE])
+        assert all(c["source"] == "auto" for c in out)
+        assert storage.load_project(clip).restored_spans == []
+        assert_clean(storage.load_project(clip))
+
+    @pytest.mark.parametrize("new_end", [2.5, 2.97])  # shrunk / grown by hand
+    def test_undo_resize_after_settings_round_trip(self, client, clip, new_end):
+        cuts = put_params(client, clip)["cuts"]
+        edited = [dict(c) for c in cuts]
+        edited[0]["end"] = new_end
+        put_cuts(client, clip, edited)
+        put_params(client, clip, pad_ms=200)
+        back = put_params(client, clip, pad_ms=80)["cuts"]
+        mine = next(c for c in back if c["id"] == edited[0]["id"])
+        assert (mine["start"], mine["end"], mine["source"]) == (2.08, new_end, "manual")
+
+        put_cuts(client, clip, cuts)  # undo the resize
+        out = put_params(client, clip, pad_ms=160)["cuts"]
+        assert spans(out) == approx_spans([(s + 0.08, e - 0.08) for s, e in BASE])
+        assert all(c["source"] == "auto" for c in out)
+        assert storage.load_project(clip).restored_spans == []
+        assert_clean(storage.load_project(clip))
+
+    def test_hand_resize_onto_old_automatic_bounds_stays_the_users(self, client, clip):
+        """The latest recompute has an automatic cut in this pause; dragging it
+        by hand to where an older setting had put it is still a hand edit."""
+        put_params(client, clip)  # pad 80: (2.08, 2.92)
+        cuts = put_params(client, clip, pad_ms=200)["cuts"]  # (2.2, 2.8)
+        assert spans(cuts)[0] == pytest.approx((2.2, 2.8))
+        edited = [dict(c) for c in cuts]
+        edited[0]["start"], edited[0]["end"] = 2.08, 2.92
+        put_cuts(client, clip, edited)
+        out = put_params(client, clip, pad_ms=100)["cuts"]
+        mine = next(c for c in out if c["id"] == edited[0]["id"])
+        assert (mine["start"], mine["end"], mine["source"]) == (2.08, 2.92, "manual")
+        assert spans(out)[1:] == approx_spans([(s + 0.02, e - 0.02) for s, e in BASE[1:]])
+
     def test_resent_original_after_many_recomputes_is_still_cut(self, client, clip):
         """Past the remembered history an old list reads as user cuts — the
         re-sent cut is still honoured (cut, not dropped; restored cleared)."""

@@ -201,12 +201,20 @@ def split_user_cuts(
     a settings change) — both are untouched automatic cuts; `user` is everything
     else (created, resized, moved, or anything marked manual).
 
-    An older recompute only counts when the list as a whole reads as a snapshot
-    of it: ≥ 2 cuts, and a majority of the automatic cuts that don't match the
-    latest one, match that same older recompute. A lone hand-resized cut whose
-    edge happens to land near some old automatic edge stays the user's."""
+    An older recompute counts in two cases:
+      * the list as a whole reads as a snapshot of it: ≥ 2 cuts, and a majority
+        of the automatic cuts that don't match the latest one, match that same
+        older recompute;
+      * a single cut has exactly an older automatic cut's bounds and sits where
+        the latest recompute emitted no automatic cut at all (the pause was the
+        user's then: deleted, resized or replaced by hand). That is the old
+        automatic cut coming back — an undo of that hand edit after the
+        settings changed in between — so it follows the settings again.
+    A lone hand-resized cut whose edge happens to land near some old automatic
+    edge stays the user's: it overlaps the latest automatic cut of its pause."""
     hist = auto_baselines(project)
-    latest = _SpanIndex(hist[-1] if hist else [])
+    latest_spans = hist[-1] if hist else []
+    latest = _SpanIndex(latest_spans)
     current: list[CutRegion] = []
     rest: list[CutRegion] = []
     for c in project.cuts:
@@ -215,14 +223,22 @@ def split_user_cuts(
         else:
             rest.append(c)
     cand = [c for c in rest if c.source == CutSource.auto]
+    older = [_SpanIndex(h) for h in hist[:-1]]
     best: list[CutRegion] = []
-    for h in hist[:-1]:
-        idx = _SpanIndex(h)
+    for idx in older:
         m = [c for c in cand if idx.has(c.start, c.end)]
         if len(m) > len(best):
             best = m
     stale = best if len(best) >= 2 and 2 * len(best) >= len(cand) else []
     stale_ids = {id(c) for c in stale}
+    for c in cand:
+        if id(c) in stale_ids:
+            continue
+        if any(_overlap(c.start, c.end, a, b) > SPAN_TOL for a, b in latest_spans):
+            continue
+        if any(idx.has(c.start, c.end) for idx in older):
+            stale.append(c)
+            stale_ids.add(id(c))
     user = [c for c in rest if id(c) not in stale_ids]
     return current, stale, user
 
