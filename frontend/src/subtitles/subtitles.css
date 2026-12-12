@@ -6,6 +6,8 @@
   grid-template-columns: minmax(0, 1fr) clamp(380px, 34vw, 560px);
   gap: 16px;
   align-items: start;
+  /* fades in after a switch of screens: its opacity only, so nothing moves */
+  animation: kc-fade var(--t) var(--ease);
 }
 
 @media (max-width: 1100px) {
@@ -54,7 +56,14 @@
 
 /* the panel the keys go to */
 .st-active {
-  box-shadow: 0 0 0 2px #4da3ff55;
+  border-color: var(--accent-line);
+  box-shadow:
+    0 0 0 2px var(--accent-soft-2),
+    var(--shadow-1);
+}
+
+.st-table {
+  border-radius: var(--r-sm);
 }
 
 .st-head {
@@ -117,7 +126,8 @@
   padding: 0 4px;
   border: 1px solid currentColor;
   border-radius: 3px;
-  font-family: var(--mono);
+  background: transparent;
+  color: inherit;
   font-size: 0.68rem;
   opacity: 0.7;
 }
@@ -139,7 +149,7 @@
 }
 
 .st-file a {
-  color: #4a90d9;
+  color: var(--info);
 }
 
 /* ── the list ── */
@@ -151,16 +161,17 @@
   flex-wrap: wrap;
   gap: 6px 12px;
   margin: 8px 0 6px;
+  padding: 0 8px 0 4px;
 }
 
 .st-cols {
   display: grid;
   gap: 0 10px;
   padding: 4px 8px 4px 10px;
-  border-bottom: 1px solid #8885;
-  font-size: 0.72rem;
+  border-bottom: 1px solid var(--line-strong);
+  font-size: 0.7rem;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   opacity: 0.75;
 }
@@ -188,7 +199,7 @@
   gap: 0 10px;
   box-sizing: border-box;
   padding: 6px 8px 6px 7px;
-  border-bottom: 1px solid #8883;
+  border-bottom: 1px solid var(--line);
   border-left: 3px solid transparent;
   font-size: 0.85rem;
   line-height: 1.25;
@@ -197,20 +208,20 @@
 }
 
 .st-row:hover {
-  background: #8881;
+  background: var(--fill-1);
 }
 
 .st-row.look {
-  border-left-color: #e67e22;
+  border-left-color: var(--warn);
 }
 
 .st-row.current {
-  background: #1e3a5f1f;
+  background: var(--accent-soft);
 }
 
 .st-row.selected {
-  background: #1e3a5f40;
-  border-left-color: #4da3ff;
+  background: var(--accent-soft-2);
+  border-left-color: var(--accent);
 }
 
 .st-time {
@@ -227,7 +238,7 @@
 }
 
 .st-saving {
-  color: #4a90d9;
+  color: var(--info);
   font-family: var(--sans);
 }
 
@@ -271,7 +282,7 @@
 .st-flags {
   overflow: hidden;
   text-overflow: ellipsis;
-  color: #d35400;
+  color: var(--warn);
 }
 
 .st-pen {
@@ -306,9 +317,9 @@
   width: 100%;
   min-height: 3.4em;
   padding: 4px 6px;
-  border: 1px solid #4da3ff;
-  border-radius: 5px;
-  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
   color: var(--text-h);
   font: inherit;
   resize: none;
@@ -370,8 +381,9 @@
 
 .st-card {
   padding: 10px 12px;
-  border: 1px solid #8885;
-  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
 }
 
 .st-card-head {
@@ -399,13 +411,13 @@
 
 .st-heard,
 .st-old {
-  color: #c0392b;
+  color: var(--danger);
   text-decoration: line-through;
 }
 
 .st-suggest,
 .st-new {
-  color: #1a8917;
+  color: var(--ok);
   font-weight: 600;
   text-decoration: none;
 }
@@ -413,7 +425,7 @@
 .st-unclear {
   padding: 0 2px;
   border-radius: 3px;
-  background: #e67e2244;
+  background: var(--warn-soft);
   color: inherit;
 }
 
@@ -439,9 +451,9 @@
 .st-type input {
   flex: 1 1 200px;
   padding: 4px 6px;
-  border: 1px solid #4da3ff;
-  border-radius: 5px;
-  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
   color: var(--text-h);
   font: inherit;
 }
@@ -462,7 +474,7 @@
 }
 
 .st-fix-group {
-  border-bottom: 1px solid #8883;
+  border-bottom: 1px solid var(--line);
 }
 
 .st-fix-row {
@@ -521,7 +533,7 @@
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 0 8px;
   padding: 5px 0;
-  border-bottom: 1px solid #8883;
+  border-bottom: 1px solid var(--line);
   font-size: 0.85rem;
 }
 
@@ -541,8 +553,9 @@
   gap: 6px;
   margin: 6px 0;
   padding: 8px 10px;
-  border: 1px solid #8885;
-  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
   font-size: 0.85rem;
 }
 
@@ -555,10 +568,8 @@
 
 .st-term-form input {
   padding: 3px 6px;
-  border: 1px solid #8886;
-  border-radius: 5px;
-  background: var(--bg);
-  color: var(--text-h);
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
   font: inherit;
 }
 

@@ -72,6 +72,7 @@ import { SubtitlesScreen } from './subtitles/SubtitlesScreen'
 import { SUBTITLES_READY } from './subtitles/ready'
 import { ShortsScreen } from './shorts/ShortsScreen'
 import { SHORTS_READY } from './shorts/ready'
+import { ThemeToggle } from './components/ThemeToggle'
 import './App.css'
 
 const MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo']
@@ -1459,11 +1460,12 @@ function App() {
             </button>
           ))}
         </div>
+        <span className="tagline">from raw clips to a finished video</span>
         <span className={`badge ${health?.ffmpeg ? 'good' : 'bad'}`}>
           {health?.ffmpeg ? 'backend ok' : 'backend down'}
         </span>
+        <ThemeToggle />
       </header>
-      <p className="tagline">from raw clips to a finished video</p>
 
       {error && <p className="bad error-box">{error}</p>}
 

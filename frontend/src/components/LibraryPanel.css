@@ -38,15 +38,7 @@
   box-sizing: border-box;
   font-size: 0.85rem;
   padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid #8885;
-  background: transparent;
-  color: inherit;
-}
-
-.lib-search input:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 0;
+  border-radius: var(--r-sm);
 }
 
 .lib-chips {
@@ -58,9 +50,9 @@
 .lib-chip {
   font-size: 0.72rem;
   line-height: 1.2;
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid #8885;
+  border: 1px solid var(--line-strong);
   background: transparent;
   color: inherit;
   cursor: pointer;
@@ -71,11 +63,12 @@
 }
 
 .lib-chip:hover {
-  border-color: var(--accent-border);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 
 .lib-chip[aria-pressed='true'] {
-  background: var(--accent-bg);
+  background: var(--accent-soft-2);
   border-color: var(--accent);
   color: var(--text-h);
 }
@@ -99,10 +92,7 @@
 .lib-sortbar select {
   font-size: 0.75rem;
   padding: 2px 4px;
-  border-radius: 6px;
-  border: 1px solid #8885;
-  background: transparent;
-  color: inherit;
+  border-radius: var(--r-xs);
 }
 
 .lib-link-btn {
@@ -135,7 +125,7 @@
 }
 
 .lib-grid.drag-over {
-  outline: 2px dashed #1e3a5f;
+  outline: 2px dashed var(--accent);
   outline-offset: -2px;
 }
 
@@ -147,17 +137,19 @@
 
 .lib-card {
   position: relative;
-  border: 1px solid #8883;
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
   overflow: hidden;
   cursor: grab;
   /* off-screen cards cost nothing until scrolled to */
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
+  transition: border-color var(--t-fast) var(--ease);
 }
 
 .lib-card:hover {
-  border-color: #8887;
+  border-color: var(--line-strong);
 }
 
 .lib-card.selected {
@@ -189,7 +181,7 @@
   justify-content: center;
   width: 100%;
   aspect-ratio: 16 / 10;
-  background: #16243d;
+  background: var(--surface-3);
   overflow: hidden;
 }
 
@@ -257,8 +249,12 @@
   transition: opacity 0.1s;
 }
 
+.lib-star:hover {
+  background: rgba(0, 0, 0, 0.65);
+}
+
 .lib-star.on {
-  color: #ffc233;
+  color: var(--gold);
   opacity: 1;
 }
 
@@ -292,23 +288,30 @@
   width: 24px;
   height: 22px;
   padding: 0;
-  border: 1px solid #1e3a5f;
-  background: #1e3a5f;
+  border: 1px solid transparent;
+  background: var(--grad-a);
   color: #fff;
-  border-radius: 6px;
+  border-radius: var(--r-xs);
   cursor: pointer;
   font-size: 0.85rem;
   line-height: 1;
 }
 
 .lib-over {
-  background: #3d2a5f;
-  border-color: #3d2a5f;
+  background: #8e44ad; /* the colour an overlay has on the seek bar */
 }
 
 .lib-insert:hover,
 .lib-over:hover {
-  filter: brightness(1.25);
+  filter: brightness(1.2);
+}
+
+.lib-insert:hover {
+  background: var(--grad-a);
+}
+
+.lib-over:hover {
+  background: #8e44ad;
 }
 
 /* details of the selected asset */
@@ -317,8 +320,9 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border: 1px solid var(--accent-border);
-  border-radius: 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
   font-size: 0.78rem;
 }
 
@@ -335,14 +339,14 @@
   font-weight: 600;
   padding: 3px 5px;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: var(--r-xs);
   background: transparent;
   color: var(--text-h);
 }
 
 .lib-name-input:hover,
 .lib-name-input:focus {
-  border-color: #8886;
+  border-color: var(--line-strong);
 }
 
 .lib-icon-btn {
@@ -358,6 +362,7 @@
 
 .lib-icon-btn:hover {
   opacity: 1;
+  background: transparent;
 }
 
 .lib-preview video,
@@ -386,7 +391,7 @@
   height: 22px;
   margin: 0 7px;
   border-radius: 4px;
-  background: #8883;
+  background: var(--fill-2);
   cursor: pointer;
   touch-action: none;
 }
@@ -407,7 +412,7 @@
   bottom: -2px;
   width: 2px;
   margin-left: -1px;
-  background: #ffc233;
+  background: var(--gold);
   pointer-events: none;
 }
 
@@ -449,11 +454,7 @@
 .lib-folder button {
   font-size: 0.72rem;
   padding: 3px 7px;
-  border-radius: 6px;
-  border: 1px solid #8885;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+  border-radius: var(--r-xs);
 }
 
 .lib-trim-buttons button:disabled,
@@ -466,15 +467,28 @@
 .lib-inspector-actions button.lib-primary,
 .lib-form-buttons button.lib-primary,
 .lib-folder button.lib-primary {
-  background: #1e3a5f;
-  border-color: #1e3a5f;
-  color: #fff;
+  border-color: transparent;
+  background: var(--grad);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.lib-inspector-actions button.lib-primary:hover:not(:disabled),
+.lib-form-buttons button.lib-primary:hover:not(:disabled),
+.lib-folder button.lib-primary:hover:not(:disabled) {
+  background: var(--grad);
+  filter: brightness(1.12);
 }
 
 .lib-inspector-actions button.lib-danger {
   margin-left: auto;
-  color: #c0392b;
-  border-color: #c0392b88;
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: transparent;
+}
+
+.lib-inspector-actions button.lib-danger:hover {
+  background: var(--danger-soft);
 }
 
 .lib-facts {
@@ -496,8 +510,9 @@
   align-items: center;
   gap: 4px;
   padding: 3px;
-  border: 1px solid #8884;
-  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
 }
 
 .lib-tag {
@@ -533,6 +548,7 @@
   background: transparent;
   color: inherit;
   padding: 2px;
+  box-shadow: none;
 }
 
 .lib-tag-input:focus {
@@ -556,8 +572,9 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border: 1px solid #8884;
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
   font-size: 0.75rem;
 }
 
@@ -572,10 +589,8 @@
 .lib-field input {
   font-size: 0.78rem;
   padding: 4px 6px;
-  border: 1px solid #8885;
-  border-radius: 5px;
-  background: transparent;
-  color: inherit;
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
   min-width: 0;
 }
 
@@ -599,15 +614,18 @@
 .lib-progress {
   width: 100%;
   height: 6px;
-  border-radius: 3px;
-  background: #8883;
+  border-radius: 999px;
+  background: var(--fill-2);
   overflow: hidden;
 }
 
 .lib-progress span {
+  position: relative;
   display: block;
   height: 100%;
-  background: var(--accent);
+  border-radius: inherit;
+  background: var(--grad);
+  overflow: hidden;
   transition: width 0.2s;
 }
 
@@ -651,10 +669,8 @@
   font-size: 0.72rem;
   font-family: var(--mono);
   padding: 4px 6px;
-  border: 1px solid #8885;
-  border-radius: 5px;
-  background: transparent;
-  color: inherit;
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
 }
 
 .lib-hint {

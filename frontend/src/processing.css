@@ -5,14 +5,16 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid #8884;
-  border-radius: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
   font-size: 0.8rem;
   flex: 0 0 auto;
   /* never crowd out the clip list above it */
   max-height: 38vh;
   overflow-y: auto;
+  animation: kc-rise var(--t) var(--ease);
 }
 
 .proc-head {
@@ -23,17 +25,14 @@
 
 .proc-head strong {
   flex: 1 1 auto;
+  color: var(--text-h);
 }
 
 .proc-cancel,
 .proc-retry {
   font-size: 0.78rem;
   padding: 2px 8px;
-  border-radius: 5px;
-  border: 1px solid #8886;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+  border-radius: var(--r-xs);
 }
 
 .proc-cancel:disabled {
@@ -52,16 +51,24 @@
   padding: 0 2px;
 }
 
+.proc-close:hover {
+  opacity: 1;
+  background: transparent;
+}
+
 .proc-bar {
   height: 5px;
-  border-radius: 3px;
-  background: #8883;
+  border-radius: 999px;
+  background: var(--fill-2);
   overflow: hidden;
 }
 
 .proc-fill {
+  position: relative;
   height: 100%;
-  background: #3b82f6;
+  border-radius: inherit;
+  background: var(--grad);
+  overflow: hidden;
   transition: width 0.3s ease;
 }
 
@@ -118,20 +125,20 @@
 }
 
 .proc-clip.st-done .proc-stage {
-  color: #1a8917;
+  color: var(--ok);
   opacity: 1;
 }
 
 .proc-clip.st-error .proc-stage,
 .proc-step.st-error {
-  color: #c0392b;
+  color: var(--danger);
   opacity: 1;
 }
 
 .proc-clip.st-transcribing .proc-stage,
 .proc-clip.st-audio .proc-stage,
 .proc-clip.st-cutting .proc-stage {
-  color: #3b82f6;
+  color: var(--info);
   opacity: 1;
 }
 
@@ -146,7 +153,7 @@
 }
 
 .proc-error {
-  color: #c0392b;
+  color: var(--danger);
   overflow-wrap: anywhere;
 }
 
@@ -166,12 +173,13 @@
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: #0008;
+  background: rgba(5, 7, 12, 0.62);
   display: flex;
   align-items: flex-start;
   justify-content: center;
   padding: 8vh 16px 16px;
   box-sizing: border-box;
+  animation: kc-fade var(--t) var(--ease);
 }
 
 .fi-dialog {
@@ -181,13 +189,14 @@
   flex-direction: column;
   gap: 10px;
   padding: 18px 20px;
-  border-radius: 10px;
-  border: 1px solid #8886;
-  background: var(--bg);
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--pop-bg);
   color: var(--text-h);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-pop);
   box-sizing: border-box;
   font-size: 0.9rem;
+  animation: kc-pop var(--t) var(--ease);
 }
 
 .fi-dialog h2 {
@@ -214,11 +223,7 @@
 .fi-dialog button {
   font: inherit;
   padding: 5px 12px;
-  border-radius: 6px;
-  border: 1px solid #8886;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
+  border-radius: var(--r-sm);
 }
 
 .fi-dialog button:disabled {
@@ -227,9 +232,16 @@
 }
 
 .fi-dialog button.fi-start {
-  background: #1e3a5f;
-  border-color: #1e3a5f;
-  color: #fff;
+  border-color: transparent;
+  background: var(--grad);
+  color: var(--on-accent);
+  font-weight: 600;
+  box-shadow: var(--glow);
+}
+
+.fi-dialog button.fi-start:hover:not(:disabled) {
+  background: var(--grad);
+  filter: brightness(1.12);
 }
 
 .fi-list {
@@ -239,8 +251,9 @@
   overflow-y: auto;
   min-height: 0;
   flex: 1 1 auto;
-  border: 1px solid #8884;
-  border-radius: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
 }
 
 .fi-list li {
@@ -252,7 +265,7 @@
 }
 
 .fi-list li:nth-child(even) {
-  background: #8881;
+  background: var(--fill-1);
 }
 
 .fi-i {
@@ -315,10 +328,17 @@
 .start-folder button {
   font: inherit;
   font-size: 0.9rem;
+  font-weight: 600;
   padding: 6px 14px;
-  border-radius: 6px;
-  border: 1px solid #1e3a5f;
-  background: #1e3a5f;
-  color: #fff;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: var(--grad);
+  color: var(--on-accent);
   cursor: pointer;
+  box-shadow: var(--glow);
+}
+
+.start-folder button:hover:not(:disabled) {
+  background: var(--grad);
+  filter: brightness(1.12);
 }

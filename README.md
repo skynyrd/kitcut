@@ -31,6 +31,9 @@ The first run installs the Python and npm dependencies and builds the interface 
 minutes); later runs only redo what changed. kitcut then runs as one server on
 http://127.0.0.1:8000 and opens it in your browser. Ctrl-C (or closing the window) stops it.
 
+The interface is dark or light with your system; the round button at the right of the header
+fixes it to dark or light (a third click follows the system again).
+
 kitcut answers only its own pages on this computer: requests from other sites open in the
 same browser are refused. To use it from another device on your network, start it with
 `HOST=0.0.0.0 KITCUT_ALLOWED_HOSTS=<this computer's name or address> make run`.

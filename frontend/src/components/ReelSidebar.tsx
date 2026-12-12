@@ -114,7 +114,7 @@ export const ReelSidebar = memo(function ReelSidebar({
             <span className="clip-grip" title="drag to reorder">
               ⠿
             </span>
-            {busyIds.includes(c.id) && <span className="loading-dot" style={{ color: '#5dff8f' }}>●</span>}
+            {busyIds.includes(c.id) && <span className="loading-dot">●</span>}
             <span className="clip-index">{i + 1}</span>
             <span className="clip-main">
               <span className="clip-name" title={c.name}>
@@ -176,7 +176,7 @@ export const ReelSidebar = memo(function ReelSidebar({
           + Add videos
         </button>
         {!isTranscribingAny && !allTranscribed && (
-          <button onClick={onTranscribeAll} disabled={!clips.length || !!progressMsg}>
+          <button className="go" onClick={onTranscribeAll} disabled={!clips.length || !!progressMsg}>
             Transcribe all
           </button>
         )}
@@ -185,6 +185,7 @@ export const ReelSidebar = memo(function ReelSidebar({
           // clips, for what they have not covered (a clip transcribed again, for one, or
           // every clip of a video from before these steps existed)
           <button
+            className="go"
             onClick={onTranscribeAll}
             disabled={!!progressMsg}
             title="Proofreading, clean-up and subtitles for what they have not covered yet, such as a clip transcribed again. Nothing is transcribed again."
@@ -193,7 +194,7 @@ export const ReelSidebar = memo(function ReelSidebar({
           </button>
         )}
         {isTranscribingAny && (
-          <button onClick={onStopTranscribe} style={{ backgroundColor: '#d32f2f' }}>
+          <button className="stop" onClick={onStopTranscribe}>
             Stop transcribing
           </button>
         )}
