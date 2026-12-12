@@ -71,6 +71,97 @@ class PlanParams:
     max_delta_frames: float = 0.5  # largest |delta| allowed, in timeline frames
     review_below: float = 0.6      # seams scoring below this are listed for review
 
+    # ---- Planner thresholds (engine/planner.py). Seconds unless named *_db (dB
+    # relative to the local noise floor of the band concerned) or *_frames. ----
+    # Pauses: targets come from the speaker's own rhythm in the clip (gaps between
+    # consecutive kept words of each class, measured on the audio).
+    pause_sentence_s: float = 0.45  # default target after . ? ! … (too few examples in the clip)
+    pause_clause_s: float = 0.28    # default target after , ; :
+    pause_phrase_s: float = 0.12    # default target inside a phrase
+    pause_sentence_range: tuple[float, float] = (0.30, 0.75)  # clamp of the measured sentence target, s
+    pause_clause_range: tuple[float, float] = (0.18, 0.50)    # ... clause target, s
+    pause_phrase_range: tuple[float, float] = (0.08, 0.20)    # ... phrase target, s
+    rhythm_min_gaps: int = 4        # fewer measured gaps of a class than this: use its default
+    rhythm_pct: float = 50.0        # percentile of the measured gaps used as the target
+    rhythm_pause_min_s: float = 0.04  # inside a phrase only gaps at least this long count (most words are joined)
+    rhythm_max_gap_s: float = 3.0   # longer gaps are not pauses but breaks (ignored)
+    feel_tight: float = 0.7         # Feel.tight multiplies every target by this
+    feel_natural: float = 1.3       # Feel.natural multiplies every target by this
+    tail_share: float = 0.5         # share of the pause placed after the left speech (rest before the right)
+    tail_min_s: float = 0.04        # keep at least this much after the end of the left speech (decay, reverb)
+    lead_min_s: float = 0.03        # keep at least this much before the start of the right speech (pre-roll)
+    short_pause_frac: float = 0.5   # flag short_pause when the pause is under this fraction of its target
+    # Breaths (atomic: a cut point never lies inside one)
+    breath_min_pause_frac: float = 0.5  # breaths="remove": drop breaths while the quiet material left
+    #                                     still gives this fraction of the target pause
+    breath_keep_max: float = 1.6    # breaths="keep": keep an inhale before the right speech while the
+    #                                 pause stays under target × this
+    breath_direct_s: float = 0.30   # ... an inhale counts as "directly before" the speech within this
+    # Speech proper, built per active run from the features
+    core_above_floor_db: float = 12.0        # nucleus frames: this far above the floor ...
+    core_voiced_above_floor_db: float = 6.0  # ... or voiced (voicing ≥ core_voicing) and this far above
+    core_voicing: float = 0.6
+    core_below_speech_db: float = 30.0  # ... and no further than this below the clip's speech level
+    #                                     (quieter steady sound is noise, mouth sounds, a distant voice)
+    core_min_s: float = 0.04        # nuclei shorter than this are not speech on their own (clicks, bursts)
+    unit_merge_s: float = 0.15      # nuclei within one active run closer than this are one stretch of speech
+    breathlike_voiced_frac: float = 0.1  # a stretch with fewer voiced frames than this ...
+    breathlike_below_speech_db: float = 14.0  # ... peaking this far below the speech level is a breath
+    #                                     the breath finder missed (atomic, not speech)
+    breathlike_min_s: float = 0.10  # an unvoiced non-speech sound this long or longer (and up to
+    breathlike_max_s: float = 1.0   # this long) rising transient_above_floor_db over the floor is also a
+    #                                 breath-like obstacle (a faint breath in a loud room, a rustle)
+    onset_above_floor_db: float = 8.0   # unvoiced onset hanging on a nucleus: frames this far above the
+    onset_hf_above_floor_db: float = 8.0  # floor in the speech band or in the HF band (f, s, ş, h) ...
+    onset_max_s: float = 0.25       # ... for at most this long
+    tail_floor_db: float = 4.0      # a word tail ends where both bands are within this of their floors
+    tail_max_s: float = 0.40        # ... or after this long (what follows is not the decay)
+    stop_gap_max_s: float = 0.15    # a short strong run starting this soon after speech is its final
+    burst_max_s: float = 0.08       # stop burst (closure + release: kitap, evet, yok): it belongs to the
+    burst_above_floor_db: float = 12.0  # word. Bursts are at most burst_max_s long and this far above the floor
+    transient_max_s: float = 0.06   # a non-speech, non-breath sound this short is a click / lip smack
+    transient_above_floor_db: float = 9.0  # ... if it is this loud and does not touch speech or a breath
+    # Where a cut may land
+    quiet_db: float = 4.0           # floor-level: both bands within this of their floors
+    cut_window_s: float = 0.025     # a cut point is judged by the loudest frame within ± this
+    near_speech_cost_db: float = 20.0  # cost of having speech / a breath / a click within that window
+    quiet_slope: float = 0.5        # below quiet_db the quieter moment is still preferred: cost per dB of level ...
+    quiet_slope_min_db: float = -6.0  # ... counted down to this far below the floor
+    obstacle_margin_s: float = 0.03  # keep cut points this far from breaths and clicks
+    obstacle_join_s: float = 0.04   # breaths / clicks closer than this (or overlapping) are one obstacle
+    glued_breath_max_s: float = 0.20  # a "breath" glued to the END of a word (closer than obstacle_margin_s) and
+    #                                   shorter than this is more likely a devoiced final consonant (Turkish
+    #                                   final r, ş) than an exhale: it stays with the word
+    removed_margin_s: float = 0.035  # ... and this far from removed speech (less in a short gap: its middle)
+    move_cost_db_per_s: float = 50.0   # moving a cut point 20 ms away from its ideal spot costs like 1 dB of noise
+    gap_search_s: float = 0.15      # words: look this far from the hint midpoint for a gap between words
+    silence_search_s: float = 0.30  # silence cuts: look this far from the given edge for the gap
+    gap_min_s: float = 0.02         # shorter silences are not gaps
+    tight_gap_s: float = 0.06       # a gap between kept and removed speech shorter than this leaves no room
+    #                                 for a decay and a margin: the side is cut like continuous speech (tight)
+    gap_len_bonus: float = 0.10     # among gaps near a hint prefer longer ones (s of distance per s of length, up to 0.3 s)
+    valley_search_s: float = 0.12   # continuous speech: deepest level valley within ± this of the hint
+    valley_min_db: float = 6.0      # ... shallower than this: flag no_valley
+    tight_range_db: float = 3.0     # a tight cut may move within the valley while the level stays within this of its bottom
+    nonspeech_search_s: float = 0.25  # edges of kept pieces without speech: quietest point within ± this of the given time
+    nonspeech_move_db_per_s: float = 20.0  # ... moving away from the given time costs this much
+    merge_nonspeech_max_s: float = 1.0  # a kept piece without speech shorter than this next to a cut is
+    #                                     dropped (between two cuts they become one; at a clip's start or
+    #                                     end the cut's padding goes: no flash frames)
+    manual_tol_s: float = 0.001     # an edge within this of a manual cut's edge was placed by the user
+    zc_radius_s: float = 0.002      # zero-crossing refinement of the exact side of a seam
+    # Crossfades (centred on the audio seam)
+    xfade_room_s: float = 0.024     # in room tone
+    xfade_tight_s: float = 0.008    # inside continuous speech
+    xfade_min_s: float = 0.004      # never shorter (except junctions without material)
+    xfade_junction_s: float = 0.040  # between two clips (room tone differs)
+    # Score (1 = clean pause seam in floor-level room tone on both sides)
+    score_tight: float = 0.5        # × for a cut inside continuous speech
+    score_no_valley: float = 0.5    # × more when even the valley is shallow
+    edge_penalty_db: float = 24.0   # edge level above quiet_db costs 1/this per dB (up to 0.7)
+    level_jump_db: float = 6.0      # speech level differs more than this across the seam: penalised
+    choppy_s: float = 0.4           # kept pieces shorter than this are choppy
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["feel"] = self.feel.value

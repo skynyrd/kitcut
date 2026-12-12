@@ -1,0 +1,1803 @@
+"""The cut planner: where every cut really lands, for the picture and for the sound.
+
+kitcut decides *what* to remove (silences, removed words). The planner treats
+the given times as hints, looks at the audio and returns an edit plan
+(``plan.ClipPlan`` / ``plan.EditPlan``, see ``plan.py`` for the time model).
+
+Per clip (``plan_clip``)
+------------------------
+1. Acoustic map (once per ``Features`` object, memoised): "speech proper" per
+   active run (nuclei that are clearly above the floor and near the speech
+   level, plus the unvoiced onsets and decaying tails hanging on them, plus
+   final stop bursts after a short closure), breaths (``breaths.find_breaths``),
+   transients (short non-speech sounds: clicks, smacks), the rest of the active
+   frames (low-level noise), and a per-frame cost of cutting there.
+2. Kept intervals (``cuts.project_kept``); kept pieces without speech that are
+   shorter than ``merge_nonspeech_max_s`` next to a cut are dropped (between two
+   cuts, and at the clip's start and end, where a silence cut leaves its padding).
+3. For every boundary (the removed region ``(a, b)`` between two kept
+   pieces): the left/right division between kept and removed speech (a gap
+   between speech units near the hints, else the deepest level valley: a
+   ``tight`` seam), the free zones ``ZA = [eA, rS]`` and ``ZB = [rE, sB]``,
+   the target pause, the tail/lead taken from the zones (breaths and clicks are
+   atomic obstacles), and for each side a preferred audio point with the range
+   it may move in.
+4. Frames: left to right, each seam picks the left piece's length ``n`` (timeline
+   frames), the right piece's first frame ``v_in`` and the shared ``delta`` so
+   that both audio points land where they cost least; then user adjustments.
+5. Crossfade, pause, flags and score from what the seam now contains.
+
+Times are seconds (source time of the clip) unless named ``*_frames``/``n``/
+``v_in`` (frames) or ``*_db`` (dB). Frame ``i`` of the features covers
+``[(i - 0.5) * hop, (i + 0.5) * hop)``.
+"""
+from __future__ import annotations
+
+import math
+import weakref
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
+
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+
+from ..cuts import project_kept
+from ..models import CutKind, CutSource, Project
+from . import plan as P
+from .breaths import Breath, find_breaths
+from .features import Features, mask_runs, quiet_point
+from .plan import ClipPlan, EditPlan, Fd, Feel, PlanParams, Seam, SeamAdjust, Segment
+
+_INF = 1e9
+_BIG = 1e6
+_SENT_END = ".?!…"
+_CLAUSE_END = ",;:"
+_TRAIL = "\"'”’»)]}"
+
+
+# ---------------------------------------------------------------------------
+# Acoustic map of one clip
+# ---------------------------------------------------------------------------
+@dataclass(eq=False)
+class _Map:
+    f: Features
+    hop: float
+    n: int
+    ex: np.ndarray       # dB above floor: louder of speech band / HF band, per frame
+    exb: np.ndarray      # dB above floor, speech band
+    exs: np.ndarray      # speech-band excess smoothed over 3 frames (valleys)
+    lv: np.ndarray       # level_db (float64)
+    speech: np.ndarray   # bool: speech proper
+    hard: np.ndarray     # bool: speech, breath or transient (no cut point inside)
+    cost: np.ndarray     # cut cost (dB-like) judged over ± cut_window_s; inf on hard frames
+    soft: np.ndarray     # windowed excess above quiet_db (no inf): for edges that may sit anywhere
+    us: np.ndarray       # speech units: start (s)
+    ue: np.ndarray       # speech units: end (s)
+    breaths: list[Breath]
+    obs: list[tuple[float, float, str]]  # atomic non-speech sounds: (start, end, "breath" | "click")
+    os_: np.ndarray      # their starts
+    oe: np.ndarray       # their ends
+
+    def idx(self, t: float) -> int:
+        return int(min(max(math.floor(t / self.hop + 0.5), 0), self.n - 1)) if self.n else 0
+
+    def idxs(self, t: np.ndarray) -> np.ndarray:
+        return np.clip(np.floor(np.asarray(t) / self.hop + 0.5).astype(np.int64), 0, max(self.n - 1, 0))
+
+    def edge(self, i: int) -> float:
+        return float(min(max((i - 0.5) * self.hop, 0.0), self.f.duration))
+
+
+_MEMO: "weakref.WeakKeyDictionary[Features, dict]" = weakref.WeakKeyDictionary()
+
+_MAP_FIELDS = ("core_above_floor_db", "core_voiced_above_floor_db", "core_voicing", "core_below_speech_db",
+               "core_min_s", "unit_merge_s", "onset_above_floor_db", "onset_hf_above_floor_db", "onset_max_s",
+               "tail_floor_db", "tail_max_s", "stop_gap_max_s", "burst_max_s", "burst_above_floor_db",
+               "transient_max_s", "transient_above_floor_db", "quiet_db", "cut_window_s", "near_speech_cost_db",
+               "obstacle_join_s", "quiet_slope", "quiet_slope_min_db", "breathlike_voiced_frac",
+               "breathlike_below_speech_db", "breathlike_min_s", "breathlike_max_s")
+
+
+def _acoustic(f: Features, prm: PlanParams) -> _Map:
+    key = tuple(getattr(prm, k) for k in _MAP_FIELDS)
+    d = _MEMO.get(f)
+    if d is None:
+        d = {}
+        _MEMO[f] = d
+    m = d.get(key)
+    if m is None:
+        m = _build_map(f, prm)
+        d[key] = m
+    return m
+
+
+def _paint(n: int, s: np.ndarray, e: np.ndarray) -> np.ndarray:
+    d = np.zeros(n + 1, dtype=np.int32)
+    np.add.at(d, s, 1)
+    np.add.at(d, e, -1)
+    return np.cumsum(d)[:-1] > 0
+
+
+def _wmax(v: np.ndarray, k: int) -> np.ndarray:
+    if k <= 0 or v.size == 0:
+        return v.copy()
+    return sliding_window_view(np.pad(v, k, mode="edge"), 2 * k + 1).max(axis=1)
+
+
+def _median5(v: np.ndarray) -> np.ndarray:
+    v = v.astype(np.float64)
+    if v.size < 5:
+        return v
+    return np.median(sliding_window_view(np.pad(v, 2, mode="edge"), 5), axis=1)
+
+
+def _frames_of(f: Features, t0: float, t1: float) -> tuple[int, int]:
+    """Frames whose centres lie in [t0, t1)."""
+    a = int(math.ceil(t0 / f.hop_s - 1e-9))
+    b = int(math.ceil(t1 / f.hop_s - 1e-9))
+    return max(a, 0), min(max(b, 0), f.n)
+
+
+def _build_map(f: Features, prm: PlanParams) -> _Map:
+    n, hop = f.n, f.hop_s
+    lv = f.level_db.astype(np.float64)
+    exb = lv - f.floor_db.astype(np.float64)
+    exh = f.hf_db.astype(np.float64) - f.hf_floor_db.astype(np.float64)
+    ex = np.maximum(exb, exh)
+    act = f.active.astype(bool)
+    vs = _median5(f.voicing)
+    brs = find_breaths(f) if n else []
+    in_br = np.zeros(n, dtype=bool)
+    for b in brs:
+        i0, i1 = _frames_of(f, b.start, b.end)
+        in_br[i0:i1] = True
+
+    fr = lambda s: max(1, int(round(s / hop)))  # noqa: E731  seconds -> frames
+    core = act & ~in_br & (lv >= f.speech_db - prm.core_below_speech_db) & (
+        (exb >= prm.core_above_floor_db) | ((vs >= prm.core_voicing) & (exb >= prm.core_voiced_above_floor_db)))
+    # close 1-2 frame holes inside nuclei (noise in the measurements)
+    hs, he = mask_runs(~core)
+    small = (hs > 0) & (he < n) & (he - hs <= 2)
+    if small.any():
+        core = core | _paint(n, hs[small], he[small])
+    core &= act & ~in_br
+    cs, ce = mask_runs(core)
+    keep = (ce - cs) >= fr(prm.core_min_s)
+    cs, ce = cs[keep], ce[keep]
+    as_, ae = mask_runs(act)
+
+    # group nuclei per active run
+    units: list[list[int]] = []  # [run, c0, c1]
+    if cs.size:
+        run_of = np.searchsorted(as_, cs, side="right") - 1
+        merge = fr(prm.unit_merge_s)
+        i = 0
+        while i < cs.size:
+            r, c0, c1 = int(run_of[i]), int(cs[i]), int(ce[i])
+            j = i + 1
+            while j < cs.size and run_of[j] == r and cs[j] - c1 <= merge and not in_br[c1:cs[j]].any():
+                c1 = int(ce[j])
+                j += 1
+            units.append([r, c0, c1])
+            i = j
+
+    on_max, tail_max = fr(prm.onset_max_s), fr(prm.tail_max_s)
+    spans: list[list[int]] = []
+    for k, (r, c0, c1) in enumerate(units):
+        lo_b = int(as_[r])
+        if k and units[k - 1][0] == r:
+            lo_b = max(lo_b, spans[k - 1][1])
+        st = c0
+        while (st - 1 >= lo_b and not in_br[st - 1] and c0 - st + 1 <= on_max
+               and (exb[st - 1] >= prm.onset_above_floor_db or exh[st - 1] >= prm.onset_hf_above_floor_db)):
+            st -= 1
+        hi_b = int(ae[r])
+        if k + 1 < len(units) and units[k + 1][0] == r:
+            hi_b = min(hi_b, units[k + 1][1])
+        en = c1
+        while (en < hi_b and not in_br[en] and en - c1 < tail_max
+               and (exb[en] > prm.tail_floor_db or exh[en] > prm.tail_floor_db)):
+            en += 1
+        spans.append([st, en])
+
+    # final stop bursts: a short strong run soon after the speech belongs to it
+    if spans:
+        sp = _paint(n, np.array([s for s, _ in spans]), np.array([e for _, e in spans]))
+        ns, ne = mask_runs(act & ~sp)
+        gap_max, b_max = fr(prm.stop_gap_max_s), fr(prm.burst_max_s)
+        starts = np.array([s for s, _ in spans])
+        for k in range(len(spans)):
+            e = spans[k][1]
+            nxt = int(starts[k + 1]) if k + 1 < len(spans) else n
+            j = int(np.searchsorted(ns, e))
+            while j < ns.size and ns[j] - e <= gap_max and ne[j] <= nxt:
+                r0, r1 = int(ns[j]), int(ne[j])
+                if r1 - r0 > b_max or in_br[r0:r1].any():
+                    break  # a longer sound or a breath: not a release
+                if float(ex[r0:r1].max()) >= prm.burst_above_floor_db:
+                    spans[k][1] = r1
+                    e = r1
+                j += 1  # weak remnants of the decay are skipped
+    # an unvoiced stretch well below the speech level, standing on its own, is
+    # a breath the breath finder missed (inhales in loud rooms): not speech
+    brs = list(brs)
+    keep_sp = []
+    for (r, c0, c1), (st, en) in zip(units, spans):
+        vf = float(np.mean(vs[c0:c1] >= prm.core_voicing)) if c1 > c0 else 0.0
+        if vf < prm.breathlike_voiced_frac and float(lv[st:en].max()) < f.speech_db - prm.breathlike_below_speech_db:
+            in_br[st:en] = True
+            brs.append(Breath(start=float(min(max((st - 0.5) * hop, 0.0), f.duration)),
+                              end=float(min(max((en - 0.5) * hop, 0.0), f.duration)), confidence=0.5))
+        else:
+            keep_sp.append([st, en])
+    spans = keep_sp
+    brs.sort(key=lambda b: b.start)
+    u0 = np.array([s for s, _ in spans], dtype=np.int64)
+    u1 = np.array([e for _, e in spans], dtype=np.int64)
+    speech = _paint(n, u0, u1) if u0.size else np.zeros(n, dtype=bool)
+
+    # non-speech sounds: breaths (atomic), transients (atomic), the rest is noise.
+    # A transient stands on its own: short, clearly above the floor (it
+    # triggered activity by itself) and not touching speech or a breath (what
+    # touches them is the end of a decay or the start of an onset).
+    ns, ne = mask_runs(act & ~speech & ~in_br)
+    if ns.size:
+        ln = ne - ns
+        pk = np.array([float(ex[a:b].max()) for a, b in zip(ns, ne)])
+        vfr = np.array([float(np.mean(vs[a:b] >= prm.core_voicing)) for a, b in zip(ns, ne)])
+        bl = ((ln >= fr(prm.breathlike_min_s)) & (ln <= fr(prm.breathlike_max_s))
+              & (pk >= prm.transient_above_floor_db) & (vfr < prm.breathlike_voiced_frac))
+        for a, b in zip(ns[bl], ne[bl]):
+            in_br[a:b] = True
+            brs.append(Breath(start=float(min(max((a - 0.5) * hop, 0.0), f.duration)),
+                              end=float(min(max((b - 0.5) * hop, 0.0), f.duration)), confidence=0.3))
+        if bl.any():
+            brs.sort(key=lambda x: x.start)
+            ns, ne = mask_runs(act & ~speech & ~in_br)
+    near = speech | in_br
+    touch = np.array([bool(near[max(0, a - 1):min(n, b + 1)].any()) for a, b in zip(ns, ne)], dtype=bool)
+    peak = np.array([float(ex[a:b].max()) for a, b in zip(ns, ne)]) if ns.size else np.zeros(0)
+    tr = ((ne - ns) <= fr(prm.transient_max_s)) & ~touch & (peak >= prm.transient_above_floor_db)
+    in_tr = _paint(n, ns[tr], ne[tr]) if tr.any() else np.zeros(n, dtype=bool)
+    edge = lambda i: float(min(max((i - 0.5) * hop, 0.0), f.duration))  # noqa: E731
+    raw = [(b.start, b.end, "breath") for b in brs]
+    raw += [(edge(int(a)), edge(int(b)), "click") for a, b in zip(ns[tr], ne[tr])]
+    raw.sort()
+    # overlapping or nearly touching obstacles are one (no cut fits between them)
+    obs: list[tuple[float, float, str]] = []
+    for o in raw:
+        if obs and o[0] - obs[-1][1] < prm.obstacle_join_s:
+            p0, p1, pk = obs[-1]
+            obs[-1] = (p0, max(p1, o[1]), "breath" if "breath" in (pk, o[2]) else pk)
+        else:
+            obs.append(o)
+    hard = speech | in_br | in_tr
+    base = np.clip(ex - prm.quiet_db, 0.0, None)
+    k = int(round(prm.cut_window_s / hop))
+    cost = _wmax(np.where(hard, prm.near_speech_cost_db + base, base), k)
+    # inside speech / a breath / a click: expensive but finite. The allowed
+    # ranges already keep cut points out of them; only a transition point
+    # (an inhale running into the word) touches them.
+    cost[hard] = 2.0 * prm.near_speech_cost_db + base[hard]
+    # within floor-level material the quieter moment still wins (noise is not
+    # stationary; the edges should sit in its dips)
+    slope = prm.quiet_slope * (_wmax(np.clip(ex, prm.quiet_slope_min_db, prm.quiet_db), k) - prm.quiet_slope_min_db)
+    cost += slope
+    soft = _wmax(base, k) + slope
+    p = np.power(10.0, exb / 10.0)
+    exs = 10.0 * np.log10(np.maximum(np.convolve(np.pad(p, 1, mode="edge"), np.ones(3) / 3, mode="valid"), 1e-12)) \
+        if n >= 3 else exb.copy()
+    return _Map(f=f, hop=hop, n=n, ex=ex, exb=exb, exs=exs, lv=lv, speech=speech, hard=hard, cost=cost, soft=soft,
+                us=np.array([edge(int(i)) for i in u0]), ue=np.array([edge(int(i)) for i in u1]),
+                breaths=brs, obs=obs, os_=np.array([o[0] for o in obs]), oe=np.array([o[1] for o in obs]))
+
+
+# ---------------------------------------------------------------------------
+# Words, pieces, context
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _W:
+    start: float
+    end: float
+    text: str
+
+    @property
+    def mid(self) -> float:
+        return 0.5 * (self.start + self.end)
+
+
+def _klass(text: str) -> str:
+    t = text.strip().rstrip(_TRAIL)
+    if t and t[-1] in _SENT_END:
+        return "sentence"
+    if t.endswith("...") or (t and t[-1] in _CLAUSE_END):
+        return "clause" if not t.endswith("...") else "sentence"
+    return "phrase"
+
+
+@dataclass
+class _Side:
+    """Where one side of a seam wants its audio point."""
+
+    pref: float           # s: ideal point
+    lo: float             # s: allowed range
+    hi: float
+    mode: str             # pause | tight | pin | free | fixed
+    arr: np.ndarray       # per-frame cost used to judge candidate points
+    guard: str = ""       # "lo" / "hi": kept speech lies beyond that end of the range (leaving the
+    #                       range that way, forced by the frame grid, costs more than the other way)
+
+
+@dataclass
+class _Bd:
+    """One boundary: a removed region and how its two sides are placed."""
+
+    kind: str                     # seam | head | tail
+    a: float                      # removed region as given (source s)
+    b: float
+    lp: int | None                # left piece index
+    rp: int | None                # right piece index
+    key: str = ""
+    R: list = field(default_factory=list)
+    wA: _W | None = None
+    wB: _W | None = None
+    eA: float | None = None       # true end of the kept speech before the cut
+    sB: float | None = None       # true start of the kept speech after it
+    rS: float | None = None       # removed speech start / end (None: no removed speech heard)
+    rE: float | None = None
+    tightL: bool = False
+    tightR: bool = False
+    depth: float = _INF           # shallowest valley depth used (dB), tight seams
+    cls: str = "phrase"
+    target: float = 0.0
+    breaths: str = "remove"
+    L: _Side | None = None
+    R_: _Side | None = None
+    flags: set = field(default_factory=set)
+    ev: dict = field(default_factory=dict)
+    adj: SeamAdjust | None = None
+
+
+class _Ctx:
+    def __init__(self, project: Project, feats: Features, prm: PlanParams, fd: Fd, seq_fd: Fd,
+                 n_frames: int | None, audio: np.ndarray | None, explain: bool = False):
+        if project.duration is None:
+            project = project.model_copy(update={"duration": feats.duration})
+        self.project = project
+        self.clip_id = project.id
+        self.f = feats
+        self.prm = prm
+        self.fd = (int(fd[0]), int(fd[1]))
+        self.seq_fd = (int(seq_fd[0]), int(seq_fd[1]))
+        self.fdF = Fraction(*self.fd)
+        self.sqF = Fraction(*self.seq_fd)
+        self.fd_s = float(self.fdF)
+        self.sq_s = float(self.sqF)
+        self.D = prm.max_delta_frames * self.sq_s if prm.subframe_audio else 0.0
+        self.audio = None
+        if audio is not None:
+            a = np.asarray(audio)
+            self.audio = a.mean(axis=1) if a.ndim == 2 else a
+        self.sr = feats.sr
+        self.explain = explain
+        self.m = _acoustic(feats, prm)
+        self.lo, self.hi = project.window()
+        dur = float(project.duration or feats.duration)
+        if n_frames is None:
+            n_frames = int(math.floor(dur / self.fd_s + 1e-9))
+        self.n_frames = int(n_frames)
+        self.media_end = float(self.n_frames * self.fdF)
+        self.hi = min(self.hi, self.media_end)
+        ws = []
+        for seg in project.segments:
+            for w in seg.words:
+                s, e = float(w.start), float(w.end)
+                if e < s:
+                    s, e = e, s
+                ws.append((_W(s, e, w.text), bool(w.removed)))
+        ws.sort(key=lambda x: (x[0].start, x[0].end))
+        self.all_words = [w for w, _ in ws]
+        self.word_removed = [r for _, r in ws]
+        self.has_words = bool(self.all_words)
+        self.mids = [w.mid for w in self.all_words]
+        self.starts = [w.start for w in self.all_words]
+        self.ends_max = list(np.maximum.accumulate([w.end for w in self.all_words])) if self.all_words else []
+        man, brl = [], []
+        self.manual_spans = []
+        for c in project.cuts:
+            if c.source == CutSource.manual:
+                man += [float(c.start), float(c.end)]
+                self.manual_spans.append((float(c.start), float(c.end)))
+            if c.kind == CutKind.nonspeech:
+                brl += [float(c.start), float(c.end)]
+        self.manual = sorted(man)
+        self.broll = sorted(brl)
+        self.feel = {Feel.tight: prm.feel_tight, Feel.natural: prm.feel_natural}.get(prm.feel, 1.0)
+
+    @staticmethod
+    def _near(lst: list[float], t: float, tol: float) -> bool:
+        i = bisect_left(lst, t - tol)
+        return i < len(lst) and lst[i] <= t + tol
+
+    def pinned(self, t: float) -> bool:
+        return self._near(self.manual, t, self.prm.manual_tol_s)
+
+    def broll_edge(self, t: float) -> bool:
+        return self._near(self.broll, t, self.prm.manual_tol_s)
+
+    def words_in(self, s: float, e: float) -> list[int]:
+        return list(range(bisect_left(self.mids, s), bisect_right(self.mids, e)))
+
+    def removed_in(self, s: float, e: float) -> list[int]:
+        """Words the edit removes inside (s, e): marked removed, or under a hand-made
+        cut. A word an automatic silence cut covers is a timing error of the
+        recogniser (the detector found no speech there), not speech to remove."""
+        return [i for i in self.words_in(s, e) if self.word_removed[i]
+                or any(a <= self.mids[i] <= b for a, b in self.manual_spans)]
+
+    def units_in(self, s: float, e: float) -> list[int]:
+        m = self.m
+        out = []
+        for k in range(bisect_right(m.ue.tolist(), s) if False else int(np.searchsorted(m.ue, s, side="right")),
+                       int(np.searchsorted(m.us, e, side="left"))):
+            a, b = m.us[k], m.ue[k]
+            ov = min(b, e) - max(a, s)
+            if ov > 0 and (ov >= 0.5 * (b - a) or ov >= 0.1):
+                out.append(k)
+        return out
+
+    def piece_has_speech(self, s: float, e: float) -> bool:
+        """Is there speech to keep in the piece (s, e)? A kept word centred in it
+        settles that. Word times are hints, though (a recogniser can put a word
+        some 100 ms off, more around a pause), so where no word is centred in
+        the piece, speech that can be heard in it counts when a kept word
+        reaches into the piece. Sound no word reaches is not speech (music, a
+        noise), and sound only removed words reach is what is left of those."""
+        units = bool(self.units_in(s, e))
+        if not self.has_words:
+            return units
+        if any(not self.word_removed[i] for i in self.words_in(s, e)):
+            return True
+        if not units:
+            return False
+        reach = [i for i in range(bisect_right(self.ends_max, s), bisect_left(self.starts, e))
+                 if self.all_words[i].end > s]
+        gone = set(self.removed_in(min([s] + [self.mids[i] for i in reach]),
+                                   max([e] + [self.mids[i] for i in reach])))
+        return any(i not in gone for i in reach)
+
+
+# ---------------------------------------------------------------------------
+# Pause targets from the speaker's rhythm
+# ---------------------------------------------------------------------------
+def _targets(ctx: _Ctx) -> tuple[dict, dict]:
+    prm, m = ctx.prm, ctx.m
+    gaps: dict[str, list[float]] = {"sentence": [], "clause": [], "phrase": []}
+    ws, rem = ctx.all_words, ctx.word_removed
+    for i in range(len(ws) - 1):
+        if rem[i] or rem[i + 1]:
+            continue
+        w1, w2 = ws[i], ws[i + 1]
+        if w1.end < ctx.lo or w2.start > ctx.hi:
+            continue
+        h = 0.5 * (w1.end + w2.start)
+        g = _find_gap(m, prm, h, prm.gap_search_s)
+        L = 0.0 if g is None else _gap_bounds(m, g)[1] - _gap_bounds(m, g)[0]
+        if L > prm.rhythm_max_gap_s:
+            continue
+        gaps[_klass(w1.text)].append(L)
+    out, info = {}, {}
+    for cls, default, rng in (("sentence", prm.pause_sentence_s, prm.pause_sentence_range),
+                              ("clause", prm.pause_clause_s, prm.pause_clause_range),
+                              ("phrase", prm.pause_phrase_s, prm.pause_phrase_range)):
+        v = [x for x in gaps[cls] if cls != "phrase" or x >= prm.rhythm_pause_min_s]
+        if len(v) >= prm.rhythm_min_gaps:
+            t = float(np.clip(np.percentile(v, prm.rhythm_pct), rng[0], rng[1]))
+            src = "measured"
+        else:
+            t = default
+            src = "default"
+        out[cls] = t * ctx.feel
+        info[cls] = {"target_s": round(t * ctx.feel, 4), "source": src, "n_gaps": len(v)}
+    # keep the order sentence ≥ clause ≥ phrase (a default may disagree with a measurement)
+    if out["sentence"] < out["clause"]:
+        out["sentence"] = out["clause"]
+        info["sentence"].update(target_s=round(out["sentence"], 4), source=info["sentence"]["source"] + "+order")
+    if out["phrase"] > out["clause"]:
+        out["phrase"] = out["clause"]
+        info["phrase"].update(target_s=round(out["phrase"], 4), source=info["phrase"]["source"] + "+order")
+    return out, info
+
+
+# ---------------------------------------------------------------------------
+# Gaps and valleys
+# ---------------------------------------------------------------------------
+def _gap_bounds(m: _Map, g: int) -> tuple[float, float]:
+    """Gap g lies between speech unit g-1 and unit g."""
+    g0 = float(m.ue[g - 1]) if g > 0 else 0.0
+    g1 = float(m.us[g]) if g < m.us.size else float(m.f.duration)
+    return g0, g1
+
+
+def _find_gap(m: _Map, prm: PlanParams, h: float, radius: float, lo: float = -_INF,
+              hi: float = _INF) -> int | None:
+    """Index of the gap between speech units nearest to h (within radius),
+    preferring longer gaps a little; None inside continuous speech."""
+    nU = m.us.size
+    k = int(np.searchsorted(m.us, h, side="right"))
+    best, best_sc = None, _INF
+    for g in range(max(0, k - 3), min(nU, k + 3) + 1):
+        g0, g1 = _gap_bounds(m, g)
+        g0, g1 = max(g0, lo), min(g1, hi)
+        if g1 - g0 < prm.gap_min_s:
+            continue
+        d = 0.0 if g0 <= h <= g1 else min(abs(h - g0), abs(h - g1))
+        if d > radius:
+            continue
+        sc = d - prm.gap_len_bonus * min(g1 - g0, 0.3)
+        if sc < best_sc:
+            best, best_sc = g, sc
+    return best
+
+
+def _valley(m: _Map, lo: float, hi: float) -> tuple[float, float]:
+    """Deepest point of the 3-frame smoothed speech-band level in [lo, hi]:
+    (time, depth below the lower of the highest points on either side, dB)."""
+    a, b = m.idx(lo), m.idx(hi) + 1
+    if b - a < 1:
+        return min(max(lo, 0.0), m.f.duration), 0.0
+    seg = m.exs[a:b]
+    k = int(np.argmin(seg))
+    low = seg[k]
+    flat = seg <= low + 0.5
+    s, e = mask_runs(flat)
+    j = int(np.searchsorted(e, k, side="right"))
+    km = (int(s[j]) + int(e[j]) - 1) // 2
+    depth = max(0.0, min(float(seg[: k + 1].max()), float(seg[k:].max())) - float(low))
+    return (a + km) * m.hop, depth
+
+
+def _valley_range(m: _Map, t: float, db: float, half: float) -> tuple[float, float]:
+    """Stretch around t where the smoothed level stays within db of its value at t (≤ ± half)."""
+    i = m.idx(t)
+    ref = m.exs[i] + db
+    lim = max(1, int(round(half / m.hop)))
+    a = i
+    while a - 1 >= max(0, i - lim) and m.exs[a - 1] <= ref:
+        a -= 1
+    b = i
+    while b + 1 <= min(m.n - 1, i + lim) and m.exs[b + 1] <= ref:
+        b += 1
+    return (a - 0.5) * m.hop, (b + 0.5) * m.hop
+
+
+def _obstacles(m: _Map, t0: float, t1: float) -> list[tuple[float, float, str]]:
+    if t1 <= t0 or not m.obs:
+        return []
+    i = int(np.searchsorted(m.oe, t0, side="right"))
+    out = []
+    while i < len(m.obs) and m.obs[i][0] < t1:
+        if m.obs[i][1] > t0:
+            out.append(m.obs[i])
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Boundary analysis: divisions, zones, pause, side preferences
+# ---------------------------------------------------------------------------
+def _analyse(ctx: _Ctx, bd: _Bd, pieces: list[tuple[float, float]], targets: dict,
+             speech_pieces: list[bool]) -> None:
+    prm, m = ctx.prm, ctx.m
+    a, b = bd.a, bd.b
+    adj = bd.adj or SeamAdjust()
+    bd.breaths = adj.breaths or prm.breaths
+    hasL, hasR = bd.lp is not None, bd.rp is not None
+    # words: removed ones inside (a, b); the kept neighbours inside the pieces
+    idx = ctx.removed_in(a, b)
+    bd.R = [ctx.all_words[i] for i in idx]
+    if hasL:
+        ls, le = pieces[bd.lp]
+        kept = [i for i in ctx.words_in(ls, le) if not ctx.word_removed[i]]
+        bd.wA = ctx.all_words[kept[-1]] if kept else None
+    if hasR:
+        rs, re_ = pieces[bd.rp]
+        kept = [i for i in ctx.words_in(rs, re_) if not ctx.word_removed[i]]
+        bd.wB = ctx.all_words[kept[0]] if kept else None
+    pinL = hasL and ctx.pinned(a)
+    pinR = hasR and ctx.pinned(b)
+    freeL = hasL and (not speech_pieces[bd.lp] or ctx.broll_edge(a))
+    freeR = hasR and (not speech_pieces[bd.rp] or ctx.broll_edge(b))
+    words = bool(bd.R)
+    hL = 0.5 * (bd.wA.end + bd.R[0].start) if (bd.wA and bd.R) else a
+    hR = 0.5 * (bd.R[-1].end + bd.wB.start) if (bd.wB and bd.R) else b
+    if hasL and hasR and hL > hR:
+        hL = hR = 0.5 * (hL + hR)
+    rad = prm.gap_search_s if words else prm.silence_search_s
+    lo_lim = ctx.lo if not hasL else -_INF
+    hi_lim = ctx.hi if not hasR else _INF
+    gL = _find_gap(m, prm, hL, rad) if hasL else None
+    gR = _find_gap(m, prm, hR, rad) if hasR else None
+    # the two divisions may not cross: a gap found for one side that lies on
+    # the far side of the other hint serves both
+    if hasL and hasR:
+        if gR is not None and _gap_bounds(m, gR)[0] <= hL and (gL is None or gL > gR):
+            gL = gR
+        if gL is not None and _gap_bounds(m, gL)[1] >= hR and (gR is None or gR < gL):
+            gR = gL
+        if gL is not None and gR is not None and gL > gR:
+            mid = 0.5 * (hL + hR)
+            gL = gR = min((gL, gR), key=lambda g: _dist(_gap_bounds(m, g), mid))
+            bd.flags.add("ambiguous")
+    ev = bd.ev
+    ev.update(hints={"a": a, "b": b, "hL": hL, "hR": hR,
+                     "wA": _wd(bd.wA), "wB": _wd(bd.wB), "removed": [_wd(w) for w in bd.R]})
+    vL = vR = None
+    if hasL and gL is None and not pinL and not freeL:
+        hi_v = hL + prm.valley_search_s
+        if gR is not None:
+            hi_v = min(hi_v, _gap_bounds(m, gR)[0])
+        if hasR and gR is None:
+            hi_v = min(hi_v, 0.5 * (hL + hR) if hR > hL else hL + prm.valley_search_s)
+        vL = _valley(m, hL - prm.valley_search_s, max(hi_v, hL - prm.valley_search_s + m.hop))
+    if hasR and gR is None and not pinR and not freeR:
+        lo_v = hR - prm.valley_search_s
+        if gL is not None:
+            lo_v = max(lo_v, _gap_bounds(m, gL)[1])
+        if hasL and gL is None:
+            lo_v = max(lo_v, 0.5 * (hL + hR) if hR > hL else hR - prm.valley_search_s)
+        vR = _valley(m, min(lo_v, hR + prm.valley_search_s - m.hop), hR + prm.valley_search_s)
+    nU = m.us.size
+    # left division
+    if hasL:
+        if gL is not None:
+            g0, g1 = _gap_bounds(m, gL)
+            bd.eA = g0 if gL > 0 else None
+            if gR is not None and gR > gL:
+                bd.rS = g1
+            elif vR is not None:
+                bd.rS = g1 if g1 < vR[0] else None
+        elif vL is not None:
+            bd.tightL = True
+            bd.eA = bd.rS = vL[0]
+            bd.depth = min(bd.depth, vL[1])
+        else:  # pinned / free side inside continuous speech
+            bd.eA = _last_speech_end(m, a)
+    if hasR:
+        if gR is not None:
+            g0, g1 = _gap_bounds(m, gR)
+            bd.sB = g1 if gR < nU else None
+            if gL is not None and gR > gL:
+                bd.rE = g0
+            elif vL is not None:
+                bd.rE = g0 if g0 > vL[0] else None
+        elif vR is not None:
+            bd.tightR = True
+            bd.sB = bd.rE = vR[0]
+            bd.depth = min(bd.depth, vR[1])
+        else:
+            bd.sB = _first_speech_start(m, b)
+    # kept and removed speech only a hair apart: that side is a cut inside continuous speech
+    if hasL and not bd.tightL and not pinL and not freeL and bd.eA is not None and bd.rS is not None \
+            and bd.rS - bd.eA < prm.tight_gap_s:
+        bd.tightL = True
+        bd.eA = bd.rS = 0.5 * (bd.eA + bd.rS)
+    if hasR and not bd.tightR and not pinR and not freeR and bd.sB is not None and bd.rE is not None \
+            and bd.sB - bd.rE < prm.tight_gap_s:
+        bd.tightR = True
+        bd.sB = bd.rE = 0.5 * (bd.sB + bd.rE)
+    if bd.tightL and bd.tightR and bd.rS is not None and bd.rE is not None and bd.rE < bd.rS:
+        bd.rE = bd.rS
+    if bd.tightL and gR is not None and bd.rE is None and hasR:
+        # the removed speech runs from the valley up to the right gap
+        bd.rE = _gap_bounds(m, gR)[0] if _gap_bounds(m, gR)[0] > bd.rS else None
+    if bd.tightR and gL is not None and bd.rS is None and hasL:
+        g1 = _gap_bounds(m, gL)[1]
+        bd.rS = g1 if g1 < bd.rE else None
+    if not hasL and hasR and gR is not None:  # clip head: removed speech before the first kept speech
+        g0 = _gap_bounds(m, gR)[0]
+        bd.rE = g0 if gR > 0 and g0 > ctx.lo else None
+    if hasL and not hasR and gL is not None:  # clip tail
+        g1 = _gap_bounds(m, gL)[1]
+        bd.rS = g1 if gL < nU and g1 < ctx.hi else None
+    # a side without speech next to it is placed like a kept piece without speech
+    if hasL and bd.eA is None:
+        freeL = True
+    if hasR and bd.sB is None:
+        freeR = True
+    if hasL and hasR and bd.eA is not None and bd.sB is not None and bd.sB < bd.eA:
+        bd.sB = bd.eA  # degenerate (pinned inside speech); keep the order
+    # zones: material that belongs to nobody
+    zA = (bd.eA if bd.eA is not None else (pieces[bd.lp][0] if hasL else ctx.lo),
+          bd.rS if bd.rS is not None else (bd.sB if bd.sB is not None else ctx.hi))
+    zB = (bd.rE if bd.rE is not None else (bd.eA if bd.eA is not None else ctx.lo),
+          bd.sB if bd.sB is not None else (pieces[bd.rp][1] if hasR else ctx.hi))
+    if not hasR:
+        zA = (zA[0], min(zA[1], ctx.hi))
+    if not hasL:
+        zB = (max(zB[0], ctx.lo), zB[1])
+    ev.update(eA=bd.eA, sB=bd.sB, rS=bd.rS, rE=bd.rE, zoneA=list(zA) if hasL else None,
+              zoneB=list(zB) if hasR else None, tightL=bd.tightL, tightR=bd.tightR,
+              valleys={"left": vL, "right": vR}, pinned={"left": pinL, "right": pinR},
+              free={"left": freeL, "right": freeR})
+    # target pause
+    if bd.kind != "seam":
+        bd.cls = "sentence"
+    elif bd.wA is not None:
+        bd.cls = _klass(bd.wA.text)
+    elif ctx.has_words:
+        bd.cls = "sentence"
+    else:
+        bd.cls = "clause"
+    target = targets[bd.cls]
+    if adj.pause is not None:
+        target = max(0.0, float(adj.pause))
+    bd.target = target
+    if pinL or pinR:
+        bd.flags.add("manual")
+    if freeL or freeR:
+        bd.flags.add("nonspeech")  # a side without speech: placed at the quietest point near the given time
+    if bd.tightL or bd.tightR:
+        bd.flags |= {"tight", "mid_speech"}
+        if bd.depth < prm.valley_min_db:
+            bd.flags.add("no_valley")
+    _place_sides(ctx, bd, pieces, zA, zB, pinL, pinR, freeL, freeR)
+
+
+def _dist(g: tuple[float, float], h: float) -> float:
+    return 0.0 if g[0] <= h <= g[1] else min(abs(h - g[0]), abs(h - g[1]))
+
+
+def _wd(w: _W | None):
+    return None if w is None else {"text": w.text, "start": w.start, "end": w.end}
+
+
+def _last_speech_end(m: _Map, t: float) -> float | None:
+    k = int(np.searchsorted(m.us, t, side="left")) - 1
+    return float(min(m.ue[k], t)) if k >= 0 else None
+
+
+def _first_speech_start(m: _Map, t: float) -> float | None:
+    k = int(np.searchsorted(m.ue, t, side="right"))
+    return float(max(m.us[k], t)) if k < m.us.size else None
+
+
+def _quietest(ctx: _Ctx, t: float, lo: float, hi: float) -> float:
+    """Quietest point near t (soft cost + a small price for moving)."""
+    m, prm = ctx.m, ctx.prm
+    lo, hi = max(lo, t - prm.nonspeech_search_s), min(hi, t + prm.nonspeech_search_s)
+    if hi <= lo:
+        return min(max(t, lo), hi) if hi >= lo else t
+    a, b = m.idx(lo), m.idx(hi)
+    ts = np.arange(a, b + 1) * m.hop
+    ts = np.clip(ts, lo, hi)
+    c = m.cost[a:b + 1] + prm.nonspeech_move_db_per_s * np.abs(ts - t)
+    return float(ts[int(np.argmin(c))])
+
+
+def _stages_left(m: _Map, prm: PlanParams, eA: float, z1: float, z1_speech: bool):
+    """Rooms for the left tail: stage k keeps the first k atomic obstacles.
+    Each stage: (tail_min, tail_max, obstacles kept)."""
+    obs = _obstacles(m, eA, z1)
+    marg = prm.obstacle_margin_s
+    out = []
+    start = eA
+    for k in range(len(obs) + 1):
+        if k < len(obs):
+            # an obstacle touching the speech (an exhale glued to the word):
+            # the cut goes exactly at the transition
+            end = obs[k][0] if (k == 0 and obs[k][0] - eA < marg) else obs[k][0] - marg
+        elif z1_speech:
+            # removed speech follows: keep clear of it (the fade must not catch
+            # it), but in a short gap settle for its middle
+            end = max(z1 - prm.removed_margin_s, min(start + prm.tail_min_s, 0.5 * (start + z1)))
+        else:
+            end = z1
+        lo_t = start - eA
+        out.append((lo_t, max(lo_t, end - eA), obs[:k]))
+        if k < len(obs):
+            start = obs[k][1] + marg
+    return out, obs
+
+
+def _stages_right(m: _Map, prm: PlanParams, sB: float, z0: float, z0_speech: bool):
+    obs = _obstacles(m, z0, sB)
+    marg = prm.obstacle_margin_s
+    out = []
+    end = sB
+    rev = obs[::-1]
+    for k in range(len(rev) + 1):
+        if k < len(rev):
+            # an inhale running into the word: cut exactly at the transition
+            start = rev[k][1] if (k == 0 and sB - rev[k][1] < marg) else rev[k][1] + marg
+        elif z0_speech:
+            start = min(z0 + prm.removed_margin_s, max(end - prm.lead_min_s, 0.5 * (z0 + end)))
+        else:
+            start = z0
+        lo_l = sB - end
+        out.append((lo_l, max(lo_l, sB - start), rev[:k]))
+        if k < len(rev):
+            end = rev[k][0] - marg
+    return out, obs
+
+
+def _alloc(target: float, share: float, A: tuple[float, float] | None, B: tuple[float, float] | None,
+           minA: float, minB: float) -> tuple[float, float]:
+    """Split a pause into tail (after the left speech) and lead (before the
+    right speech) within their rooms [lo, hi]; each at least its minimum when
+    the room allows."""
+    tail = lead = 0.0
+    if A is not None and B is not None:
+        tail = min(max(target * share, A[0], min(minA, A[1])), A[1])
+        lead = min(max(target - tail, B[0], min(minB, B[1])), B[1])
+        tail = min(max(target - lead, A[0], min(minA, A[1])), A[1])
+    elif A is not None:
+        tail = min(max(target, A[0], min(minA, A[1])), A[1])
+    elif B is not None:
+        lead = min(max(target, B[0], min(minB, B[1])), B[1])
+    return tail, lead
+
+
+def _place_sides(ctx: _Ctx, bd: _Bd, pieces, zA, zB, pinL, pinR, freeL, freeR) -> None:
+    prm, m = ctx.prm, ctx.m
+    hasL, hasR = bd.lp is not None, bd.rp is not None
+    half = 0.5 * ctx.sq_s
+    share = prm.tail_share
+    # bounds: never outside the window or the pieces' outer ends
+    lbound = (pieces[bd.lp][0] if hasL else ctx.lo)
+    rbound = (pieces[bd.rp][1] if hasR else ctx.hi)
+    pauseL = hasL and not (pinL or freeL or bd.tightL)
+    pauseR = hasR and not (pinR or freeR or bd.tightR)
+    # fixed contributions of non-pause sides
+    if hasL and pinL:
+        bd.L = _Side(bd.a, bd.a - half, bd.a + half, "pin", m.soft)
+    elif hasL and freeL:
+        z1 = bd.rS if bd.rS is not None else bd.b + prm.nonspeech_search_s
+        t = _quietest(ctx, bd.a, lbound + ctx.fd_s, max(lbound + ctx.fd_s, min(z1, rbound)))
+        bd.L = _Side(t, t - half, t + half, "free", m.cost)
+    elif hasL and bd.tightL:
+        r0, r1 = _valley_range(m, bd.eA, prm.tight_range_db, half)
+        bd.L = _Side(bd.eA, r0, r1, "tight", np.clip(m.exs, 0.0, None))
+    if hasR and pinR:
+        bd.R_ = _Side(bd.b, bd.b - half, bd.b + half, "pin", m.soft)
+    elif hasR and freeR:
+        z0 = bd.rE if bd.rE is not None else bd.a - prm.nonspeech_search_s
+        t = _quietest(ctx, bd.b, min(max(z0, lbound), rbound - ctx.fd_s), rbound - ctx.fd_s)
+        bd.R_ = _Side(t, t - half, t + half, "free", m.cost)
+    elif hasR and bd.tightR:
+        r0, r1 = _valley_range(m, bd.sB, prm.tight_range_db, half)
+        bd.R_ = _Side(bd.sB, r0, r1, "tight", np.clip(m.exs, 0.0, None))
+    if not (pauseL or pauseR):
+        return
+    target = bd.target
+    # stages (rooms) on each pause side
+    stL = stR = None
+    shared = False
+    if pauseL:
+        z1_speech = bd.rS is not None or (not hasR) and zA[1] < ctx.hi
+        stL, obsA = _stages_left(m, prm, bd.eA, zA[1], z1_speech and bd.rS is not None)
+    if pauseR:
+        stR, obsB = _stages_right(m, prm, bd.sB, zB[0], bd.rE is not None)
+    if pauseL and pauseR and bd.rS is None and bd.rE is None:
+        shared = True  # one gap: the same obstacles seen from both ends
+    # how much of the target the pause sides must provide
+    tgtL = tgtR = None
+    if pauseL and pauseR:
+        pass
+    elif pauseL:
+        if hasR and bd.R_ is not None and bd.R_.mode in ("pin", "tight") and bd.sB is not None:
+            tgtL = max(0.0, target - max(0.0, bd.sB - bd.R_.pref))
+        else:
+            tgtL = target * share
+    elif pauseR:
+        if hasL and bd.L is not None and bd.L.mode in ("pin", "tight") and bd.eA is not None:
+            tgtR = max(0.0, target - max(0.0, bd.L.pref - bd.eA))
+        else:
+            tgtR = target * (1.0 - share)
+    kL = kR = 0
+    flags_extra = set()
+    # a click right at the speech edge (prevoicing of b/d/g, a lip opening, a
+    # release) belongs to the word: never cut between it and the speech
+    minL = 1 if pauseL and (_edge_click(stL, prm.obstacle_margin_s + prm.tail_min_s, bd.eA, True)
+                            or _glued(stL, prm, bd.eA)) else 0
+    minR = 1 if pauseR and _edge_click(stR, prm.obstacle_margin_s + prm.lead_min_s, bd.sB, False) else 0
+    if pauseL and pauseR:
+        nobs = len(stL) - 1
+        breathy = any(o[2] == "breath" for o in _obstacles(m, bd.eA, bd.sB))
+        options = [(0, 0)]
+        if bd.breaths == "keep" and stR is not None and len(stR) > 1:
+            last = stR[1][2][-1]
+            if last[2] == "breath" and bd.sB - last[1] <= prm.breath_direct_s:
+                options = [(0, 1), (0, 0)]
+        if bd.breaths == "remove" and breathy:
+            avail = _avail(stL[0], stR[0], shared, nobs, bd)
+            if avail < prm.breath_min_pause_frac * target:
+                options = [(0, 0)]
+                if len(stR) > 1:
+                    options.append((0, 1))
+                if len(stL) > 1:
+                    options.append((1, 0))
+        options = list(dict.fromkeys((max(i, minL), max(j, minR)) for i, j in options))
+        if shared and all(i + j > nobs for i, j in options):
+            options = [(minL, nobs - minL)] if minL else [(nobs - minR, minR)]
+        best = None
+        for (i, j) in options:
+            if shared and i + j > nobs:
+                continue
+            A, B = stL[i], stR[j]
+            meet = shared and i + j == nobs
+            tail, lead = _alloc(target, share, A[:2], B[:2], prm.tail_min_s, prm.lead_min_s)
+            if meet:
+                tail, lead = _meet(bd.eA, bd.sB, tail, lead)
+            pause = tail + lead
+            kept = A[2] + B[2]
+            limit = target * prm.breath_keep_max if (i, j) == (0, 1) and bd.breaths == "keep" else None
+            if limit is not None and pause > limit:
+                continue
+            err = abs(pause - target)
+            if i or j:
+                err -= 1e-6  # on equal terms, keeping the inhale (it sits naturally before speech)
+            if best is None or err < best[0] - 1e-9 or (bd.breaths == "keep" and (i, j) == (0, 1) and best[1] == (0, 0)):
+                best = (err, (i, j), tail, lead, kept, A, B, meet)
+            if bd.breaths == "keep" and (i, j) == (0, 1):
+                break
+        _, (kL, kR), tail, lead, kept, A, B, meet = best
+        if any(o[2] == "breath" for o in kept):
+            flags_extra.add("breath_kept")
+        bd.ev["room_limited"] = bool(tail + lead < target - 1e-6)
+        tL, tR = bd.eA + tail, bd.sB - lead
+        loL, hiL = bd.eA + min(max(A[0], prm.tail_min_s), A[1]), bd.eA + A[1]
+        loR, hiR = bd.sB - B[1], bd.sB - min(max(B[0], prm.lead_min_s), B[1])
+        if meet:
+            loL, hiL = min(loL, tL), max(min(hiL, bd.sB - min(prm.lead_min_s, B[1])), tL)
+            loR, hiR = min(max(loR, bd.eA + min(prm.tail_min_s, A[1])), tR), max(hiR, tR)
+            if tR - tL < ctx.sq_s:
+                # nothing (or under a frame) to remove: the pause is the whole
+                # stretch wherever the two points meet, so meet where it is quietest
+                q = _quiet_in(m, max(loL, loR), min(hiL, hiR), 0.5 * (tL + tR))
+                tL = tR = q
+        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo")
+        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi")
+        bd.ev["stages"] = {"left": _stage_ev(stL), "right": _stage_ev(stR), "chosen": [kL, kR],
+                           "tail": tail, "lead": lead, "shared": shared}
+    elif pauseL:
+        breathy = any(o[2] == "breath" for o in _obstacles(m, bd.eA, zA[1]))
+        i = 0
+        if bd.breaths == "remove" and breathy and stL[0][1] < prm.breath_min_pause_frac * tgtL and len(stL) > 1:
+            i = 1
+        i = max(i, minL)
+        A = stL[i]
+        tail, _ = _alloc(tgtL, 1.0, A[:2], None, prm.tail_min_s, 0.0)
+        if any(o[2] == "breath" for o in A[2]):
+            flags_extra.add("breath_kept")
+        bd.ev["room_limited"] = bool(tail < tgtL - 1e-6)
+        tL = bd.eA + tail
+        hiL = bd.eA + A[1]
+        if bd.R_ is not None and bd.R_.mode in ("pin", "free", "tight"):
+            hiL = min(hiL, max(bd.R_.pref, bd.eA))
+            tL = min(tL, hiL)
+        loL = min(bd.eA + min(max(A[0], prm.tail_min_s), A[1]), tL)
+        bd.L = _Side(tL, loL, max(hiL, loL), "pause", m.cost, "lo")
+        bd.ev["stages"] = {"left": _stage_ev(stL), "chosen": [i, None], "tail": tail}
+    elif pauseR:
+        breathy = any(o[2] == "breath" for o in _obstacles(m, zB[0], bd.sB))
+        j = 0
+        if bd.breaths == "keep" and len(stR) > 1:
+            last = stR[1][2][-1]
+            if last[2] == "breath" and bd.sB - last[1] <= prm.breath_direct_s \
+                    and stR[1][0] + prm.obstacle_margin_s <= tgtR * prm.breath_keep_max:
+                j = 1
+        if bd.breaths == "remove" and breathy and stR[0][1] < prm.breath_min_pause_frac * tgtR and len(stR) > 1:
+            j = 1
+        j = max(j, minR)
+        B = stR[j]
+        _, lead = _alloc(tgtR, 0.0, None, B[:2], 0.0, prm.lead_min_s)
+        if any(o[2] == "breath" for o in B[2]):
+            flags_extra.add("breath_kept")
+        bd.ev["room_limited"] = bool(lead < tgtR - 1e-6)
+        tR = bd.sB - lead
+        loR = bd.sB - B[1]
+        if bd.L is not None and bd.L.mode in ("pin", "free", "tight"):
+            loR = max(loR, min(bd.L.pref, bd.sB))
+            tR = max(tR, loR)
+        hiR = max(bd.sB - min(max(B[0], prm.lead_min_s), B[1]), tR)
+        bd.R_ = _Side(tR, min(loR, hiR), hiR, "pause", m.cost, "hi")
+        bd.ev["stages"] = {"right": _stage_ev(stR), "chosen": [None, j], "lead": lead}
+    bd.flags |= flags_extra
+
+
+def _edge_click(st, within: float, edge: float, left: bool) -> bool:
+    """Is the obstacle nearest the speech a click within `within` s of it?"""
+    if st is None or len(st) < 2 or st[1][1] - st[1][0] < 1e-3:
+        return False  # (no room left beyond it: cutting before it is the lesser evil)
+    o = st[1][2][0]
+    gap = o[0] - edge if left else edge - o[1]
+    return o[2] == "click" and gap < within
+
+
+def _glued(st, prm: PlanParams, eA: float) -> bool:
+    """A short breath glued to the end of the left speech (see glued_breath_max_s)."""
+    if st is None or len(st) < 2 or st[1][1] - st[1][0] < 1e-3:
+        return False
+    o = st[1][2][0]
+    return o[2] == "breath" and o[0] - eA < prm.obstacle_margin_s and o[1] - o[0] < prm.glued_breath_max_s
+
+
+def _quiet_in(m: _Map, lo: float, hi: float, t: float) -> float:
+    """Quietest point of [lo, hi] by the cut cost (ties: nearest to t)."""
+    if hi <= lo:
+        return t
+    a, b = m.idx(lo), m.idx(hi)
+    ts = np.clip(np.arange(a, b + 1) * m.hop, lo, hi)
+    c = m.cost[a:b + 1] + 1.0 * np.abs(ts - t)
+    return float(ts[int(np.argmin(c))])
+
+
+def _meet(eA: float, sB: float, tail: float, lead: float) -> tuple[float, float]:
+    """Both ends in one quiet stretch: the two cut points may not cross."""
+    if eA + tail <= sB - lead:
+        return tail, lead
+    room = max(0.0, sB - eA)
+    tot = tail + lead
+    if tot <= 0:
+        return 0.0, room
+    return room * tail / tot, room * lead / tot
+
+
+def _avail(A, B, shared: bool, nobs: int, bd: _Bd) -> float:
+    if shared and nobs == 0:
+        return max(0.0, bd.sB - bd.eA)
+    return A[1] + B[1]
+
+
+def _stage_ev(st):
+    return [{"min": round(s[0], 4), "max": round(s[1], 4), "kept": [list(o[:2]) + [o[2]] for o in s[2]]}
+            for s in st]
+
+
+# ---------------------------------------------------------------------------
+# Frames: choose n (left), v_in (right) and the shared delta
+# ---------------------------------------------------------------------------
+_LAM_OUT = 1e4  # cost per second outside a side's allowed range (on top of _BIG)
+
+
+def _side_cost(ctx: _Ctx, side: _Side, T: np.ndarray) -> np.ndarray:
+    m = ctx.m
+    c = side.arr[m.idxs(T)].astype(np.float64)
+    c = np.minimum(c, _BIG)
+    c = c + ctx.prm.move_cost_db_per_s * np.abs(T - side.pref)
+    below, above = np.maximum(side.lo - T, 0.0), np.maximum(T - side.hi, 0.0)
+    out = below + above
+    pen = np.where(out > 1e-9, _BIG + _LAM_OUT * out, 0.0)
+    if side.guard:
+        # into the kept speech is worse than into the dropped material
+        into = below if side.guard == "lo" else above
+        pen = pen + np.where(into > 1e-9, 2.0 * _BIG, 0.0)
+    return c + pen
+
+
+def _lattice(pref: float, origin: float, step: float, lo: float, hi: float, extra: int) -> np.ndarray:
+    """Integers k with origin + k*step around [lo, hi] and pref."""
+    k0 = math.floor((min(lo, pref) - origin) / step) - extra
+    k1 = math.ceil((max(hi, pref) - origin) / step) + extra
+    if k1 - k0 > 40:  # long rooms (delta 0): stay near pref
+        kc = round((pref - origin) / step)
+        k0, k1 = max(k0, kc - 20), min(k1, kc + 20)
+    return np.arange(k0, k1 + 1)
+
+
+def _solve_seam(ctx: _Ctx, pin: Fraction, L: _Side, R: _Side, n_max: int | None,
+                v_lo: int, v_hi: int | None) -> tuple[int, int, float]:
+    """Left piece length n (timeline frames from p_in=pin), right first frame v,
+    delta (s), minimising both sides' costs."""
+    pin_f = float(pin)
+    ns = _lattice(L.pref, pin_f, ctx.sq_s, L.lo - ctx.D, L.hi + ctx.D, 1)
+    ns = ns[ns >= 1]
+    if n_max is not None:
+        ns = ns[ns <= max(n_max, 1)]
+    if ns.size == 0:
+        ns = np.array([1 if n_max is None else max(1, min(1, n_max))])
+    vs = _lattice(R.pref, 0.0, ctx.fd_s, R.lo - ctx.D, R.hi + ctx.D, 1)
+    vs = vs[vs >= v_lo]
+    if v_hi is not None:
+        vs = vs[vs <= max(v_hi, v_lo)]
+    if vs.size == 0:
+        vs = np.array([v_lo])
+    PL = pin_f + ns * ctx.sq_s
+    PR = vs * ctx.fd_s
+    if ctx.D > 0:
+        nd = int(math.ceil(ctx.D / 0.0005))
+        ds = np.linspace(-ctx.D, ctx.D, 2 * nd + 1)
+    else:
+        ds = np.zeros(1)
+    cL = _side_cost(ctx, L, PL[:, None] + ds[None, :])          # (nL, nd)
+    cR = _side_cost(ctx, R, PR[:, None] + ds[None, :])          # (nR, nd)
+    order = np.where(PL[:, None] > PR[None, :] + 1e-9, 10 * _BIG, 0.0)  # (nL, nR)
+    tot = cL[:, None, :] + cR[None, :, :] + order[:, :, None]
+    i, j, k = np.unravel_index(int(np.argmin(tot)), tot.shape)
+    n, v, d = int(ns[i]), int(vs[j]), float(ds[k])
+    # sample-accurate refinement: the louder side lands on a quiet zero crossing
+    if ctx.audio is not None and ctx.D > 0:
+        tl, tr = PL[i] + d, PR[j] + d
+        cl, cr = float(cL[i, k]), float(cR[j, k])
+        side_t, side_p = (tl, PL[i]) if L.arr[ctx.m.idx(tl)] >= R.arr[ctx.m.idx(tr)] else (tr, PR[j])
+        q = _quiet_point_local(ctx, side_t)
+        d2 = q - side_p
+        if abs(d2) <= ctx.D + 1e-12:
+            nl = float(_side_cost(ctx, L, np.array([PL[i] + d2]))[0])
+            nr = float(_side_cost(ctx, R, np.array([PR[j] + d2]))[0])
+            if nl + nr <= cl + cr + 0.5 and nl < _BIG and nr < _BIG:
+                d = float(d2)
+    return n, v, d
+
+
+def _quiet_point_local(ctx: _Ctx, t: float) -> float:
+    """features.quiet_point on a slice around t (same answer, without touching
+    the whole recording; the slice leaves room for its windows)."""
+    sr, x = ctx.sr, ctx.audio
+    c = int(round(t * sr))
+    pad = int(round((ctx.prm.zc_radius_s + 0.01) * sr)) + 4
+    k0 = max(0, c - pad)
+    k1 = min(x.shape[0], c + pad)
+    return k0 / sr + quiet_point(x[k0:k1], sr, t - k0 / sr, radius_s=ctx.prm.zc_radius_s)
+
+
+def _solve_one(ctx: _Ctx, side: _Side, origin: float, step: float, k_lo: int, k_hi: int | None) -> int:
+    """One outer edge (delta 0): the lattice point origin + k*step that costs least."""
+    ks = _lattice(side.pref, origin, step, side.lo, side.hi, 1)
+    ks = ks[ks >= k_lo]
+    if k_hi is not None:
+        ks = ks[ks <= k_hi]
+    if ks.size == 0:
+        return k_lo if k_hi is None else max(k_lo, min(k_lo, k_hi))
+    c = _side_cost(ctx, side, origin + ks * step)
+    return int(ks[int(np.argmin(c))])
+
+
+# ---------------------------------------------------------------------------
+# Measurements on the result: crossfade room, pause, edges, score
+# ---------------------------------------------------------------------------
+def _room_after(m: _Map, t: float, limit: float) -> float:
+    """Seconds of non-hard material from t forward (up to limit)."""
+    i = m.idx(t)
+    j = min(m.n, i + int(limit / m.hop) + 2)
+    h = np.flatnonzero(m.hard[i:j])
+    if h.size == 0:
+        return limit
+    return max(0.0, min(limit, m.edge(i + int(h[0])) - t))
+
+
+def _room_before(m: _Map, t: float, limit: float) -> float:
+    i = m.idx(t)
+    j = max(0, i - int(limit / m.hop) - 2)
+    h = np.flatnonzero(m.hard[j:i + 1])
+    if h.size == 0:
+        return limit
+    return max(0.0, min(limit, t - m.edge(j + int(h[-1]) + 1)))
+
+
+def _mean_db(v: np.ndarray) -> float:
+    if v.size == 0:
+        return -_INF
+    return float(10.0 * np.log10(np.mean(np.power(10.0, v / 10.0)) + 1e-12))
+
+
+def _edge_db(m: _Map, t0: float, t1: float) -> float:
+    a, b = m.idx(t0), m.idx(t1)
+    if b < a:
+        a, b = b, a
+    return _mean_db(m.ex[a:b + 1])
+
+
+def _speech_level(m: _Map, t: float, before: bool, span: float = 0.3) -> float | None:
+    if before:
+        a, b = m.idx(t - span), m.idx(t)
+    else:
+        a, b = m.idx(t), m.idx(t + span)
+    sel = m.speech[a:b + 1]
+    if not sel.any():
+        return None
+    return _mean_db(m.lv[a:b + 1][sel])
+
+
+def _inside_breath(m: _Map, t: float) -> bool:
+    for b in m.breaths:
+        if b.start + 1e-3 < t < b.end - 1e-3:
+            return True
+    return False
+
+
+def _score(ctx: _Ctx, bd: _Bd, a_out: float, a_in: float, xf: float, pause: float,
+           short_pieces: tuple[bool, bool]) -> tuple[float, dict]:
+    prm, m = ctx.prm, ctx.m
+    comp: dict[str, float] = {}
+    s = 1.0
+    if bd.tightL or bd.tightR:
+        comp["tight"] = prm.score_tight
+        if "no_valley" in bd.flags:
+            comp["no_valley"] = prm.score_no_valley
+    # what the result contains around the join: the kept side (15 ms) and the
+    # dropped material the crossfade reaches into
+    worst = -_INF
+    reach = max(xf / 2, 0.005)
+    if bd.L is not None and bd.L.mode != "tight":
+        worst = max(worst, _edge_db(m, a_out - 0.015, a_out), _edge_db(m, a_out, a_out + reach))
+    if bd.R_ is not None and bd.R_.mode != "tight":
+        worst = max(worst, _edge_db(m, a_in, a_in + 0.015), _edge_db(m, a_in - reach, a_in))
+    if worst > prm.quiet_db:
+        comp["edge"] = 1.0 - min(0.7, (worst - prm.quiet_db) / prm.edge_penalty_db)
+        if bd.L is not None and bd.L.mode == "free" or bd.R_ is not None and bd.R_.mode == "free":
+            if worst > prm.quiet_db + 6.0:
+                bd.flags.add("no_quiet")
+    free = (bd.L is not None and bd.L.mode == "free") or (bd.R_ is not None and bd.R_.mode == "free")
+    if bd.target > 0 and not free and not (bd.tightL and bd.tightR):
+        err = abs(pause - bd.target) - 1.5 * ctx.sq_s
+        if err > 0:
+            comp["pause"] = max(0.6, 1.0 - 0.5 * err / max(bd.target, 0.05))
+        if pause < prm.short_pause_frac * bd.target:
+            bd.flags.add("short_pause")
+    if bd.eA is not None and bd.sB is not None and bd.kind == "seam":
+        la, lb = _speech_level(m, bd.eA, True), _speech_level(m, bd.sB, False)
+        if la is not None and lb is not None and abs(la - lb) > prm.level_jump_db:
+            bd.flags.add("level_jump")
+            comp["level_jump"] = max(0.6, 1.0 - (abs(la - lb) - prm.level_jump_db) / 20.0)
+    if any(short_pieces):
+        bd.flags.add("choppy")
+        comp["choppy"] = 0.85
+    if "breath_kept" in bd.flags and bd.breaths == "remove":
+        comp["breath_kept"] = 0.9
+    if (bd.L is not None and _inside_breath(m, a_out)) or (bd.R_ is not None and _inside_breath(m, a_in)):
+        bd.flags.add("breath_cut")
+        comp["breath_cut"] = 0.4
+    tol = 0.002
+    clipped = False
+    if bd.L is not None and bd.L.mode != "tight" and bd.eA is not None and not free and a_out < bd.eA - tol:
+        clipped = True
+    if bd.R_ is not None and bd.R_.mode != "tight" and bd.sB is not None and not free and a_in > bd.sB + tol:
+        clipped = True
+    if bd.L is not None and bd.L.mode in ("pin",) and m.speech[m.idx(a_out)]:
+        clipped = True
+    if bd.R_ is not None and bd.R_.mode in ("pin",) and m.speech[m.idx(a_in)]:
+        clipped = True
+    if clipped:
+        bd.flags.add("clipped")
+        comp["clipped"] = 0.3
+    leak = False
+    if bd.L is not None and bd.rS is not None and not bd.tightL and a_out + xf / 2 > bd.rS + tol:
+        leak = True
+    if bd.R_ is not None and bd.rE is not None and not bd.tightR and a_in - xf / 2 < bd.rE - tol:
+        leak = True
+    if leak:
+        bd.flags.add("leak")
+        comp["leak"] = 0.4
+    if "no_quiet" in bd.flags:
+        comp["no_quiet"] = 0.7
+    for v in comp.values():
+        s *= v
+    return round(float(min(max(s, 0.0), 1.0)), 3), comp
+
+
+def _xfade(ctx: _Ctx, bd: _Bd, a_out: float, a_in: float) -> float:
+    prm, m = ctx.prm, ctx.m
+    if bd.tightL or bd.tightR:
+        return prm.xfade_tight_s
+    cap = prm.xfade_room_s
+    rooms = [_room_after(m, a_out, cap), _room_before(m, a_in, cap)]
+    if bd.L is not None and bd.L.mode != "free":
+        rooms.append(_room_before(m, a_out, cap))
+    if bd.R_ is not None and bd.R_.mode != "free":
+        rooms.append(_room_after(m, a_in, cap))
+    if bd.rS is not None:
+        rooms.append(max(0.0, bd.rS - a_out))
+    if bd.rE is not None:
+        rooms.append(max(0.0, a_in - bd.rE))
+    if bd.L is not None and bd.L.mode == "pause" and bd.eA is not None:
+        rooms.append(max(0.0, a_out - bd.eA))
+    if bd.R_ is not None and bd.R_.mode == "pause" and bd.sB is not None:
+        rooms.append(max(0.0, bd.sB - a_in))
+    x = min(cap, 2.0 * min(rooms))
+    return round(max(x, prm.xfade_min_s), 6)
+
+
+def _contrib_left(ctx: _Ctx, bd: _Bd, a_out: float, piece: tuple[float, float]) -> float:
+    if bd.L is not None and bd.L.mode == "free":
+        e = _last_speech_end(ctx.m, a_out)
+        e = piece[0] if e is None or e < piece[0] else e
+        return max(0.0, a_out - e)
+    return max(0.0, a_out - bd.eA) if bd.eA is not None else 0.0
+
+
+def _contrib_right(ctx: _Ctx, bd: _Bd, a_in: float, piece: tuple[float, float]) -> float:
+    if bd.R_ is not None and bd.R_.mode == "free":
+        s = _first_speech_start(ctx.m, a_in)
+        s = piece[1] if s is None or s > piece[1] else s
+        return max(0.0, s - a_in)
+    return max(0.0, bd.sB - a_in) if bd.sB is not None else 0.0
+
+
+def _context_text(ctx: _Ctx, t: float, before: bool, k: int = 4, kept_only: bool = True) -> str | None:
+    ws = ctx.all_words
+    if not ws:
+        return None
+    if before:
+        i = bisect_right(ctx.mids, t)
+        sel = [j for j in range(i - 1, -1, -1) if not (kept_only and ctx.word_removed[j])][:k][::-1]
+    else:
+        i = bisect_left(ctx.mids, t)
+        sel = [j for j in range(i, len(ws)) if not (kept_only and ctx.word_removed[j])][:k]
+    txt = "".join(ws[j].text for j in sel).strip()
+    return txt or None
+
+
+# ---------------------------------------------------------------------------
+# Plan one clip
+# ---------------------------------------------------------------------------
+@dataclass
+class _EdgeInfo:
+    """What a reel needs to join this clip to its neighbours."""
+
+    t: float                 # the outer audio point (s): first a_in / last a_out
+    speech: float | None     # nearest kept speech start (head) / end (tail), source s
+    room: float              # usable non-speech material beyond the edge (s)
+    level: float | None      # speech level next to the edge (dBFS)
+    target: float            # this clip's sentence target
+    gap: float = 0.0         # kept audio between that speech and the edge, s (its share of a junction's pause)
+
+
+@dataclass
+class _ClipResult:
+    plan: ClipPlan
+    head: _EdgeInfo | None
+    tail: _EdgeInfo | None
+    used: set
+    evidence: dict
+    targets: dict
+
+
+def _plan(project: Project, feats: Features, params: PlanParams, fd: Fd, seq_fd: Fd | None,
+          n_frames: int | None, audio: np.ndarray | None, adjust: dict | None,
+          head_adj: SeamAdjust | None = None, tail_adj: SeamAdjust | None = None,
+          explain: bool = False) -> _ClipResult:
+    seq_fd = tuple(seq_fd or fd)
+    ctx = _Ctx(project, feats, params, fd, seq_fd, n_frames, audio, explain)
+    prm, m = ctx.prm, ctx.m
+    adjust = adjust or {}
+    used: set = set()
+    raw = [(max(s, ctx.lo), min(e, ctx.hi)) for s, e in project_kept(ctx.project)]
+    raw = [(s, e) for s, e in raw if e - s > 1e-9]
+    targets, tinfo = _targets(ctx)
+    empty = ClipPlan(ctx.clip_id, ctx.fd, ctx.seq_fd, [], [],
+                     {"kinds": {k: 0 for k in P.SEAM_KINDS}, "n_review": 0, "removed_s": round(ctx.hi - ctx.lo, 4),
+                      "output_s": 0.0, "input_s": round(ctx.hi - ctx.lo, 4), "targets": tinfo, "flags": {},
+                      "dropped_pieces": 0, "unused_adjust": []})
+    if not raw:
+        return _ClipResult(empty, None, None, used, {}, targets)
+    # drop short kept pieces without speech (they become part of one cut). The
+    # first and last piece count too: an automatic silence cut leaves its
+    # padding at the clip's start and end, a few frames of picture before the
+    # jump to the first word (or after the last one).
+    sp = [ctx.piece_has_speech(s, e) for s, e in raw]
+    drop = [(not sp[i]) and (e - s) < prm.merge_nonspeech_max_s
+            and not ctx.pinned(s) and not ctx.pinned(e) for i, (s, e) in enumerate(raw)]
+    if len(raw) == 1 or all(drop):
+        drop = [False] * len(raw)
+    pieces = [p for p, d in zip(raw, drop) if not d]
+    speech_pieces = [s for s, d in zip(sp, drop) if not d]
+    # boundaries
+    bds: list[_Bd] = []
+    if pieces[0][0] > ctx.lo + prm.manual_tol_s:
+        bds.append(_Bd("head", ctx.lo, pieces[0][0], None, 0, adj=head_adj))
+    for j in range(len(pieces) - 1):
+        a, b = pieces[j][1], pieces[j + 1][0]
+        key = P.cut_key(ctx.clip_id, a, b)
+        adj = adjust.get(key)
+        if adj is not None:
+            used.add(key)
+        bds.append(_Bd("seam", a, b, j, j + 1, key=key, adj=adj))
+    if pieces[-1][1] < ctx.hi - prm.manual_tol_s:
+        bds.append(_Bd("tail", pieces[-1][1], ctx.hi, len(pieces) - 1, None, adj=tail_adj))
+    for bd in bds:
+        _analyse(ctx, bd, pieces, targets, speech_pieces)
+
+    # ---- frames, left to right ----
+    seams_bd = [bd for bd in bds if bd.kind == "seam"]
+    head_bd = bds[0] if bds and bds[0].kind == "head" else None
+    tail_bd = bds[-1] if bds and bds[-1].kind == "tail" else None
+    fdF, sqF = ctx.fdF, ctx.sqF
+    v_min = int(math.ceil(ctx.lo / ctx.fd_s - 1e-9))
+    media_frames = ctx.n_frames
+    hi_lim = ctx.hi
+
+    def p_out_max_n(v: int) -> int:
+        """Largest n keeping p_out inside the window and the media."""
+        return int(math.floor((Fraction(hi_lim).limit_denominator(10 ** 9) - v * fdF) / sqF + Fraction(1, 10 ** 9)))
+
+    # planned end of each piece (for clamps): the next seam's left preference
+    planned_end = []
+    for j in range(len(pieces)):
+        if j < len(seams_bd):
+            planned_end.append(seams_bd[j].L.pref if seams_bd[j].L else pieces[j][1])
+        elif tail_bd is not None and tail_bd.L is not None:
+            planned_end.append(tail_bd.L.pref)
+        else:
+            planned_end.append(hi_lim)
+    # head
+    if head_bd is not None and head_bd.R_ is not None:
+        side = head_bd.R_
+        side = replace(side, lo=max(side.lo, ctx.lo), hi=max(min(side.hi, planned_end[0] - ctx.sq_s), ctx.lo))
+        v0 = _solve_one(ctx, side, 0.0, ctx.fd_s, v_min, None)
+    else:
+        v0 = v_min
+    if head_adj is not None and head_adj.right_frames:  # a junction adjustment moves the clip's start
+        t = float(v0 * fdF + head_adj.right_frames * sqF)
+        v0 = max(v_min, int(round(t / ctx.fd_s)))
+        v0 = min(v0, max(v_min, int(math.floor((planned_end[0] - ctx.sq_s) / ctx.fd_s + 1e-9))))
+    segs: list[Segment] = []
+    seams: list[Seam] = []
+    evidence: dict = {}
+    v_cur = v0
+    deltas: list[float] = []
+    ns: list[int] = []
+    vins: list[int] = [v0]
+    for j, bd in enumerate(seams_bd):
+        pin = v_cur * fdF
+        n_max = p_out_max_n(v_cur)
+        v_hi = int(math.floor((min(planned_end[j + 1], hi_lim) - ctx.sq_s) / ctx.fd_s + 1e-9))
+        v_hi = max(v_hi, v_cur + 1)
+        n, v, d = _solve_seam(ctx, pin, bd.L, bd.R_, n_max, v_cur + 1, v_hi)
+        orig = (n, v)
+        adj = bd.adj
+        if adj is not None and adj.left_frames:
+            n = n + int(adj.left_frames)
+        if adj is not None and adj.right_frames:
+            t = float(v * fdF + int(adj.right_frames) * sqF)
+            v = int(math.floor(t / ctx.fd_s + 0.5))
+        if adj is not None and (adj.left_frames or adj.right_frames):
+            # clamps: pieces stay non-empty, inside the window/media, and never overlap
+            n = max(1, min(n, n_max))
+            v = max(v, v_min)
+            v = min(v, v_hi)
+            if pin + n * sqF > v * fdF:
+                if adj.right_frames and not adj.left_frames:
+                    v = int(math.ceil((pin + n * sqF) / fdF))
+                    if v > v_hi:
+                        v = v_hi
+                        n = max(1, int(math.floor((v * fdF - pin) / sqF)))
+                else:
+                    n = max(1, int(math.floor((v * fdF - pin) / sqF)))
+                    if pin + n * sqF > v * fdF:
+                        v = int(math.ceil((pin + n * sqF) / fdF))
+            bd.ev["adjust_clamped"] = (n - orig[0] != (adj.left_frames or 0)) or (
+                v != orig[1] and adj.right_frames == 0)
+        ns.append(n)
+        deltas.append(d)
+        vins.append(v)
+        v_cur = v
+    # tail
+    pin = v_cur * fdF
+    n_max = p_out_max_n(v_cur)
+    if tail_bd is not None and tail_bd.L is not None:
+        side = tail_bd.L
+        side = replace(side, hi=min(side.hi, hi_lim), lo=min(side.lo, hi_lim))
+        n_last = _solve_one(ctx, side, float(pin), ctx.sq_s, 1, max(1, n_max))
+    else:
+        n_last = max(1, n_max)
+    if tail_adj is not None and tail_adj.left_frames:  # a junction adjustment moves the clip's end
+        n_last = max(1, min(n_last + int(tail_adj.left_frames), max(1, n_max)))
+    ns.append(n_last)
+
+    # ---- segments ----
+    for j in range(len(pieces)):
+        seg = Segment(ctx.clip_id, vins[j], ns[j], 0.0, 0.0, float(pieces[j][0]), float(pieces[j][1]))
+        seg.a_in = P.p_in(seg, ctx.fd)
+        seg.a_out = P.p_out(seg, ctx.fd, ctx.seq_fd)
+        segs.append(seg)
+    for j, d in enumerate(deltas):
+        segs[j].a_out = P.p_out(segs[j], ctx.fd, ctx.seq_fd) + d
+        segs[j + 1].a_in = P.p_in(segs[j + 1], ctx.fd) + d
+
+    # ---- seams: crossfade, pause, flags, score ----
+    for j, bd in enumerate(seams_bd):
+        L, R = segs[j], segs[j + 1]
+        a_out, a_in = L.a_out, R.a_in
+        xf = _xfade(ctx, bd, a_out, a_in)
+        pause = _contrib_left(ctx, bd, a_out, pieces[j]) + _contrib_right(ctx, bd, a_in, pieces[j + 1])
+        if bd.adj is not None and not bd.adj.is_empty():
+            bd.flags.add("adjusted")
+        short = (L.n * ctx.sq_s < prm.choppy_s and speech_pieces[j],
+                 R.n * ctx.sq_s < prm.choppy_s and speech_pieces[j + 1])
+        score, comp = _score(ctx, bd, a_out, a_in, xf, pause, short)
+        kind = "tight" if (bd.tightL or bd.tightR) else "pause"
+        rem_txt = "".join(w.text for w in bd.R).strip() or None
+        if rem_txt and len(rem_txt) > 80:
+            rem_txt = rem_txt[:77] + "…"
+        seam = Seam(left=j, kind=kind, delta=round(deltas[j], 9), xfade=xf, pause=round(pause, 4),
+                    target_pause=round(bd.target, 4), score=score, flags=sorted(bd.flags),
+                    removed_s=round(max(0.0, a_in - a_out), 4),
+                    left_text=_context_text(ctx, a_out, True), right_text=_context_text(ctx, a_in, False),
+                    removed_text=rem_txt, key=bd.key)
+        seams.append(seam)
+        if explain:
+            evidence[bd.key] = _evidence(ctx, bd, seam, L, R, comp)
+
+    # ---- clip edges for a reel ----
+    head = tail = None
+    if segs:
+        first, last = segs[0], segs[-1]
+        # the kept speech nearest each clip edge (possibly in an inner piece:
+        # the outer pieces can be room tone only) and the kept audio before/after it
+        s0, gap_h = None, 0.0
+        for k, sg in enumerate(segs):
+            u = _first_speech_start(m, sg.a_in)
+            if u is not None and u < sg.a_out:
+                s0, gap_h = u, (u - sg.a_in) + sum(x.a_out - x.a_in for x in segs[:k])
+                break
+        e1, gap_t = None, 0.0
+        for k in range(len(segs) - 1, -1, -1):
+            sg = segs[k]
+            u = _last_speech_end(m, sg.a_out)
+            if u is not None and u > sg.a_in:
+                e1, gap_t = u, (sg.a_out - u) + sum(x.a_out - x.a_in for x in segs[k + 1:])
+                break
+        room_h = _room_before(m, first.a_in, prm.xfade_junction_s)
+        if head_bd is None:  # nothing before the window start belongs to this clip
+            room_h = min(room_h, max(0.0, first.a_in - ctx.lo)) if ctx.lo > 0 else 0.0
+        room_t = _room_after(m, last.a_out, prm.xfade_junction_s)
+        room_t = min(room_t, max(0.0, min(ctx.media_end, feats.duration) - last.a_out))
+        if tail_bd is None:
+            room_t = min(room_t, max(0.0, ctx.hi - last.a_out)) if ctx.hi < min(ctx.media_end, feats.duration) \
+                else 0.0
+        if head_bd is not None and head_bd.rE is not None:
+            room_h = min(room_h, max(0.0, first.a_in - head_bd.rE))
+        if tail_bd is not None and tail_bd.rS is not None:
+            room_t = min(room_t, max(0.0, tail_bd.rS - last.a_out))
+        head = _EdgeInfo(first.a_in, s0, room_h, _speech_level(m, s0, False) if s0 is not None else None,
+                         targets["sentence"], gap_h)
+        tail = _EdgeInfo(last.a_out, e1, room_t, _speech_level(m, e1, True) if e1 is not None else None,
+                         targets["sentence"], gap_t)
+    stats = _stats(ctx, segs, seams, len(raw) - len(pieces), tinfo)
+    plan = ClipPlan(ctx.clip_id, ctx.fd, ctx.seq_fd, segs, seams, stats)
+    if explain:
+        evidence["_clip"] = {"pieces": pieces, "dropped": [list(p) for p, d in zip(raw, drop) if d],
+                             "head": head_bd.ev if head_bd else None, "tail": tail_bd.ev if tail_bd else None}
+    return _ClipResult(plan, head, tail, used, evidence, targets)
+
+
+def _stats(ctx: _Ctx, segs: list[Segment], seams: list[Seam], dropped: int, tinfo: dict) -> dict:
+    kinds = {k: 0 for k in P.SEAM_KINDS}
+    flags: dict[str, int] = {}
+    for s in seams:
+        kinds[s.kind] = kinds.get(s.kind, 0) + 1
+        for fl in s.flags:
+            flags[fl] = flags.get(fl, 0) + 1
+    out_s = sum(s.n for s in segs) * ctx.sq_s
+    inp = ctx.hi - ctx.lo
+    return {"kinds": kinds, "n_review": sum(1 for s in seams if s.score < ctx.prm.review_below),
+            "removed_s": round(inp - out_s, 4), "output_s": round(out_s, 4), "input_s": round(inp, 4),
+            "targets": tinfo, "flags": flags, "dropped_pieces": dropped, "unused_adjust": []}
+
+
+def _r(x):
+    if x is None:
+        return None
+    if isinstance(x, float):
+        return round(x, 4)
+    if isinstance(x, (list, tuple)):
+        return [_r(v) for v in x]
+    if isinstance(x, dict):
+        return {k: _r(v) for k, v in x.items()}
+    return x
+
+
+def _evidence(ctx: _Ctx, bd: _Bd, seam: Seam, L: Segment, R: Segment, comp: dict) -> dict:
+    m = ctx.m
+    t0 = (bd.eA if bd.eA is not None else bd.a) - 1.0
+    t1 = (bd.sB if bd.sB is not None else bd.b) + 1.0
+    k0, k1 = int(np.searchsorted(m.ue, t0)), int(np.searchsorted(m.us, t1))
+    ev = dict(bd.ev)
+    ev.update(
+        key=bd.key, kind=seam.kind, flags=seam.flags, score=seam.score, score_parts=comp,
+        units=[[float(m.us[k]), float(m.ue[k])] for k in range(k0, k1)],
+        breaths=[[b.start, b.end, b.confidence] for b in m.breaths if b.end > t0 and b.start < t1],
+        obstacles=[list(o) for o in m.obs if o[1] > t0 and o[0] < t1],
+        target=bd.target, cls=bd.cls, breath_mode=bd.breaths,
+        sides={"left": None if bd.L is None else {"mode": bd.L.mode, "pref": bd.L.pref, "lo": bd.L.lo, "hi": bd.L.hi},
+               "right": None if bd.R_ is None else {"mode": bd.R_.mode, "pref": bd.R_.pref, "lo": bd.R_.lo,
+                                                    "hi": bd.R_.hi}},
+        chosen={"a_out": L.a_out, "a_in": R.a_in, "p_out": P.p_out(L, ctx.fd, ctx.seq_fd), "p_in": P.p_in(R, ctx.fd),
+                "delta": seam.delta, "xfade": seam.xfade, "pause": seam.pause,
+                "edge_db": {"out_kept": _edge_db(m, L.a_out - 0.015, L.a_out),
+                            "out_dropped": _edge_db(m, L.a_out, L.a_out + 0.03),
+                            "in_kept": _edge_db(m, R.a_in, R.a_in + 0.015),
+                            "in_dropped": _edge_db(m, R.a_in - 0.03, R.a_in)}},
+    )
+    return _r(ev)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+@dataclass
+class ClipInput:
+    """One clip of a reel (``seq_fd`` of the reel = the first clip's ``fd``)."""
+
+    project: Project
+    feats: Features
+    fd: Fd
+    n_frames: int | None = None
+    audio: np.ndarray | None = None
+
+
+def plan_clip(project: Project, feats: Features, params: PlanParams, *, fd: Fd, seq_fd: Fd | None = None,
+              n_frames: int | None = None, audio: np.ndarray | None = None,
+              adjust: dict[str, SeamAdjust] | None = None) -> ClipPlan:
+    """Edit plan of one clip on its own. ``fd``: the clip's frame duration
+    (num, den) seconds; ``seq_fd``: the timeline's (default ``fd``);
+    ``n_frames``: video frames in the source (default: from the duration);
+    ``audio``: the samples ``feats`` were computed from (enables zero-crossing
+    refinement); ``adjust``: user changes by ``Seam.key``."""
+    res = _plan(project, feats, params, fd, seq_fd, n_frames, audio, adjust)
+    res.plan.stats["unused_adjust"] = sorted(set(adjust or {}) - res.used)
+    return res.plan
+
+
+def plan_reel(clips: list[ClipInput], params: PlanParams, *,
+              adjust: dict[str, SeamAdjust] | None = None) -> EditPlan:
+    """Plan every clip (timeline grid = the first clip's) and join them with
+    ``junction`` seams (delta 0, pause from the sentence targets, a longer
+    crossfade where material allows)."""
+    adjust = adjust or {}
+    if not clips:
+        return EditPlan([], [], {}, (1, 30), params, {"kinds": {k: 0 for k in P.SEAM_KINDS}, "n_review": 0,
+                                                       "removed_s": 0.0, "output_s": 0.0, "unused_adjust":
+                                                           sorted(adjust)})
+    seq_fd = tuple(clips[0].fd)
+    used: set = set()
+    ids = [c.project.id for c in clips]
+    # junction adjustments reach the clip edges they move
+    head_adj: dict[int, SeamAdjust] = {}
+    tail_adj: dict[int, SeamAdjust] = {}
+    for i in range(len(clips) - 1):
+        k = P.junction_key(ids[i], ids[i + 1])
+        if k in adjust:
+            ad = adjust[k]
+            share = params.tail_share
+            tail_adj[i] = SeamAdjust(pause=None if ad.pause is None else 2 * share * ad.pause,
+                                     left_frames=ad.left_frames, breaths=ad.breaths)
+            head_adj[i + 1] = SeamAdjust(pause=None if ad.pause is None else 2 * (1 - share) * ad.pause,
+                                         right_frames=ad.right_frames, breaths=ad.breaths)
+    results: list[_ClipResult] = []
+    for i, c in enumerate(clips):
+        r = _plan(c.project, c.feats, params, c.fd, seq_fd, c.n_frames, c.audio, adjust,
+                  head_adj=head_adj.get(i), tail_adj=tail_adj.get(i))
+        used |= r.used
+        results.append(r)
+    # a junction pause the clip edges could not take (no cut at the clip's window
+    # edge, so the edge itself does not move): trim or extend the room tone at
+    # the two ends by whole frames instead, within the windows
+    sq = P.frame_s(seq_fd)
+    redo: set[int] = set()
+    for i in range(len(clips) - 1):
+        ad = adjust.get(P.junction_key(ids[i], ids[i + 1]))
+        if ad is None or ad.pause is None:
+            continue
+        ta, hb = results[i].tail, results[i + 1].head
+        if ta is None or hb is None:
+            continue
+        cur = (ta.gap if ta.speech is not None else 0.0) + (hb.gap if hb.speech is not None else 0.0)
+        need = cur - max(0.0, float(ad.pause))  # > 0: shorten
+        if abs(need) < 0.5 * sq:
+            continue
+        if need > 0:  # shorten: never into the speech (keep the decay / pre-roll minimums)
+            capL = max(0.0, (ta.gap if ta.speech is not None else 0.0) - params.tail_min_s)
+            capR = max(0.0, (hb.gap if hb.speech is not None else 0.0) - params.lead_min_s)
+            cutL = min(capL, need * params.tail_share)
+            cutR = min(capR, need - cutL)
+            cutL = min(capL, need - cutR)
+        else:  # lengthen: as far as the windows allow (clamped when planned)
+            cutL, cutR = need * params.tail_share, need * (1.0 - params.tail_share)
+        lf = -int(math.floor(cutL / sq + 1e-9)) if cutL >= 0 else -int(math.ceil(cutL / sq - 1e-9))
+        rf = int(math.floor(cutR / sq + 1e-9)) if cutR >= 0 else int(math.ceil(cutR / sq - 1e-9))
+        t0 = tail_adj.get(i) or SeamAdjust()
+        h0 = head_adj.get(i + 1) or SeamAdjust()
+        tail_adj[i] = replace(t0, left_frames=t0.left_frames + lf)
+        head_adj[i + 1] = replace(h0, right_frames=h0.right_frames + rf)
+        redo |= {i, i + 1}
+    for i in sorted(redo):
+        c = clips[i]
+        results[i] = _plan(c.project, c.feats, params, c.fd, seq_fd, c.n_frames, c.audio, adjust,
+                           head_adj=head_adj.get(i), tail_adj=tail_adj.get(i))
+    segs: list[Segment] = []
+    seams: list[Seam] = []
+    fds: dict[str, Fd] = {}
+    prev: tuple[int, _ClipResult, str] | None = None
+    sq_s = P.frame_s(seq_fd)
+    for i, r in enumerate(results):
+        fds[r.plan.clip_id] = tuple(r.plan.fd)
+        if not r.plan.segments:
+            continue
+        off = len(segs)
+        if prev is not None:
+            pi, pr, pid = prev
+            key = P.junction_key(pid, r.plan.clip_id)
+            ad = adjust.get(key)
+            if ad is not None:
+                used.add(key)
+            seams.append(_junction(pr, r, off - 1, key, ad, params, sq_s))
+        segs += r.plan.segments
+        for s in r.plan.seams:
+            seams.append(replace(s, left=s.left + off))
+        prev = (i, r, r.plan.clip_id)
+    kinds = {k: 0 for k in P.SEAM_KINDS}
+    flags: dict[str, int] = {}
+    for s in seams:
+        kinds[s.kind] += 1
+        for fl in s.flags:
+            flags[fl] = flags.get(fl, 0) + 1
+    out_s = sum(s.n for s in segs) * sq_s
+    inp = sum(r.plan.stats.get("input_s", 0.0) for r in results)
+    stats = {"kinds": kinds, "n_review": sum(1 for s in seams if s.score < params.review_below),
+             "removed_s": round(inp - out_s, 4), "output_s": round(out_s, 4), "input_s": round(inp, 4),
+             "flags": flags, "clips": {r.plan.clip_id: r.plan.stats for r in results},
+             "unused_adjust": sorted(set(adjust) - used)}
+    return EditPlan(segs, seams, fds, seq_fd, params, stats)
+
+
+def _junction(a: _ClipResult, b: _ClipResult, left: int, key: str, ad: SeamAdjust | None,
+              prm: PlanParams, sq_s: float) -> Seam:
+    ta, hb = a.tail, b.head
+    flags = []
+    pause = 0.0
+    if ta is not None and ta.speech is not None:
+        pause += max(0.0, ta.gap)
+    if hb is not None and hb.speech is not None:
+        pause += max(0.0, hb.gap)
+    target = ad.pause if (ad is not None and ad.pause is not None) else \
+        prm.tail_share * (ta.target if ta else 0.0) + (1 - prm.tail_share) * (hb.target if hb else 0.0)
+    xf = min(prm.xfade_junction_s, 2 * (ta.room if ta else 0.0), 2 * (hb.room if hb else 0.0))
+    comp = 1.0
+    if ta and hb and ta.level is not None and hb.level is not None and abs(ta.level - hb.level) > prm.level_jump_db:
+        flags.append("level_jump")
+        comp *= max(0.6, 1.0 - (abs(ta.level - hb.level) - prm.level_jump_db) / 20.0)
+    if ta and hb and ta.speech is not None and hb.speech is not None:
+        err = abs(pause - target) - 1.5 * sq_s
+        if err > 0:
+            comp *= max(0.6, 1.0 - 0.5 * err / max(target, 0.05))
+        if pause < prm.short_pause_frac * target:
+            flags.append("short_pause")
+    if xf < prm.xfade_min_s:
+        flags.append("no_material")
+        comp *= 0.9
+    if ad is not None and not ad.is_empty():
+        flags.append("adjusted")
+    return Seam(left=left, kind="junction", delta=0.0, xfade=round(max(xf, 0.0), 6), pause=round(pause, 4),
+                target_pause=round(target, 4), score=round(comp, 3), flags=sorted(flags), removed_s=0.0,
+                left_text=None, right_text=None, removed_text=None, key=key)
+
+
+def explain_seam(project: Project, feats: Features, params: PlanParams, seam: str | int, *, fd: Fd,
+                 seq_fd: Fd | None = None, n_frames: int | None = None, audio: np.ndarray | None = None,
+                 adjust: dict[str, SeamAdjust] | None = None) -> dict:
+    """The evidence behind one seam of ``plan_clip`` (by key or index): hints,
+    speech units, breaths and other obstacles nearby, the zones, the rooms
+    (stages) considered, the target, each side's preferred point and allowed
+    range, the chosen points, crossfade, edge levels and the score's parts."""
+    res = _plan(project, feats, params, fd, seq_fd, n_frames, audio, adjust, explain=True)
+    seams = res.plan.seams
+    if isinstance(seam, int):
+        key = seams[seam].key
+    else:
+        key = seam
+    if key not in res.evidence:
+        raise KeyError(f"no seam {seam!r} in this plan")
+    out = dict(res.evidence[key])
+    out["clip"] = res.evidence.get("_clip")
+    out["targets"] = res.plan.stats.get("targets")
+    return out
+
+
+def plan_targets(project: Project, feats: Features, params: PlanParams) -> dict:
+    """The clip's pause targets (seconds by class) and where they came from."""
+    ctx = _Ctx(project, feats, params, (1, 30), (1, 30), None, None)
+    return _targets(ctx)[1]

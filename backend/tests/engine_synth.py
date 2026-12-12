@@ -266,9 +266,11 @@ class SceneBuilder:
     # -- composite helpers -----------------------------------------------
     def word(self, t0: float, *, level_db: float = -16.0, f0: float = 120.0,
              n_syl: int = 2, onset: str | None = None, tail: str | None = None,
-             stop: bool = False) -> tuple[float, float]:
+             stop: bool = False, final_stop: bool = False) -> tuple[float, float]:
         """A word: optional fricative onset, n_syl syllables (optionally with a
-        stop closure + burst between the first two), optional fricative tail.
+        stop closure + burst between the first two), optional fricative tail,
+        or (``final_stop``) a word-final stop: closure of 30-100 ms of silence,
+        then a short burst (kitap, evet, yok).
         Returns (first non-zero sample time, end of the audible part) where the
         end is the end of the last element (its decay reaches -70 dB)."""
         rng = self.rng
@@ -287,7 +289,8 @@ class SceneBuilder:
             lvl = level_db + rng.uniform(-3, 3)
             closing = stop and k == 0 and n_syl > 1
             is_last = k == n_syl - 1
-            decay = rng.uniform(0.010, 0.020) if closing else (
+            fin = final_stop and is_last
+            decay = rng.uniform(0.010, 0.020) if (closing or fin) else (
                 rng.uniform(0.040, 0.150) if is_last else rng.uniform(0.030, 0.060))
             ev = self.syllable(t, level_db=lvl, f0=f0 * rng.uniform(0.92, 1.08),
                                vowel=vowel, attack=rng.uniform(0.010, 0.030),
@@ -302,6 +305,12 @@ class SceneBuilder:
                 bdur = rng.uniform(0.012, 0.025)
                 b = self.burst(c0 + cdur, bdur, level_db=lvl - rng.uniform(4, 8))
                 t = b.end + rng.uniform(0.0, 0.010)
+            elif fin:
+                cdur = rng.uniform(0.030, 0.10)
+                c0 = ev.end + 1 / self.sr
+                self.events.append(Event("closure", c0, c0 + cdur, -np.inf))
+                b = self.burst(c0 + cdur, rng.uniform(0.012, 0.025), level_db=lvl - rng.uniform(4, 10))
+                last_end = b.end
             elif is_last and tail:
                 # tail fricative starts as the vowel decay begins
                 fstart = ev.end - decay + 0.004
@@ -530,3 +539,262 @@ def breath_scene(seed: int, room_db: float, *, n_pauses: int = 24, speech_db: fl
         pauses.append((kind, prev_end, s, truth))
         prev_end = e
     return b.render(prev_end + 0.5, room_db=room_db), pauses
+
+
+# ----------------------------------------------------------------------
+# Talk scenes for the cut planner: sentences of words with exact truth
+# ----------------------------------------------------------------------
+@dataclass
+class TalkWord:
+    text: str       # with a leading space and punctuation attached (like the app's words)
+    start: float    # s, first non-zero sample of the word's elements
+    end: float      # s, last non-zero sample (decays reach -70 dB)
+    a0: float       # s, audible span: foreground at least as loud as the room tone
+    a1: float
+    cls: str        # what follows the word: "phrase", "clause" (comma) or "sentence" (period)
+
+
+@dataclass
+class Talk:
+    scene: Scene
+    words: list[TalkWord]
+    breaths: list[Event]   # every breath (inhales before words, exhales after them)
+    clicks: list[Event]
+
+    def audible(self, ev: Event, above_db: float = 0.0) -> tuple[float, float] | None:
+        return audible_span(self.scene, ev, above_db)
+
+
+def _word_span(sc: Scene, evs: list[Event], above_db: float = 0.0) -> tuple[float, float]:
+    """Audible part (foreground ≥ floor + above_db) of a word's elements."""
+    sr = sc.sr
+    a = int(round(min(e.start for e in evs) * sr))
+    b = int(round(max(e.end for e in evs) * sr)) + 1
+    ok = _db(sc.fg_pow[a:b]) >= _db(sc.floor_pow[a:b]) + above_db
+    idx = np.flatnonzero(ok)
+    if idx.size == 0:
+        return a / sr, a / sr
+    return (a + idx[0]) / sr, (a + idx[-1]) / sr
+
+
+def talk_scene(seed: int, room_db: float, *, n_words: int = 60, sr: int = 16000,
+               breaths: bool = True, clicks: bool = True, final_stops: bool = True,
+               connected: float = 0.0, speech_db: float = -16.0) -> Talk:
+    """Sentences (6-10 words, a comma every 3-5 words) of words with fricative
+    onsets/tails (s, ş, f, h), word-internal and word-final stops. Pauses:
+    inside a phrase 0.03-0.22 s (or 0 with probability ``connected``), after a
+    comma 0.25-0.7 s, after a sentence 0.5-1.4 s. Long pauses may hold an
+    inhale running into the next word, an exhale after the last one, or a
+    click (lip smack, mouse) in the middle."""
+    b = SceneBuilder(sr=sr, seed=seed)
+    rng = np.random.default_rng(seed + 4242)
+    t = 0.6
+    words: list[TalkWord] = []
+    br_ev: list[Event] = []
+    ck_ev: list[Event] = []
+    spans: list[list[Event]] = []
+    sent_len = int(rng.integers(6, 11))
+    clause_at = int(rng.integers(3, 6))
+    in_sent = 0
+    for i in range(n_words):
+        in_sent += 1
+        if in_sent >= sent_len or i == n_words - 1:
+            cls = "sentence"
+        elif in_sent == clause_at:
+            cls = "clause"
+        else:
+            cls = "phrase"
+        k0 = len(b.events)
+        fin = final_stops and rng.random() < 0.35
+        tail = None if fin else rng.choice([None, None, "s", "sh"])
+        s, e = b.word(t, level_db=speech_db + rng.uniform(-3, 3),
+                      onset=rng.choice([None, None, "s", "sh", "f", "h"]), tail=tail,
+                      stop=bool(rng.random() < 0.4), final_stop=bool(fin),
+                      n_syl=int(rng.integers(1, 4)), f0=float(rng.choice([90.0, 140.0, 250.0])))
+        evs = [ev for ev in b.events[k0:] if ev.kind in ("syllable", "fricative", "burst")]
+        spans.append(evs)
+        words.append(TalkWord(f" w{i}", s, e, 0.0, 0.0, cls))
+        if cls == "sentence":
+            gap = rng.uniform(0.5, 1.4)
+            in_sent = 0
+            sent_len = int(rng.integers(6, 11))
+            clause_at = int(rng.integers(3, 6))
+        elif cls == "clause":
+            gap = rng.uniform(0.25, 0.7)
+        else:
+            gap = 0.0 if rng.random() < connected else rng.uniform(0.03, 0.22)
+        nxt = e + gap
+        if gap >= 0.45:
+            r = rng.random()
+            if breaths and r < 0.35:   # inhale running into the next word
+                bd = min(rng.uniform(0.2, 0.5), gap - 0.15)
+                ev = b.breath(nxt - bd - rng.uniform(0.0, 0.02), bd,
+                              level_db=speech_db - rng.uniform(14, 24))
+                br_ev.append(ev)
+            elif breaths and r < 0.5:  # exhale after the word
+                bd = min(rng.uniform(0.2, 0.45), gap - 0.2)
+                ev = b.breath(e + rng.uniform(0.05, 0.12), bd, level_db=speech_db - rng.uniform(16, 24),
+                              exhale=True)
+                br_ev.append(ev)
+            elif clicks and r < 0.7:
+                ev = b.click(e + gap * rng.uniform(0.4, 0.6), level_db=speech_db - rng.uniform(8, 22),
+                             style=str(rng.choice(["single", "smack", "mouse"])))
+                ck_ev.append(ev)
+        t = nxt
+    for w in words:
+        w.text += {"sentence": ".", "clause": ",", "phrase": ""}[w.cls]
+    sc = b.render(t + 0.6, room_db=room_db)
+    for w, evs in zip(words, spans):
+        w.a0, w.a1 = _word_span(sc, evs)
+    return Talk(sc, words, br_ev, ck_ev)
+
+
+def talk_project(talk: Talk, *, clip_id: str = "clip", fps: float = 30.0, seed: int = 0,
+                 jitter_s: float = 0.04, max_err_s: float = 0.08, end_bias_s: float = 0.0,
+                 silence_cuts: bool = True, removed: set[int] | frozenset = frozenset(),
+                 vad_pad_s: float = 0.03, vad_jitter_s: float = 0.03, words: bool = True,
+                 cut_params=None, src_in: float = 0.0, src_out: float | None = None):
+    """A kitcut Project for a talk scene: recogniser-like word times (true
+    boundaries + N(0, jitter_s) clipped to ± max_err_s, plus ``end_bias_s`` on
+    word ends), words with an index in ``removed`` marked removed, and (if
+    ``silence_cuts``) automatic silence cuts made exactly like the app does
+    (cuts.build_auto_cuts) from VAD-like speech regions (true words ± vad_pad_s,
+    edges jittered by vad_jitter_s)."""
+    from app import cuts as cutlib
+    from app.models import CutParams, Project, Segment as MSeg, Word
+
+    rng = np.random.default_rng(seed + 99)
+    ws = []
+    for i, w in enumerate(talk.words):
+        e0 = float(np.clip(rng.normal(0, jitter_s), -max_err_s, max_err_s))
+        e1 = float(np.clip(rng.normal(0, jitter_s), -max_err_s, max_err_s)) + end_bias_s
+        s, e = w.a0 + e0, w.a1 + e1
+        if e <= s + 0.02:
+            e = s + 0.02
+        ws.append(Word(text=w.text, start=round(s, 3), end=round(e, 3), removed=i in removed))
+    dur = talk.scene.x.size / talk.scene.sr
+    segs = [MSeg(id=0, start=ws[0].start, end=ws[-1].end, text="".join(w.text for w in ws).strip(),
+                 words=ws)] if (words and ws) else []
+    p = Project(id=clip_id, name=clip_id, source_filename="source.mp4", duration=dur, fps=fps,
+                segments=segs, src_in=src_in, src_out=src_out)
+    if silence_cuts:
+        regs = []
+        for w in talk.words:
+            regs.append((max(0.0, w.a0 - vad_pad_s + rng.uniform(-vad_jitter_s, vad_jitter_s)),
+                         min(dur, w.a1 + vad_pad_s + rng.uniform(-vad_jitter_s, vad_jitter_s))))
+        params = cut_params or CutParams()
+        gaps = cutlib.recompute_auto(p, regs, params)
+        p.silences = gaps
+        p.cut_params = params
+        p.cuts = cutlib.build_auto_cuts(gaps, params)
+    return p
+
+
+# ----------------------------------------------------------------------
+# Ground-truth audit of an edit plan of a talk clip
+# ----------------------------------------------------------------------
+@dataclass
+class PlanAudit:
+    clipped: list        # kept words not wholly inside the kept audio (outside tight seams)
+    leaks: list          # removed words audible in the kept audio
+    breath_in: list      # seam points inside a true breath
+    breath_unflagged: list  # breaths in a cut gap that stayed in the result without ``breath_kept``
+    gap_breaths: int     # breaths overlapping a cut gap
+    gap_breaths_kept: int
+    pauses: list         # (seam, measured pause s, measured from the true words)
+
+
+def _fades(seams) -> tuple[dict, dict]:
+    xin, xout = {}, {}
+    for m in seams:
+        xout[m.left] = m.xfade
+        xin[m.left + 1] = m.xfade
+    return xin, xout
+
+
+def peak_above_floor_db(sc: Scene, ev: Event, win_s: float = 0.02) -> float:
+    """Loudest ``win_s`` stretch of an event's sound over the room tone, dB."""
+    a, b = int(ev.start * sc.sr), int(ev.end * sc.sr) + 1
+    w = max(1, int(win_s * sc.sr))
+    fg = np.convolve(sc.fg_pow[a:b], np.ones(w) / w, mode="same")
+    fl = np.convolve(sc.floor_pow[a:b], np.ones(w) / w, mode="same")
+    return float(np.max(_db(fg) - _db(fl))) if b > a else -np.inf
+
+
+def audit_plan(talk: Talk, project, segments, seams, removed, *, tol: float = 0.002,
+               breath_above_db: float = 3.0, breath_audible_db: float = 9.0) -> PlanAudit:
+    """Check a clip plan against the truth of its talk scene.
+
+    A kept word must lie wholly inside one piece's kept audio outside the
+    crossfades (except at a ``tight`` seam); nothing of a removed word may be
+    in any piece's audio including the crossfades; no seam point may lie inside
+    a breath (its part ``breath_above_db`` over the room tone) and a breath
+    that overlapped a cut gap may only survive with ``breath_kept`` on that
+    seam (breaths that never rise ``breath_audible_db`` above the room tone are
+    lost in it: they are not counted). Pauses are measured from the true word
+    spans."""
+    lo, hi = project.window()
+    xin, xout = _fades(seams)
+    cuts = [(c.start, c.end) for c in project.cuts]
+    seam_of_left = {m.left: m for m in seams}
+
+    def seam_near(k: int, at_start: bool):
+        return seam_of_left.get(k - 1) if at_start else seam_of_left.get(k)
+
+    out = PlanAudit([], [], [], [], 0, 0, [])
+    for i, w in enumerate(talk.words):
+        if w.a0 < lo or w.a1 > hi:
+            continue
+        mid = 0.5 * (w.a0 + w.a1)
+        gone = i in removed or any(a < mid < b for a, b in cuts)
+        if not gone:
+            home = [k for k, s in enumerate(segments) if s.a_in - 0.05 <= mid <= s.a_out + 0.05]
+            if not home:
+                out.clipped.append((i, w.text, round(w.a0, 3), round(w.a1, 3), "missing"))
+                continue
+            k = home[0]
+            s = segments[k]
+            fi, fo = xin.get(k, 0.0) / 2, xout.get(k, 0.0) / 2
+            bad_start = w.a0 < s.a_in + fi - tol
+            bad_end = w.a1 > s.a_out - fo + tol
+            for bad, at_start in ((bad_start, True), (bad_end, False)):
+                if bad:
+                    m = seam_near(k, at_start)
+                    if m is None or m.kind != "tight":
+                        out.clipped.append((i, w.text, round(w.a0, 3), round(w.a1, 3), round(s.a_in, 3),
+                                            round(s.a_out, 3), m.key if m else None))
+        else:
+            for k, s in enumerate(segments):
+                fi, fo = xin.get(k, 0.0) / 2, xout.get(k, 0.0) / 2
+                ov = min(w.a1, s.a_out + fo) - max(w.a0, s.a_in - fi)
+                if ov > tol:
+                    out.leaks.append((i, w.text, round(w.a0, 3), round(w.a1, 3), round(ov, 4)))
+    for ev in talk.breaths:
+        sp = talk.audible(ev, breath_above_db)
+        if sp is None or sp[0] < lo or sp[1] > hi:
+            continue
+        for m in seams:
+            L, R = segments[m.left], segments[m.left + 1]
+            for t in (L.a_out, R.a_in):
+                if sp[0] + tol < t < sp[1] - tol:
+                    out.breath_in.append((round(sp[0], 3), round(sp[1], 3), m.key, round(t, 4)))
+            g0, g1 = L.src_end, R.src_start
+            if min(sp[1], g1) - max(sp[0], g0) > 0.0 and peak_above_floor_db(talk.scene, ev) >= breath_audible_db:
+                out.gap_breaths += 1
+                kept = sum(max(0.0, min(sp[1], s.a_out) - max(sp[0], s.a_in)) for s in (L, R))
+                if kept > 0.01:
+                    out.gap_breaths_kept += 1
+                    if "breath_kept" not in m.flags:
+                        out.breath_unflagged.append((round(sp[0], 3), round(sp[1], 3), m.key, round(kept, 3)))
+    kept_words = [w for i, w in enumerate(talk.words)
+                  if i not in removed and not any(a < 0.5 * (w.a0 + w.a1) < b for a, b in cuts)]
+    for m in seams:
+        if m.kind != "pause":
+            continue
+        L, R = segments[m.left], segments[m.left + 1]
+        before = [w for w in kept_words if L.a_in - 0.05 <= w.a0 and w.a1 <= L.a_out + 0.02]
+        after = [w for w in kept_words if R.a_in - 0.02 <= w.a0 and w.a1 <= R.a_out + 0.05]
+        if before and after:
+            meas = (L.a_out - max(w.a1 for w in before)) + (min(w.a0 for w in after) - R.a_in)
+            out.pauses.append((m, meas))
+    return out
