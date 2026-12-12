@@ -163,3 +163,51 @@ def test_title_long_wraps_and_moves_up_one_line():
     piece = fcpxml._subtitle_piece(True, "en", 1, "0s", "10s", REF_LONG)
     assert 'value="0 -386"' in piece  # 2 lines → -466 + 80
     assert "Avustralya formalı bir arkadaş var ama o da Türk galiba.</text-style>" in piece
+
+
+# ── text that needs escaping ─────────────────────────────────────────────────
+
+ODD_TEXT = 'Sonra "evet" dedi & <güldü>'
+
+
+def _odd_clip() -> Project:
+    from app.models import Segment, Word
+
+    toks = ODD_TEXT.split()
+    words = [Word(text=" " + t, start=1 + k * 0.5, end=1.4 + k * 0.5) for k, t in enumerate(toks)]
+    c = _clip("a")
+    c.name = 'Çekim "son" & <2>\x0b'  # a control character XML does not allow
+    c.segments = [Segment(id=0, start=1.0, end=3.4, text=ODD_TEXT, words=words)]
+    return c
+
+
+@pytest.mark.parametrize("subtitle_mode", ["title", "captions"])
+def test_quotes_in_words_and_names_keep_the_document_readable(subtitle_mode):
+    """A double quote in a transcript word, a clip name or the reel name used
+    to end the attribute it was written into, so the file could not be read."""
+    c = _odd_clip()
+    reel = Reel(id="r", name='Reel "bir" & <iki>', clip_ids=["a"])
+    xml = fcpxml.build_reel_fcpxml(
+        reel, [(c, Path("/fake/a.mov"))], subtitle_mode=subtitle_mode, transitions=False
+    )
+    doc = parseString(xml)
+    (sub,) = doc.getElementsByTagName("title" if subtitle_mode == "title" else "caption")
+    assert sub.getAttribute("name") == ODD_TEXT
+    style = sub.getElementsByTagName("text")[0].getElementsByTagName("text-style")[0]
+    assert " ".join(style.firstChild.data.split()) == ODD_TEXT
+    assert doc.getElementsByTagName("asset")[0].getAttribute("name") == 'Çekim "son" & <2>'
+    assert doc.getElementsByTagName("project")[0].getAttribute("name") == 'Reel "bir" & <iki> (kitcut)'
+
+
+def test_quotes_keep_the_single_clip_document_readable():
+    c = _odd_clip()
+    doc = parseString(fcpxml.build_fcpxml(c, Path("/fake/a.mov")))
+    (sub,) = doc.getElementsByTagName("title")
+    assert sub.getAttribute("name") == ODD_TEXT
+    assert doc.getElementsByTagName("asset")[0].getAttribute("name") == 'Çekim "son" & <2>'
+
+
+def test_escape_handles_attribute_and_text_content():
+    assert fcpxml.escape('a "b" & <c>') == "a &quot;b&quot; &amp; &lt;c&gt;"
+    assert fcpxml.escape("tab\tnew\nline") == "tab\tnew\nline"  # allowed, kept
+    assert fcpxml.escape("x\x00\x08\x0b\x1fy￾") == "xy"

@@ -162,7 +162,6 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
-from xml.sax.saxutils import escape
 
 from . import fcpxml as fx
 from . import ffmpeg_utils
@@ -183,6 +182,7 @@ from .fcpxml import (
     _tf,
     _to_frames,
     clip_grid,
+    escape,
 )
 from .models import Project, Reel
 

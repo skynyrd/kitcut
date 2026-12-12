@@ -715,6 +715,30 @@ def test_subtitles_follow_the_planned_picture():
     assert title.find(".//text-style").text == "merhaba dünya"
 
 
+@pytest.mark.parametrize("audio", ["clips", "rendered"])
+def test_quotes_in_words_and_names_keep_the_document_readable(tmp_path, audio):
+    """A double quote in a word, a clip name, the reel name or the soundtrack's
+    file name must not end the attribute it is written into."""
+    text = 'Sonra "evet" dedi & <güldü>'
+    words = [Word(text=" " + t, start=1 + k * 0.5, end=1.4 + k * 0.5) for k, t in enumerate(text.split())]
+    a = clip("a", 25.0, segments=[Segment(id=0, start=1.0, end=3.4, text=text, words=words)])
+    a.name = 'Çekim "son" & <2>\x0b'
+    plan = make_plan([("a", 0, 100), ("a", 200, 50)], {"a": FD25})
+    reel = Reel(id="r", name='Reel "bir" & <iki>', clip_ids=["a"])
+    snd = write_wav(tmp_path / 'ses "son" & <2>.wav', Fraction(6)) if audio == "rendered" else None
+    out = FP.export_reel_from_plan(reel, pairs(a), plan, FP.ExportOptions(audio=audio, transitions=False), soundtrack=snd)
+    check_doc(out.xml)
+    root = ET.fromstring(out.xml)
+    (title,) = root.iter("title")
+    assert title.get("name") == text
+    assert " ".join(title.find(".//text-style").text.split()) == text
+    assert root.find(".//asset[@id='a0']").get("name") == 'Çekim "son" & <2>'
+    assert root.find(".//project").get("name") == 'Reel "bir" & <iki> (kitcut)'
+    assert [c.get("name") for c in spine_clips(out.xml)] == ['Çekim "son" & <2> 1', 'Çekim "son" & <2> 2']
+    if snd is not None:
+        assert root.find(".//asset[@id='rSnd']").get("name") == 'ses "son" & <2>'
+
+
 # ── size ────────────────────────────────────────────────────────────────────
 
 def test_three_hundred_seams_export_quickly(tmp_path):

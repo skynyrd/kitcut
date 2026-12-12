@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape as _xml_escape
 
 from . import cuts as cutlib
 from . import ffmpeg_utils
@@ -20,6 +20,18 @@ SLIDE_EFFECT_UID = "FxPlug:6AAB0D54-FCD8-4EBD-A62D-D352A5ED1648"
 AUDIO_XFADE_UID = "FFAudioTransition"
 TRANSITION_FRAMES = 6  # transition length, in sequence frames
 SFX_FILENAME = "Air Swipe 05.wav"  # connected swipe sound, resolved in storage.BASE_DIR
+
+
+_XML_FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def escape(text: str) -> str:
+    """Text made safe for the document, inside an attribute or between tags.
+    Besides & < >, the double quote is written as an entity: a quote in a
+    transcript ("evet" dedi) or in a file name would otherwise end the
+    attribute it sits in and make the whole document unreadable. Control
+    characters that XML does not allow are dropped."""
+    return _xml_escape(_XML_FORBIDDEN.sub("", text), {'"': "&quot;"})
 
 
 def _sfx_source() -> Path | None:
