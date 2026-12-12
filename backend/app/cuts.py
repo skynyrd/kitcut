@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from bisect import bisect_left, bisect_right
+from typing import TYPE_CHECKING
 
 from .models import (
     CutKind,
@@ -15,6 +16,9 @@ from .models import (
     SilenceGap,
     SilenceKind,
 )
+
+if TYPE_CHECKING:
+    from .deadair import SoundMeter
 
 
 def _merge(spans: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -46,17 +50,133 @@ def nonspeech_gaps(
     return gaps
 
 
-def classify(gaps: list[tuple[float, float]], params: CutParams) -> list[SilenceGap]:
-    """A non-speech gap is b-roll if long, else a speech pause."""
+def classify(
+    gaps: list[tuple[float, float]],
+    params: CutParams,
+    *,
+    window: tuple[float, float] | None = None,
+    meter: SoundMeter | None = None,
+) -> list[SilenceGap]:
+    """A non-speech gap is a speech pause if short, else b-roll — unless:
+
+    * (`window` given, `trim_edges` on) it holds the start of the clip's source
+      window and speech follows inside the window: the clip's `head`; or it
+      holds the window's end after speech inside it: the clip's `tail`. A
+      window without speech has no head or tail (the clip is left whole);
+    * (`window` and `meter` given, `cut_dead_air` on) it is long, lies between
+      speech, and the meter finds it quiet: `dead_air`. Unmeasured gaps stay
+      b-roll.
+
+    Speech the detector missed (quiet voiced material the meter hears, see
+    `deadair.py`; adaptive mode) is never cut by these rules: a head ends
+    `lead_in_ms` before it, a tail starts `lead_out_ms` after it, and the part
+    of a gap around it (that lead-in and lead-out included) is `nonspeech`.
+    What is left of a long gap on either side of it is judged on its own: dead
+    air when long and quiet, else `nonspeech`.
+
+    Without `window` and `meter`, the length rule alone (as before)."""
     broll_min = params.broll_min_ms / 1000
-    return [
-        SilenceGap(
-            start=s,
-            end=e,
-            kind=SilenceKind.nonspeech if (e - s) >= broll_min else SilenceKind.speech,
-        )
-        for s, e in gaps
-    ]
+    lo, hi = window if window is not None else (0.0, 0.0)
+    has_speech = window is not None and hi > lo and not any(s <= lo and e >= hi for s, e in gaps)
+    out: list[SilenceGap] = []
+    for s, e in gaps:
+        long = (e - s) >= broll_min
+        kind = SilenceKind.nonspeech if long else SilenceKind.speech
+        if has_speech:
+            at_lo, at_hi = s <= lo < e, s < hi <= e
+            if (at_lo or at_hi) and params.trim_edges:
+                out += _edge_gaps(s, e, at_lo, (lo, hi), params, meter)
+                continue
+            if not (at_lo or at_hi) and long and params.cut_dead_air and meter is not None:
+                out += _long_gap(s, e, params, meter)
+                continue
+        out.append(SilenceGap(start=s, end=e, kind=kind))
+    return out
+
+
+def _edge_gaps(
+    s: float,
+    e: float,
+    head: bool,
+    window: tuple[float, float],
+    params: CutParams,
+    meter: SoundMeter | None,
+) -> list[SilenceGap]:
+    """The clip's head gap (`head`) or tail gap. In adaptive mode the meter
+    looks inside the window for speech the detector missed: the head then ends
+    where the first of it starts, the tail starts where the last of it ends,
+    and the rest of the gap is classified around it (`_around_voice`).
+    (`uniform` cuts every gap whatever it holds: nothing to look for.)"""
+    lo, hi = window
+    ev: list[tuple[float, float]] = []
+    if meter is not None and params.mode == CutMode.adaptive:
+        if head:
+            ev = meter.speech_evidence(max(s, lo), e, speech_before=False, speech_after=True)
+        else:
+            ev = meter.speech_evidence(s, min(e, hi), speech_before=True, speech_after=False)
+    if not ev:
+        return [SilenceGap(start=s, end=e, kind=SilenceKind.head if head else SilenceKind.tail)]
+    if head:
+        at = ev[0][0]
+        rest = _around_voice(at, e, ev, params, meter)
+        return ([SilenceGap(start=s, end=at, kind=SilenceKind.head)] if at > s else []) + rest
+    at = ev[-1][1]
+    rest = _around_voice(s, at, ev, params, meter)
+    return rest + ([SilenceGap(start=at, end=e, kind=SilenceKind.tail)] if at < e else [])
+
+
+def _long_gap(s: float, e: float, params: CutParams, meter: SoundMeter) -> list[SilenceGap]:
+    """A long gap between two stretches of detected speech (`cut_dead_air`
+    on): dead air when the meter finds it quiet; b-roll when it has sound, or
+    when it cannot be measured. Speech the detector missed in it (adaptive
+    mode) is kept with what surrounds it, and the rest judged around it."""
+    if params.mode == CutMode.adaptive:
+        ev = meter.speech_evidence(s, e, speech_before=True, speech_after=True)
+        if ev:
+            return _around_voice(s, e, ev, params, meter)
+    quiet = meter.dead_air(s, e, params.broll_min_ms / 1000)
+    return [SilenceGap(start=s, end=e, kind=SilenceKind.dead_air if quiet else SilenceKind.nonspeech)]
+
+
+def _around_voice(
+    s: float,
+    e: float,
+    voice: list[tuple[float, float]],
+    params: CutParams,
+    meter: SoundMeter | None,
+) -> list[SilenceGap]:
+    """[s, e] holding speech the detector missed at `voice`: each of those, with
+    the lead-in before it and the lead-out after it (its true start and end
+    are not known), is `nonspeech`; what lies between is dead air when it is
+    at least the b-roll length, `cut_dead_air` is on and the meter finds it
+    quiet, else `nonspeech`. Dead air is cut leaving `pad_ms`, so its bounds
+    are set `pad_ms` inside the margins."""
+    pad = params.pad_ms / 1000
+    before = max(params.lead_in_ms / 1000, pad) - pad
+    after = max(params.lead_out_ms / 1000, pad) - pad
+    broll_min = params.broll_min_ms / 1000
+    kept = _merge([(max(s, a - before), min(e, b + after)) for a, b in voice])
+    pieces: list[tuple[float, float, SilenceKind]] = []
+    cur = s
+    for a, b in kept + [(e, e)]:
+        if a > cur:
+            quiet = (
+                params.cut_dead_air
+                and meter is not None
+                and a - cur >= broll_min
+                and meter.dead_air(cur, a, broll_min)
+            )
+            pieces.append((cur, a, SilenceKind.dead_air if quiet else SilenceKind.nonspeech))
+        if b > a:
+            pieces.append((a, b, SilenceKind.nonspeech))
+        cur = max(cur, b)
+    out: list[SilenceGap] = []
+    for a, b, kind in pieces:  # neighbours of the same kind are one gap
+        if out and out[-1].kind == kind and out[-1].end == a:
+            out[-1].end = b
+        else:
+            out.append(SilenceGap(start=a, end=b, kind=kind))
+    return out
 
 
 def _region(start: float, end: float, kind: SilenceKind) -> CutRegion:
@@ -70,27 +190,49 @@ def _region(start: float, end: float, kind: SilenceKind) -> CutRegion:
 
 
 def build_auto_cuts(gaps: list[SilenceGap], params: CutParams) -> list[CutRegion]:
-    """Turn classified non-speech gaps into remove-regions per the params."""
+    """Turn classified non-speech gaps into remove-regions per the params.
+
+    A pause (and, in `uniform` mode, every gap) is cut leaving `pad_ms` next
+    to the speech on both sides, dead air too; b-roll is kept, or cut down to
+    `broll_keep_ms` when `keep_nonspeech` is off. The head is cut up to
+    `lead_in_ms` before the first speech, the tail from `lead_out_ms` after the
+    last. A gap classified under settings that are off now (dead air, head,
+    tail) is handled like a gap of its length."""
     pad = params.pad_ms / 1000
     speech_min = params.speech_min_silence_ms / 1000
     broll_min = params.broll_min_ms / 1000
     broll_keep = params.broll_keep_ms / 1000
+    lead_in = params.lead_in_ms / 1000
+    lead_out = params.lead_out_ms / 1000
 
     cuts: list[CutRegion] = []
     for g in gaps:
         d = g.end - g.start
-        as_pause = params.mode == CutMode.uniform or g.kind == SilenceKind.speech
-        if as_pause:
-            if d < speech_min:
-                continue
-            cs, ce = g.start + pad, g.end - pad
+        kind = g.kind
+        if kind == SilenceKind.head and params.trim_edges:
+            cs, ce = g.start, g.end - lead_in
+        elif kind == SilenceKind.tail and params.trim_edges:
+            cs, ce = g.start + lead_out, g.end
         else:
-            if params.keep_nonspeech or d < broll_min:
-                continue
-            keep_half = broll_keep / 2
-            cs, ce = g.start + keep_half, g.end - keep_half
+            if kind in (SilenceKind.head, SilenceKind.tail):
+                kind = SilenceKind.nonspeech if d >= broll_min else SilenceKind.speech
+            elif kind == SilenceKind.dead_air and not params.cut_dead_air:
+                kind = SilenceKind.nonspeech
+            as_pause = params.mode == CutMode.uniform or kind in (
+                SilenceKind.speech,
+                SilenceKind.dead_air,
+            )
+            if as_pause:
+                if d < speech_min:
+                    continue
+                cs, ce = g.start + pad, g.end - pad
+            else:
+                if params.keep_nonspeech or d < broll_min:
+                    continue
+                keep_half = broll_keep / 2
+                cs, ce = g.start + keep_half, g.end - keep_half
         if ce - cs > 0.02:
-            cuts.append(_region(cs, ce, g.kind))
+            cuts.append(_region(cs, ce, kind))
     return cuts
 
 
@@ -98,10 +240,18 @@ def recompute_auto(
     project: Project,
     speech: list[tuple[float, float]],
     params: CutParams | None = None,
+    meter: SoundMeter | None = None,
 ) -> list[SilenceGap]:
-    """Classified non-speech gaps for `params` (default: the clip's current ones)."""
+    """Classified non-speech gaps for `params` (default: the clip's current
+    ones), judged within the clip's source window; `meter` (the clip's sound,
+    see `deadair.py`) tells dead air from b-roll. A clip from the library
+    keeps the trim it was inserted with: its edges and long gaps are classified
+    by length alone."""
     gaps = nonspeech_gaps(speech, project.duration)
-    return classify(gaps, params or project.cut_params)
+    params = params or project.cut_params
+    if project.asset_id:
+        return classify(gaps, params)
+    return classify(gaps, params, window=project.window(), meter=meter)
 
 
 # ---- Hand-edit preservation: reconcile automatic cuts with the user's edits ----
@@ -540,6 +690,31 @@ def project_kept(project: Project) -> list[tuple[float, float]]:
     return _kept_from_removes(project_removes(project), project.window())
 
 
+REMOVED_KINDS = ("manual", "words") + tuple(k.value for k in CutKind)
+
+
+def removed_by_kind(project: Project) -> dict[str, float]:
+    """Seconds of the clip's window removed, by what removed them: hand-made
+    cuts (`manual`), removed words (`words`), then the automatic cuts by kind
+    (`speech` pauses, `nonspeech` b-roll, `dead_air`, `head`, `tail`). Time
+    that several remove is counted once, for the first of these, so the values
+    add up to the clip's removed time. Unrounded."""
+    lo, hi = project.window()
+    groups: dict[str, list[Span]] = {k: [] for k in REMOVED_KINDS}
+    for c in project.cuts:
+        key = "manual" if c.source == CutSource.manual else c.kind.value
+        groups[key].append((c.start, c.end))
+    groups["words"] = removed_word_spans(project)
+    claimed: list[Span] = []
+    out: dict[str, float] = {}
+    for key in REMOVED_KINDS:
+        spans = _merge([(max(lo, s), min(hi, e)) for s, e in groups[key]])
+        fresh = _subtract(spans, claimed)
+        out[key] = sum(e - s for s, e in fresh)
+        claimed = _merge(claimed + spans)
+    return out
+
+
 def project_stats(project: Project) -> dict:
     kept = project_kept(project)
     kept_total = sum(e - s for s, e in kept)
@@ -551,6 +726,7 @@ def project_stats(project: Project) -> dict:
         "removed_s": round(dur - kept_total, 2),
         "final_s": round(kept_total, 2),
         "original_s": round(dur, 2),
+        "removed_by_kind": {k: round(v, 2) for k, v in removed_by_kind(project).items()},
     }
 
 
@@ -662,11 +838,14 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
     total_final = 0.0
     total_cuts = 0
     total_words = 0
+    total_by_kind = dict.fromkeys(REMOVED_KINDS, 0.0)
     for p in clips:
         lo, _hi = p.window()
         dur = p.effective_duration()
         kept = project_kept(p)
         stats = project_stats(p)
+        for k, v in removed_by_kind(p).items():
+            total_by_kind[k] += v
         out_clips.append(
             {
                 "id": p.id,
@@ -704,5 +883,6 @@ def reel_timeline(reel: Reel, clips: list[Project]) -> dict:
             "removed_s": round(total_original - total_final, 2),
             "n_cuts": total_cuts,
             "removed_words": total_words,
+            "removed_by_kind": {k: round(v, 2) for k, v in total_by_kind.items()},
         },
     }

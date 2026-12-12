@@ -141,14 +141,17 @@ class TestStageMachine:
         run = run_pipeline("reel_t")
         assert run.state == "done" and stages(run) == {cid: "done" for cid in ids}
         audios = [storage.audio_path(cid).resolve() for cid in ids]
-        assert sorted(measured) == sorted(str(a) for a in audios)
-        kept = [feature_cache.cache_path(a).exists() for a in audios]
-        assert kept.count(True) == 2
+        # the cut settings use the same measurements (dead air): a clip measured
+        # while processing is not measured again; the one that failed is, when
+        # its cut settings need it
+        failed = measured[1]
+        assert sorted(set(measured)) == sorted(str(a) for a in audios)
+        assert len(measured) == 4 and measured.count(failed) == 2
+        assert all(feature_cache.cache_path(a).exists() for a in audios)
         # the plan finds them in memory: nothing is measured again
-        for a, there in zip(audios, kept):
-            if there:
-                planning.clip_features(a)
-        assert len(measured) == 3
+        for a in audios:
+            planning.clip_features(a)
+        assert len(measured) == 4
 
     def test_audio_already_extracted_does_not_stall_the_run(self, env, monkeypatch):
         # After a restart the audio is usually there already, so the worker

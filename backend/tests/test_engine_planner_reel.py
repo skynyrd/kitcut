@@ -18,17 +18,17 @@ def clip(seed: int, room: float = -60.0, n_words: int = 30):
     return tk, F.analyze(tk.scene.x, tk.scene.sr)
 
 
-def clip_input(seed: int, fd, cid: str, removed=frozenset({5, 6}), silence_cuts=True):
+def clip_input(seed: int, fd, cid: str, removed=frozenset({5, 6}), silence_cuts=True, cut_params=None):
     tk, f = clip(seed)
     p = talk_project(tk, clip_id=cid, fps=fd[1] / fd[0], seed=seed, removed=set(removed),
-                     silence_cuts=silence_cuts)
+                     silence_cuts=silence_cuts, cut_params=cut_params)
     return tk, p, PL.ClipInput(project=p, feats=f, fd=fd, audio=tk.scene.x)
 
 
-def reel(fds, adjust=None, params=None, silence_cuts=True):
+def reel(fds, adjust=None, params=None, silence_cuts=True, cut_params=None):
     tks, ps, cis = [], [], []
     for i, fd in enumerate(fds):
-        tk, p, ci = clip_input(i, fd, f"c{i}", silence_cuts=silence_cuts)
+        tk, p, ci = clip_input(i, fd, f"c{i}", silence_cuts=silence_cuts, cut_params=cut_params)
         tks.append(tk)
         ps.append(p)
         cis.append(ci)
@@ -122,13 +122,18 @@ def test_junction_pause_and_adjustments():
     assert [s.to_dict() for s in plan3.segments] == [s.to_dict() for s in plan.segments]
 
 
-def test_clips_start_and_end_on_speech_not_on_the_padding_of_a_silence_cut():
-    """The app's silence cuts leave their padding (80 ms) at the start and the
-    end of a clip: a few frames of picture before the jump to the first word.
-    Those speechless pieces are dropped, so every clip of the reel starts just
-    before its first word and ends just after its last one, and the junction
-    pause runs from the last kept speech to the first."""
-    tks, ps, plan = reel((FD30, FD25))
+@pytest.mark.parametrize("trim_edges", [False, True])
+def test_clips_start_and_end_on_speech_not_on_the_padding_of_a_silence_cut(trim_edges):
+    """Without edge trimming the app's silence cuts leave their padding (80 ms)
+    at the start and the end of a clip: a few frames of picture before the jump
+    to the first word. Those speechless pieces are dropped, so every clip of
+    the reel starts just before its first word and ends just after its last
+    one, and the junction pause runs from the last kept speech to the first.
+    With edge trimming (the default) the clip's head and tail are cut up to a
+    lead-in / lead-out: the same holds, with no padding piece to drop."""
+    from app.models import CutParams
+
+    tks, ps, plan = reel((FD30, FD25), cut_params=CutParams(trim_edges=trim_edges))
     j = next(m for m in plan.seams if m.kind == "junction")
     assert 0.25 < j.pause < 0.65  # near the sentence target, not 80 ms + 80 ms of padding
     for tk, p in zip(tks, ps):
@@ -140,12 +145,18 @@ def test_clips_start_and_end_on_speech_not_on_the_padding_of_a_silence_cut():
         first_word, last_word = min(a for a, _ in kept_words), max(b for _, b in kept_words)
         assert 0.0 <= first_word - segs[0].a_in < 0.6     # a short lead-in, not the whole silence
         assert 0.0 <= segs[-1].a_out - last_word < 0.6
-    assert plan.stats["clips"][ps[0].id]["dropped_pieces"] >= 2
+    if not trim_edges:
+        assert plan.stats["clips"][ps[0].id]["dropped_pieces"] >= 2
+    else:
+        for p in ps:
+            assert min(p.cuts, key=lambda c: c.start).start == 0.0  # the head is cut from the very start
 
 
 def test_a_speechless_end_piece_the_user_placed_by_hand_stays():
-    tk, p, ci = clip_input(0, FD30, "c0")
-    from app.models import CutSource
+    from app.models import CutParams, CutSource
+
+    # the edge left untrimmed (as a user can set it): a padding piece before the first cut
+    tk, p, ci = clip_input(0, FD30, "c0", cut_params=CutParams(trim_edges=False))
     first = min(p.cuts, key=lambda c: c.start)
     assert first.start < 0.5  # the cut of the leading silence, with its padding in front
     first.source = CutSource.manual

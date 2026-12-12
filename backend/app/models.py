@@ -32,21 +32,33 @@ class CutParams(BaseModel):
     """Configurable cut intensity over VAD speech detection.
 
     Speech (Silero VAD) is kept; non-speech gaps are candidates to cut.
-    `adaptive` keeps long non-speech (b-roll/music); `uniform` cuts every gap.
+    `adaptive` keeps long non-speech with sound in it (b-roll/music); `uniform`
+    cuts every gap. A long gap that is quiet (dead air, see `deadair.py`) is
+    cut like a pause while `cut_dead_air` is on, in both modes. `trim_edges`
+    cuts what comes before the clip's first speech and after its last, leaving
+    `lead_in_ms` / `lead_out_ms` (in adaptive mode it stops at quiet speech the
+    detector missed); a clip without speech is left whole by it.
     """
 
     mode: CutMode = CutMode.adaptive
     vad_threshold: float = 0.5  # Silero speech probability; higher = stricter
     speech_min_silence_ms: int = 400  # min non-speech gap to cut
     pad_ms: int = 80  # silence kept next to speech
-    broll_min_ms: int = 2500  # non-speech longer than this = b-roll
+    broll_min_ms: int = 2500  # non-speech longer than this = b-roll (or dead air)
     broll_keep_ms: int = 1500
-    keep_nonspeech: bool = True
+    keep_nonspeech: bool = True  # keep long gaps that have sound in them (b-roll)
+    cut_dead_air: bool = True  # cut long quiet gaps like a pause
+    trim_edges: bool = True  # cut before the first speech and after the last
+    lead_in_ms: int = 300  # kept before the first speech when trimming
+    lead_out_ms: int = 400  # kept after the last speech when trimming
 
 
 class SilenceKind(str, Enum):
-    speech = "speech"
-    nonspeech = "nonspeech"
+    speech = "speech"  # a pause between speech
+    nonspeech = "nonspeech"  # a long gap with sound or missed speech in it, or not measured
+    dead_air = "dead_air"  # a long quiet gap
+    head = "head"  # before the first speech of the clip
+    tail = "tail"  # after the last speech of the clip
 
 
 class SilenceGap(BaseModel):
@@ -61,8 +73,15 @@ class CutSource(str, Enum):
 
 
 class CutKind(str, Enum):
-    speech = "speech"
-    nonspeech = "nonspeech"
+    """What an automatic cut removes (hand-made cuts use the first two). Only
+    `nonspeech` is b-roll (the planner treats its edges as free); every other
+    kind is a cut next to speech."""
+
+    speech = "speech"  # a pause
+    nonspeech = "nonspeech"  # b-roll
+    dead_air = "dead_air"  # a long quiet stretch
+    head = "head"  # before the first speech of the clip
+    tail = "tail"  # after the last speech of the clip
 
 
 class CutRegion(BaseModel):

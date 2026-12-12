@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import autoclean, llm
+from . import autoclean, deadair, llm
 from . import cuts as cutlib
 from . import downloads, fcpxml, ffmpeg_utils, peaks, storage, vad
 from . import ingest, localonly, pipeline, sources, webui
@@ -893,6 +893,8 @@ def _apply_cut_params(project: Project, params: CutParams, reset: bool = False) 
     `cuts.reconcile_cuts`. `reset=True` drops those edits instead.
 
     VAD speech is the keep-signal; runs only for unseen thresholds (memoized).
+    The clip's sound measurements tell quiet long gaps (dead air) from b-roll
+    and keep the trimming of the clip's ends off speech the detector missed.
     """
     audio = _ensure_audio(project.id)
 
@@ -902,7 +904,9 @@ def _apply_cut_params(project: Project, params: CutParams, reset: bool = False) 
         )
         project.speech_threshold = params.vad_threshold
 
-    gaps = cutlib.recompute_auto(project, project.speech_regions, params)
+    wants_meter = (params.cut_dead_air or params.trim_edges) and not project.asset_id
+    meter = deadair.meter_for(audio) if wants_meter else None
+    gaps = cutlib.recompute_auto(project, project.speech_regions, params, meter)
     # reconcile against the OLD silences/cut_params before they're replaced
     cutlib.reconcile_cuts(project, gaps, params, reset=reset)
     storage.save_project(project)
