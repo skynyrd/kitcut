@@ -65,6 +65,7 @@ import { SilenceControls } from './components/SilenceControls'
 import { EditHistory, historyAction, isTypingTarget } from './editHistory'
 import { resetStep, serverApi, settingsStep, type SettingsStep } from './cutSettings'
 import { busyClipIds, isRunning, stageTextById } from './processing'
+import { startReel } from './startReel'
 import { useReelProcessing, type ReelProcessing } from './useReelProcessing'
 import { ReviewScreen } from './review/ReviewScreen'
 import { SubtitlesScreen } from './subtitles/SubtitlesScreen'
@@ -365,7 +366,7 @@ function App() {
     }
   }
 
-  // bootstrap: health + open or create a reel
+  // bootstrap: health + the reel to start with
   useEffect(() => {
     getHealth()
       .then((h) => {
@@ -375,17 +376,7 @@ function App() {
       .catch(() => setHealth(null))
     ;(async () => {
       try {
-        const stored = localStorage.getItem(REEL_KEY)
-        let detail: ReelDetail | null = null
-        if (stored) {
-          try {
-            detail = await getReel(stored)
-          } catch {
-            detail = null
-          }
-        }
-        if (!detail) detail = await createReel()
-        await openReel(detail)
+        await openReel(await startReel(localStorage.getItem(REEL_KEY), { getReel, listReels, createReel }))
         await refreshReels()
       } catch (e) {
         setError(String(e))

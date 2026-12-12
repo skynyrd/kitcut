@@ -149,9 +149,12 @@ def load_reel(reel_id: str) -> Reel | None:
 
 
 def list_reels() -> list[Reel]:
+    """Every reel, the one changed last first (by its file's time: a reel is
+    written again whenever its videos, settings, cuts fixed by hand or overlays
+    change)."""
     if not REELS_DIR.exists():
         return []
-    reels: list[Reel] = []
+    found: list[tuple[float, str, Reel]] = []
     for child in REELS_DIR.glob("*.json"):
         # skip sidecars: audio meta (`<reel_id>[.<key>].audio.json`), stored
         # clean-up suggestions (`<reel_id>.autoclean.json`), proofreading, subtitles and shorts
@@ -159,9 +162,15 @@ def list_reels() -> list[Reel]:
                                 ".shorts.json")):
             continue
         reel = load_reel(child.stem)
-        if reel is not None:
-            reels.append(reel)
-    return reels
+        if reel is None:
+            continue
+        try:
+            changed = child.stat().st_mtime
+        except OSError:  # deleted since it was read
+            continue
+        found.append((changed, reel.id, reel))
+    found.sort(key=lambda x: (-x[0], x[1]))
+    return [reel for _, _, reel in found]
 
 
 # ---- Library assets ----
