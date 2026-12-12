@@ -154,8 +154,9 @@ def list_reels() -> list[Reel]:
     reels: list[Reel] = []
     for child in REELS_DIR.glob("*.json"):
         # skip sidecars: audio meta (`<reel_id>[.<key>].audio.json`), stored
-        # clean-up suggestions (`<reel_id>.autoclean.json`) and subtitles
-        if child.name.endswith((".audio.json", ".autoclean.json", ".subtitles.json")):
+        # clean-up suggestions (`<reel_id>.autoclean.json`), proofreading, subtitles and shorts
+        if child.name.endswith((".audio.json", ".autoclean.json", ".proofread.json", ".subtitles.json",
+                                ".shorts.json")):
             continue
         reel = load_reel(child.stem)
         if reel is not None:

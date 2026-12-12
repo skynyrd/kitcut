@@ -31,6 +31,7 @@ from . import downloads, fcpxml, ffmpeg_utils, peaks, storage, vad
 from . import ingest, localonly, pipeline, sources, webui
 from . import dropfolder, library, library_api, linkimport, overlays
 from . import plan_api, planning, proofread_api, subtitles_api
+from . import shorts_api
 from .jobs import jobs
 from .models import (
     AssetKind,
@@ -1350,4 +1351,5 @@ async def ws_job(ws: WebSocket, job_id: str) -> None:
 app.include_router(ingest.router)
 app.include_router(pipeline.router)
 app.include_router(plan_api.router)  # the edit plan, its sound, exports
+app.include_router(shorts_api.router)  # short vertical clips of the best moments
 webui.install(app)  # serves frontend/dist when built (one-server mode)
