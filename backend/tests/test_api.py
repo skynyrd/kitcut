@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
@@ -82,6 +84,15 @@ class TestReels:
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, list)
+
+    def test_reels_are_listed_latest_first(self, client):
+        """The reel changed last comes first, whatever order they were made in."""
+        ids = [client.post("/api/reels", json={"name": n}).json()["reel"]["id"] for n in ("a", "b", "c")]
+        for k, rid in enumerate(ids):  # made in this order, a few seconds apart
+            os.utime(storage.reel_json_path(rid), (1_700_000_000 + 10 * k,) * 2)
+        assert [r["id"] for r in client.get("/api/reels").json()] == ids[::-1]
+        os.utime(storage.reel_json_path(ids[0]), (1_700_000_100,) * 2)  # the first one is changed again
+        assert [r["id"] for r in client.get("/api/reels").json()] == [ids[0], ids[2], ids[1]]
 
 
 class TestTransitions:

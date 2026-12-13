@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import shutil
+import threading
 from pathlib import Path
 
 from .models import LibraryAsset, Project, Reel
@@ -77,9 +80,19 @@ def delete_project(project_id: str, keep_uploads: bool = False) -> None:
             f.unlink(missing_ok=True)
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write via a temp file + rename. Background processing saves clips while
+    requests read them; a reader catching a half-written file would get None
+    from `load_project` and treat the clip as gone. The temp name is unique
+    per thread so two concurrent writers never share it."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def save_project(project: Project) -> None:
     ensure_project_dir(project.id)
-    project_json_path(project.id).write_text(project.model_dump_json(indent=2))
+    _write_atomic(project_json_path(project.id), project.model_dump_json(indent=2))
 
 
 def load_project(project_id: str) -> Project | None:
@@ -122,7 +135,7 @@ def reel_audio_meta_path(reel_id: str, key: str = "") -> Path:
 
 def save_reel(reel: Reel) -> None:
     REELS_DIR.mkdir(parents=True, exist_ok=True)
-    reel_json_path(reel.id).write_text(reel.model_dump_json(indent=2))
+    _write_atomic(reel_json_path(reel.id), reel.model_dump_json(indent=2))
 
 
 def load_reel(reel_id: str) -> Reel | None:
@@ -136,17 +149,28 @@ def load_reel(reel_id: str) -> Reel | None:
 
 
 def list_reels() -> list[Reel]:
+    """Every reel, the one changed last first (by its file's time: a reel is
+    written again whenever its videos, settings, cuts fixed by hand or overlays
+    change)."""
     if not REELS_DIR.exists():
         return []
-    reels: list[Reel] = []
+    found: list[tuple[float, str, Reel]] = []
     for child in REELS_DIR.glob("*.json"):
-        # skip audio-meta sidecars (`<reel_id>[.<key>].audio.json`)
-        if child.name.endswith(".audio.json"):
+        # skip sidecars: audio meta (`<reel_id>[.<key>].audio.json`), stored
+        # clean-up suggestions (`<reel_id>.autoclean.json`), proofreading, subtitles and shorts
+        if child.name.endswith((".audio.json", ".autoclean.json", ".proofread.json", ".subtitles.json",
+                                ".shorts.json")):
             continue
         reel = load_reel(child.stem)
-        if reel is not None:
-            reels.append(reel)
-    return reels
+        if reel is None:
+            continue
+        try:
+            changed = child.stat().st_mtime
+        except OSError:  # deleted since it was read
+            continue
+        found.append((changed, reel.id, reel))
+    found.sort(key=lambda x: (-x[0], x[1]))
+    return [reel for _, _, reel in found]
 
 
 # ---- Library assets ----
@@ -185,7 +209,9 @@ def asset_thumb_path(asset_id: str) -> Path:
 
 def save_asset(asset: LibraryAsset) -> None:
     ensure_asset_dir(asset.id)
-    asset_json_path(asset.id).write_text(asset.model_dump_json(indent=2))
+    # atomic: the drop-folder scan and use counts write assets while the
+    # library is being listed
+    _write_atomic(asset_json_path(asset.id), asset.model_dump_json(indent=2))
 
 
 def load_asset(asset_id: str) -> LibraryAsset | None:
@@ -217,6 +243,40 @@ def delete_asset(asset_id: str) -> None:
     d = asset_dir(asset_id)
     if d.exists():
         shutil.rmtree(d)
+
+
+# The library's own settings and drop-folder bookkeeping are files (not
+# folders) in LIBRARY_DIR, so `list_library` never takes them for assets.
+
+
+def library_settings_path() -> Path:
+    """The library's settings (the chosen drop folder)."""
+    return LIBRARY_DIR / "settings.json"
+
+
+def dropfolder_state_path() -> Path:
+    """What the drop-folder scans have seen: file sizes and times, results."""
+    return LIBRARY_DIR / "dropfolder.json"
+
+
+def library_incoming_dir() -> Path:
+    """Where downloads are written before they join the library (a hidden
+    folder, so it is never listed as an asset)."""
+    return LIBRARY_DIR / ".incoming"
+
+
+def save_library_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def load_library_json(path: Path) -> dict:
+    """The stored dict, or {} when the file is missing or unreadable."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def delete_reel(reel_id: str) -> None:

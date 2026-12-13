@@ -163,3 +163,72 @@ def test_title_long_wraps_and_moves_up_one_line():
     piece = fcpxml._subtitle_piece(True, "en", 1, "0s", "10s", REF_LONG)
     assert 'value="0 -386"' in piece  # 2 lines → -466 + 80
     assert "Avustralya formalı bir arkadaş var ama o da Türk galiba.</text-style>" in piece
+
+
+# ── text that needs escaping ─────────────────────────────────────────────────
+
+ODD_TEXT = 'Sonra "evet" dedi & <güldü>'
+
+
+def _odd_clip() -> Project:
+    from app.models import Segment, Word
+
+    toks = ODD_TEXT.split()
+    words = [Word(text=" " + t, start=1 + k * 0.5, end=1.4 + k * 0.5) for k, t in enumerate(toks)]
+    c = _clip("a")
+    c.name = 'Çekim "son" & <2>\x0b'  # a control character XML does not allow
+    c.segments = [Segment(id=0, start=1.0, end=3.4, text=ODD_TEXT, words=words)]
+    return c
+
+
+@pytest.mark.parametrize("subtitle_mode", ["title", "captions"])
+def test_quotes_in_words_and_names_keep_the_document_readable(subtitle_mode):
+    """A double quote in a transcript word, a clip name or the reel name used
+    to end the attribute it was written into, so the file could not be read."""
+    c = _odd_clip()
+    reel = Reel(id="r", name='Reel "bir" & <iki>', clip_ids=["a"])
+    xml = fcpxml.build_reel_fcpxml(
+        reel, [(c, Path("/fake/a.mov"))], subtitle_mode=subtitle_mode, transitions=False
+    )
+    doc = parseString(xml)
+    (sub,) = doc.getElementsByTagName("title" if subtitle_mode == "title" else "caption")
+    assert sub.getAttribute("name") == ODD_TEXT
+    style = sub.getElementsByTagName("text")[0].getElementsByTagName("text-style")[0]
+    assert " ".join(style.firstChild.data.split()) == ODD_TEXT
+    assert doc.getElementsByTagName("asset")[0].getAttribute("name") == 'Çekim "son" & <2>'
+    assert doc.getElementsByTagName("project")[0].getAttribute("name") == 'Reel "bir" & <iki> (kitcut)'
+
+
+def test_quotes_keep_the_single_clip_document_readable():
+    c = _odd_clip()
+    doc = parseString(fcpxml.build_fcpxml(c, Path("/fake/a.mov")))
+    (sub,) = doc.getElementsByTagName("title")
+    assert sub.getAttribute("name") == ODD_TEXT
+    assert doc.getElementsByTagName("asset")[0].getAttribute("name") == 'Çekim "son" & <2>'
+
+
+def test_a_clip_without_a_sound_stream_claims_no_sound():
+    """In the single-clip export and in the older reel export alike; a clip
+    with sound says what it said."""
+    silent = _clip("screen")
+    silent.audio_rate = None  # (read when the clip was added: no sound stream)
+    doc = parseString(fcpxml.build_fcpxml(silent, Path("/fake/screen.mov")))
+    (asset,) = doc.getElementsByTagName("asset")
+    assert asset.getAttribute("hasVideo") == "1" and asset.getAttribute("hasAudio") == "0"
+    assert not any(asset.hasAttribute(a) for a in ("audioSources", "audioChannels", "audioRate"))
+    assert asset.getAttribute("format") == "r1"
+
+    talk = _clip("talk")
+    doc = parseString(_build([talk, silent], transitions=False))
+    by_name = {a.getAttribute("name"): a for a in doc.getElementsByTagName("asset")}
+    assert by_name["screen"].getAttribute("hasAudio") == "0"
+    assert not any(by_name["screen"].hasAttribute(a) for a in ("audioSources", "audioChannels", "audioRate"))
+    assert [by_name["talk"].getAttribute(a) for a in ("hasAudio", "audioSources", "audioChannels", "audioRate")] == [
+        "1", "1", "2", "48000"]
+    assert fcpxml.asset_sound(talk, "f0") == 'hasAudio="1" format="f0" audioSources="1" audioChannels="2" audioRate="48000"'
+
+
+def test_escape_handles_attribute_and_text_content():
+    assert fcpxml.escape('a "b" & <c>') == "a &quot;b&quot; &amp; &lt;c&gt;"
+    assert fcpxml.escape("tab\tnew\nline") == "tab\tnew\nline"  # allowed, kept
+    assert fcpxml.escape("x\x00\x08\x0b\x1fy￾") == "xy"

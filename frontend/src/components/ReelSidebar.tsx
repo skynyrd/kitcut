@@ -1,5 +1,6 @@
-import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Fragment, memo, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { ClipSummary } from '../api'
+import { NO_SOUND_LABEL, noSoundHint } from '../processing'
 
 interface Props {
   clips: ClipSummary[]
@@ -14,6 +15,7 @@ interface Props {
   onAddVideos: (files: File[]) => void
   onTranscribeAll: () => void
   onStopTranscribe: () => void
+  stageText?: Record<string, string> // clip id → stage of the reel's processing run
   children?: ReactNode // extra sidebar sections (the library panel)
 }
 
@@ -38,6 +40,7 @@ export const ReelSidebar = memo(function ReelSidebar({
   onAddVideos,
   onTranscribeAll,
   onStopTranscribe,
+  stageText,
   children,
 }: Props) {
   const [dragId, setDragId] = useState<string | null>(null)
@@ -58,6 +61,7 @@ export const ReelSidebar = memo(function ReelSidebar({
   const allTranscribed = clips.length > 0 && clips.every((c) => c.transcribed)
   const transcribedCount = clips.filter((c) => c.transcribed).length
   const isTranscribingAny = busyIds.length > 0
+  const hasStages = !!stageText && Object.keys(stageText).length > 0
 
   useEffect(() => {
     if (!menu) return
@@ -67,9 +71,12 @@ export const ReelSidebar = memo(function ReelSidebar({
   }, [menu])
 
   function statusText(c: ClipSummary): string {
+    if (c.source_missing) return 'source missing: reconnect the drive'
+    if (stageText?.[c.id]) return stageText[c.id]
     if (busyIds.includes(c.id)) return 'transcribing…'
     if (c.asset_id) return 'library'
-    if (c.transcribed) return c.language ?? 'transcribed'
+    if (c.no_sound) return NO_SOUND_LABEL
+    if (c.transcribed) return c.has_words === false ? 'no words' : (c.language ?? 'transcribed')
     return c.status
   }
 
@@ -80,7 +87,7 @@ export const ReelSidebar = memo(function ReelSidebar({
         <span className="muted">{clips.length}</span>
       </div>
 
-      <ol className="clip-list">
+      <ol className="clip-list" style={{ '--min-rows': Math.min(clips.length, 3) } as CSSProperties}>
         {clips.map((c, i) => (
           <Fragment key={c.id}>
             {i % pageSize === 0 && clips.length > pageSize && (
@@ -107,7 +114,7 @@ export const ReelSidebar = memo(function ReelSidebar({
             <span className="clip-grip" title="drag to reorder">
               ⠿
             </span>
-            {busyIds.includes(c.id) && <span className="loading-dot" style={{ color: '#5dff8f' }}>●</span>}
+            {busyIds.includes(c.id) && <span className="loading-dot">●</span>}
             <span className="clip-index">{i + 1}</span>
             <span className="clip-main">
               <span className="clip-name" title={c.name}>
@@ -118,7 +125,7 @@ export const ReelSidebar = memo(function ReelSidebar({
                 )}
                 {c.name}
               </span>
-              <span className="clip-sub">
+              <span className="clip-sub" title={noSoundHint(c.no_sound)}>
                 {c.duration != null ? `${c.duration.toFixed(1)}s` : '—'} · {statusText(c)}
                 {c.width != null && !c.proxy_ready && ' · optimizing…'}
               </span>
@@ -168,13 +175,26 @@ export const ReelSidebar = memo(function ReelSidebar({
         <button onClick={() => fileRef.current?.click()} disabled={!!progressMsg || isTranscribingAny}>
           + Add videos
         </button>
-        {!isTranscribingAny && (
-          <button onClick={onTranscribeAll} disabled={allTranscribed || !clips.length || !!progressMsg}>
+        {!isTranscribingAny && !allTranscribed && (
+          <button className="go" onClick={onTranscribeAll} disabled={!clips.length || !!progressMsg}>
             Transcribe all
           </button>
         )}
+        {!isTranscribingAny && allTranscribed && (
+          // the same run: with nothing left to transcribe it only does the steps after the
+          // clips, for what they have not covered (a clip transcribed again, for one, or
+          // every clip of a video from before these steps existed)
+          <button
+            className="go"
+            onClick={onTranscribeAll}
+            disabled={!!progressMsg}
+            title="Proofreading, clean-up and subtitles for what they have not covered yet, such as a clip transcribed again. Nothing is transcribed again."
+          >
+            Process changes
+          </button>
+        )}
         {isTranscribingAny && (
-          <button onClick={onStopTranscribe} style={{ backgroundColor: '#d32f2f' }}>
+          <button className="stop" onClick={onStopTranscribe}>
             Stop transcribing
           </button>
         )}
@@ -188,7 +208,8 @@ export const ReelSidebar = memo(function ReelSidebar({
             <span className="loading-dot">●</span>
             <span className="muted">
               Transcribing {transcribedCount}/{clips.length}
-              {busyIds.length > 0 && ` · ${busyIds.length} active`}
+              {/* a reel run lists its waiting clips as busy too: the panel below has the detail */}
+              {busyIds.length > 0 && !hasStages && ` · ${busyIds.length} active`}
             </span>
           </div>
         )}

@@ -30,9 +30,21 @@ export interface CutParams {
   broll_min_ms: number
   broll_keep_ms: number
   keep_nonspeech: boolean
+  /** Cut a long gap between speech like a pause when it is quiet (adaptive mode). */
+  cut_dead_air: boolean
+  /** Cut each video's start up to its first speech and its end after its last. */
+  trim_edges: boolean
+  lead_in_ms: number // left before the first speech
+  lead_out_ms: number // left after the last speech
 }
 
-export type SilenceKind = 'speech' | 'nonspeech'
+/** What a gap without speech is: a `speech` pause, a long gap with sound in it
+ *  (`nonspeech`, b-roll), a long quiet gap (`dead_air`), or the part of a video
+ *  before its first speech (`head`) or after its last (`tail`). */
+export type SilenceKind = 'speech' | 'nonspeech' | 'dead_air' | 'head' | 'tail'
+
+/** What removed time: cuts made by hand, removed words, or an automatic cut of a kind. */
+export type RemovedKind = 'manual' | 'words' | SilenceKind
 
 export interface CutRegion {
   id: string
@@ -49,6 +61,8 @@ export interface CutStats {
   removed_s: number
   final_s: number
   original_s: number
+  /** Seconds removed by each kind of cut; they add up to `removed_s`. */
+  removed_by_kind?: Partial<Record<RemovedKind, number>>
 }
 
 export interface CutsPayload {
@@ -67,6 +81,10 @@ export type ProjectStatus =
   | 'transcribed'
   | 'error'
 
+/** A clip silent by nature (no sound stream, or a sound stream that is
+ *  digital silence throughout): nothing to transcribe, kept whole. */
+export type NoSound = 'no_track' | 'silent_track'
+
 export interface Project {
   id: string
   name: string
@@ -81,6 +99,7 @@ export interface Project {
   proxy_ready: boolean
   status: ProjectStatus
   error: string | null
+  no_sound?: NoSound | null
   segments: Segment[]
   silences: unknown[]
   cuts: CutRegion[]
@@ -96,9 +115,12 @@ export interface ClipSummary {
   fps: number | null
   status: ProjectStatus
   language: string | null
-  transcribed: boolean
+  transcribed: boolean // nothing left to transcribe: it has words, or is done without any
+  has_words?: boolean // something was said in it
+  no_sound?: NoSound | null
   proxy_ready: boolean
   asset_id?: string | null // set when the clip is an inserted library asset
+  source_missing?: boolean // the original's drive is unplugged (or the file moved)
 }
 
 export interface Reel {
@@ -132,6 +154,7 @@ export interface ReelTotals {
   removed_s: number
   n_cuts: number
   removed_words: number
+  removed_by_kind?: Partial<Record<RemovedKind, number>>
 }
 
 export interface ReelTimeline {
@@ -200,6 +223,21 @@ export async function updateCutParams(
     body: JSON.stringify(params),
   })
   if (!res.ok) throw new Error(`update params failed: ${res.status}`)
+  return res.json()
+}
+
+/** Back to purely automatic cuts for one clip under its own settings (drops its
+ *  hand edits to the cuts; removed words stay). */
+export async function resetCuts(id: string): Promise<CutsPayload> {
+  const res = await fetch(`/api/projects/${id}/cuts/reset`, { method: 'POST' })
+  if (!res.ok) throw new Error(`reset cuts failed: ${res.status}`)
+  return res.json()
+}
+
+/** `resetCuts` for every clip of a reel, each under its own settings. */
+export async function resetReelCuts(id: string): Promise<ReelDetail> {
+  const res = await fetch(`/api/reels/${id}/cuts/reset`, { method: 'POST' })
+  if (!res.ok) throw new Error(`reset reel cuts failed: ${res.status}`)
   return res.json()
 }
 
@@ -314,6 +352,7 @@ export interface TranscriptClip {
   src_in: number // trim-window start in source seconds
   fps: number | null
   transcribed: boolean
+  no_sound?: NoSound | null
   asset_id?: string | null
   segments: Segment[]
   silences: { start: number; end: number; kind: SilenceKind }[]
@@ -416,13 +455,11 @@ export async function setJunctionTransition(
   return res.json()
 }
 
-export function reelFcpxmlUrl(id: string): string {
-  return `/api/reels/${id}/export/fcpxml`
-}
-
 // ---- Library: named reusable snippets (upload once, drop into any reel) ----
 
-export type AssetKind = 'video' | 'audio'
+// image: a still picture; gif: an animated picture without sound that loops
+// (`duration` is one pass)
+export type AssetKind = 'video' | 'audio' | 'image' | 'gif'
 
 export interface LibraryAsset {
   id: string
@@ -435,6 +472,15 @@ export interface LibraryAsset {
   audio_rate: number | null
   source_filename: string
   created_at: number
+  has_audio?: boolean
+  tags?: string[]
+  favorite?: boolean
+  use_count?: number
+  last_used?: number | null
+  origin?: AssetOrigin
+  trim_in?: number // default trim, seconds of the file
+  trim_out?: number | null // null: to the end
+  fingerprint?: string | null
 }
 
 export async function listLibrary(): Promise<LibraryAsset[]> {
@@ -524,6 +570,231 @@ export function libraryMediaUrl(id: string): string {
   return `/api/library/${id}/media`
 }
 
+export interface AssetOrigin {
+  type: 'upload' | 'folder' | 'link'
+  path: string | null // folder: the file it was copied from
+  url: string | null // link: the address it was downloaded from
+  title: string | null // link: the page's title
+}
+
+export type LibrarySort = 'recent' | 'used' | 'name' | 'added'
+
+export interface LibraryQuery {
+  q?: string // words in the name or tags (case, Turkish i forms and accents ignored)
+  kind?: AssetKind
+  tag?: string // several: comma-separated, all must be there
+  favorite?: boolean
+  sort?: LibrarySort
+}
+
+/** Detail of a failed request: the server's own message when it sent one. */
+async function failure(res: Response, what: string): Promise<Error> {
+  let detail = `${what} failed: ${res.status}`
+  try {
+    const d = (await res.json()).detail
+    if (d != null) detail = typeof d === 'string' ? d : JSON.stringify(d)
+  } catch {
+    /* keep the status */
+  }
+  return new Error(detail)
+}
+
+/** The library, searched / filtered / sorted on the server. */
+export async function queryLibrary(query: LibraryQuery = {}): Promise<LibraryAsset[]> {
+  const params = new URLSearchParams()
+  if (query.q?.trim()) params.set('q', query.q.trim())
+  if (query.kind) params.set('kind', query.kind)
+  if (query.tag) params.set('tag', query.tag)
+  if (query.favorite != null) params.set('favorite', String(query.favorite))
+  if (query.sort) params.set('sort', query.sort)
+  const qs = params.toString()
+  const res = await fetch(`/api/library${qs ? `?${qs}` : ''}`)
+  if (!res.ok) throw await failure(res, 'list library')
+  return res.json()
+}
+
+export interface AssetChanges {
+  name?: string
+  tags?: string[]
+  favorite?: boolean
+  trim_in?: number | null // null: the start of the file
+  trim_out?: number | null // null: the end of the file
+}
+
+/** Change an asset's name, tags, favourite or default trim (only what is sent). */
+export async function updateLibraryAsset(id: string, changes: AssetChanges): Promise<LibraryAsset> {
+  const res = await fetch(`/api/library/${id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })
+  if (!res.ok) throw await failure(res, 'change asset')
+  return res.json()
+}
+
+export interface TagCount {
+  tag: string
+  count: number
+}
+
+export async function getLibraryTags(): Promise<TagCount[]> {
+  const res = await fetch('/api/library/tags')
+  if (!res.ok) throw await failure(res, 'list tags')
+  return res.json()
+}
+
+export interface DropScan {
+  at: number
+  imported: { path: string; id: string; name: string }[]
+  duplicates: { path: string; id: string }[] // already in the library
+  failed: { path: string; reason: string }[]
+  pending: string[] // still being written
+  more: boolean // stopped early: scan again for the rest
+  error: string | null
+}
+
+export interface DropFolder {
+  path: string
+  default_path: string
+  is_default: boolean
+  exists: boolean
+  files: number // files of the folder that are in the library
+  pending: string[]
+  unreadable: { path: string; reason: string }[]
+  last_scan: DropScan | null
+  last_change: DropScan | null // the last scan that found something
+  revision: number // goes up whenever a scan imported something
+  scanning: boolean
+  scan?: DropScan // the answer to "scan now"
+}
+
+/** The drop folder (the default one is created the first time it is asked for). */
+export async function getDropFolder(): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder')
+  if (!res.ok) throw await failure(res, 'drop folder')
+  return res.json()
+}
+
+/** Choose the drop folder; null goes back to the default. */
+export async function setDropFolder(path: string | null): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  })
+  if (!res.ok) throw await failure(res, 'choose drop folder')
+  return res.json()
+}
+
+export async function scanDropFolder(): Promise<DropFolder> {
+  const res = await fetch('/api/library/folder/scan', { method: 'POST' })
+  if (!res.ok) throw await failure(res, 'scan drop folder')
+  return res.json()
+}
+
+export interface LinkImportRequest {
+  url: string
+  name?: string
+  tags?: string[]
+  start?: number | null // seconds; with `end`, only that part is taken
+  end?: number | null
+}
+
+/** Start downloading a link into the library: a job (watch it with
+ *  `watchJob`; its final event's `detail.asset` is the new asset). */
+export async function importLink(req: LinkImportRequest): Promise<{ job_id: string }> {
+  const res = await fetch('/api/library/import-link', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  })
+  if (!res.ok) throw await failure(res, 'import link')
+  return res.json()
+}
+
+export interface JobSnapshot<D = unknown> extends JobEvent {
+  detail?: D
+}
+
+export async function getJob<D = unknown>(jobId: string): Promise<JobSnapshot<D>> {
+  const res = await fetch(`/api/jobs/${jobId}`)
+  if (!res.ok) throw await failure(res, 'job')
+  return res.json()
+}
+
+// ---- Overlays: library assets shown over a clip of a reel ----
+
+export interface ReelOverlay {
+  id: string
+  asset_id: string
+  clip_id: string // the clip it is attached to
+  at: number // source seconds of that clip where it starts
+  duration: number | null // null: the asset's own trimmed length (still images: 3 s)
+  asset_in: number | null // where in the asset it starts; null: the asset's trim_in
+  mode: 'over' | 'full' // in a box over the picture | covering the whole picture
+  x: number // centre of the box, fractions of the frame
+  y: number
+  w: number // box width, fraction of the frame width
+  volume: number // the asset's own sound; 0 = silent
+  duck_db: number // lower the speaker by this much while it plays
+  loop: boolean
+}
+
+// the reel detail carries its overlays
+export interface Reel {
+  overlays?: ReelOverlay[]
+}
+
+export interface ListedOverlay extends ReelOverlay {
+  asset_name: string | null
+  asset_kind: AssetKind | null
+  resolved: { asset_in: number; duration: number } // defaults filled in
+}
+
+export interface OverlaysAnswer {
+  overlays: ListedOverlay[]
+  overlay?: ReelOverlay
+}
+
+export async function listOverlays(reelId: string): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays`)
+  if (!res.ok) throw await failure(res, 'list overlays')
+  return res.json()
+}
+
+export async function createOverlay(
+  reelId: string,
+  overlay: Pick<ReelOverlay, 'asset_id' | 'clip_id' | 'at'> & Partial<Omit<ReelOverlay, 'id'>>,
+): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(overlay),
+  })
+  if (!res.ok) throw await failure(res, 'add overlay')
+  return res.json()
+}
+
+export async function updateOverlay(
+  reelId: string,
+  overlayId: string,
+  changes: Partial<Omit<ReelOverlay, 'id'>>,
+): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays/${overlayId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(changes),
+  })
+  if (!res.ok) throw await failure(res, 'change overlay')
+  return res.json()
+}
+
+export async function deleteOverlay(reelId: string, overlayId: string): Promise<OverlaysAnswer> {
+  const res = await fetch(`/api/reels/${reelId}/overlays/${overlayId}`, { method: 'DELETE' })
+  if (!res.ok) throw await failure(res, 'delete overlay')
+  return res.json()
+}
+
 /** Concatenated audio of the reel (one continuous WAV). `v` is a cache-busting
  *  token bumped when the reel's audio changes. `clipIds`, when given, scopes the
  *  audio to just those clips (a timeline page). */
@@ -577,10 +848,12 @@ export function fcpxmlUrl(id: string): string {
   return `/api/projects/${id}/export/fcpxml`
 }
 
-/** Open a WebSocket to stream job progress. Returns a close function. */
-export function watchJob(
+/** Open a WebSocket to stream job progress. Returns a close function.
+ *  `onClose` (optional) runs when the socket closes for any reason. */
+export function watchJob<D = unknown>(
   jobId: string,
-  onEvent: (e: JobEvent) => void,
+  onEvent: (e: JobEvent & { detail?: D }) => void,
+  onClose?: () => void,
 ): () => void {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   const ws = new WebSocket(`${proto}://${location.host}/ws/jobs/${jobId}`)
@@ -591,5 +864,209 @@ export function watchJob(
       /* ignore malformed frames */
     }
   }
-  return () => ws.close()
+  if (onClose) ws.onclose = () => onClose()
+  return () => {
+    ws.onclose = null
+    ws.close()
+  }
+}
+
+// ---- Folder ingest + server-side processing (backend: ingest.py, pipeline.py) ----
+
+async function postJson<T>(url: string, body?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let detail = `${res.status}`
+    try {
+      const d = (await res.json()).detail
+      // FastAPI sends a string for our own errors, a list for validation ones
+      if (d != null) detail = typeof d === 'string' ? d : JSON.stringify(d)
+    } catch {
+      /* keep the status */
+    }
+    throw new Error(detail)
+  }
+  return res.json()
+}
+
+/** The native folder chooser (macOS). `{path: null}` = cancelled;
+ *  'unsupported' = no chooser on this system (ask for a path instead). */
+export async function pickFolder(): Promise<{ path: string | null } | 'unsupported'> {
+  const res = await fetch('/api/pick-folder', { method: 'POST' })
+  if (res.status === 501) return 'unsupported'
+  if (!res.ok) throw new Error(`folder chooser failed: ${res.status}`)
+  return res.json()
+}
+
+export interface ScannedFile {
+  path: string
+  name: string // relative to the scanned folder
+  size: number
+  duration: number | null
+  width: number | null
+  height: number | null
+  fps: number | null
+  recorded_at: number // epoch seconds
+  recorded_at_source: 'tag' | 'mtime' // camera's recording time, or the file date
+  in_reel: boolean
+}
+
+export interface SkippedFile {
+  path: string
+  name: string
+  reason: string
+}
+
+export interface FolderScan {
+  path: string
+  name: string // suggested video name (the folder's)
+  recursive: boolean
+  count: number
+  total_duration: number
+  files: ScannedFile[] // in recording order
+  skipped: SkippedFile[] // video files that cannot be used, with the reason
+  ignored: number // other files (sidecars, photos…)
+}
+
+export function scanFolder(
+  path: string,
+  opts: { recursive?: boolean; reelId?: string } = {},
+): Promise<FolderScan> {
+  return postJson('/api/folders/scan', {
+    path,
+    recursive: opts.recursive ?? false,
+    reel_id: opts.reelId ?? null,
+  })
+}
+
+export type ClipStage =
+  | 'queued'
+  | 'audio'
+  | 'transcribing'
+  | 'cutting'
+  | 'done'
+  | 'error'
+  | 'skipped'
+
+export interface ProcessClip {
+  id: string
+  name: string
+  duration: number
+  stage: ClipStage
+  progress: number // within the stage, 0..1
+  message: string
+  error: string | null
+  note: string | null // why it was skipped / what is left
+  no_sound?: NoSound | null
+  proxy: 'ready' | 'building' | 'none'
+}
+
+export interface ProcessStep {
+  name: string
+  label: string
+  state: 'pending' | 'running' | 'done' | 'skipped' | 'error' | 'cancelled'
+  progress: number
+  message: string
+  summary: string | null
+  note: string | null
+  error: string | null
+}
+
+export interface ProcessStatus {
+  reel_id: string
+  job_id: string | null
+  state: 'idle' | 'running' | 'done' | 'cancelled' | 'error'
+  cancel_requested: boolean
+  progress: number
+  message: string
+  error: string | null
+  options: {
+    model_size: string
+    language: string | null
+    autoclean: boolean
+    proofread: boolean
+    subtitles: boolean
+    use_llm: boolean
+  } | null
+  started_at: number | null
+  finished_at: number | null
+  counts: Record<ClipStage | 'total', number>
+  clips: ProcessClip[]
+  reel_steps: ProcessStep[]
+  already_running?: boolean
+}
+
+export interface ProcessOptions {
+  model_size?: string
+  language?: string | null // null = auto-detect; leave out = the reel's last one
+  autoclean?: boolean
+  proofread?: boolean // Claude corrects the transcript before the clean-up (default on)
+  subtitles?: boolean // build the subtitles at the end (default on)
+  subtitle_languages?: string[] | null // e.g. ['tr', 'en']; leave out = the reel's own setting
+}
+
+export function startProcessing(reelId: string, opts: ProcessOptions = {}): Promise<ProcessStatus> {
+  return postJson(`/api/reels/${reelId}/process`, opts)
+}
+
+export async function getProcessing(reelId: string): Promise<ProcessStatus> {
+  const res = await fetch(`/api/reels/${reelId}/process`)
+  if (!res.ok) throw new Error(`get processing failed: ${res.status}`)
+  return res.json()
+}
+
+export function cancelProcessing(reelId: string): Promise<ProcessStatus> {
+  return postJson(`/api/reels/${reelId}/process/cancel`)
+}
+
+export interface ReelFromFolderResult extends ReelDetail {
+  added: number
+  skipped: SkippedFile[]
+  process: ProcessStatus | null
+}
+
+export function createReelFromFolder(
+  path: string,
+  opts: {
+    name?: string
+    recursive?: boolean
+    autoclean?: boolean
+    proofread?: boolean
+    subtitles?: boolean
+    subtitle_languages?: string[] | null // null or left out: the spoken language
+    model_size?: string // left out: the server's default for this machine
+    language?: string | null // null or left out: detected per clip
+  } = {},
+): Promise<ReelFromFolderResult> {
+  return postJson('/api/reels/from-folder', {
+    path,
+    name: opts.name || null,
+    recursive: opts.recursive ?? false,
+    autoclean: opts.autoclean ?? true,
+    proofread: opts.proofread ?? true,
+    subtitles: opts.subtitles ?? true,
+    subtitle_languages: opts.subtitle_languages ?? null,
+    model_size: opts.model_size ?? null,
+    language: opts.language ?? null,
+  })
+}
+
+export interface AutocleanCounts {
+  suggested: number
+  applied: number
+  rejected: number
+  flagged: number
+  total: number
+}
+
+/** The reel's stored clean-up result counts (null before the first clean-up). */
+export async function getAutocleanCounts(reelId: string): Promise<AutocleanCounts | null> {
+  const res = await fetch(`/api/reels/${reelId}/autoclean`)
+  if (!res.ok) throw new Error(`get clean-up failed: ${res.status}`)
+  const data = await res.json()
+  return data?.result?.counts ?? null
 }

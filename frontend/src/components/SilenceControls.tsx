@@ -1,5 +1,6 @@
 import { memo } from 'react'
 import type { CutParams, CutStats } from '../api'
+import { removedSummary } from '../cutStats'
 
 export type ApplyScope = 'all' | 'clip'
 
@@ -10,6 +11,9 @@ interface Props {
   scope: ApplyScope
   onScopeChange: (scope: ApplyScope) => void
   onChange: (params: CutParams) => void
+  /** Drop the hand edits to the cuts of the active clip / of every clip (after
+   *  the user confirms); undoable. */
+  onReset?: (which: 'clip' | 'all') => void
 }
 
 interface SliderProps {
@@ -54,9 +58,20 @@ export const SilenceControls = memo(function SilenceControls({
   scope,
   onScopeChange,
   onChange,
+  onReset,
 }: Props) {
   const set = (patch: Partial<CutParams>) => onChange({ ...params, ...patch })
   const adaptive = params.mode === 'adaptive'
+  const removed = removedSummary(stats)
+  const reset = (which: 'clip' | 'all') => {
+    const what = which === 'clip' ? 'this video' : 'every video in the project'
+    if (
+      window.confirm(
+        `Reset the cuts of ${what}? Cuts you added, moved, resized or deleted go back to the automatic ones from the current settings. Removed words stay removed. You can undo this with ⌘Z.`,
+      )
+    )
+      onReset?.(which)
+  }
 
   return (
     <div className="silence-controls">
@@ -100,6 +115,7 @@ export const SilenceControls = memo(function SilenceControls({
           </span>
         )}
       </div>
+      {removed && <div className="removed-by muted">Removed: {removed}</div>}
 
       <div className="sliders">
         <Slider
@@ -130,20 +146,64 @@ export const SilenceControls = memo(function SilenceControls({
         />
       </div>
 
+      <fieldset className="broll">
+        <legend>Start and end of each video</legend>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={params.trim_edges}
+            onChange={(e) => set({ trim_edges: e.target.checked })}
+          />
+          Cut what comes before the first word and after the last
+        </label>
+        <div className="sliders">
+          <Slider
+            label="Keep before the first word"
+            value={params.lead_in_ms}
+            min={0}
+            max={1500}
+            step={50}
+            unit="ms"
+            disabled={!params.trim_edges}
+            onChange={(v) => set({ lead_in_ms: v })}
+          />
+          <Slider
+            label="Keep after the last word"
+            value={params.lead_out_ms}
+            min={0}
+            max={2000}
+            step={50}
+            unit="ms"
+            disabled={!params.trim_edges}
+            onChange={(v) => set({ lead_out_ms: v })}
+          />
+        </div>
+      </fieldset>
+
       {adaptive && (
         <fieldset className="broll">
-          <legend>B-roll / non-speech</legend>
+          <legend>Long gaps</legend>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={params.cut_dead_air}
+              onChange={(e) => set({ cut_dead_air: e.target.checked })}
+            />
+            Cut long quiet gaps (dead air)
+          </label>
           <label className="check">
             <input
               type="checkbox"
               checked={params.keep_nonspeech}
               onChange={(e) => set({ keep_nonspeech: e.target.checked })}
             />
-            Keep non-speech silence (preserve b-roll)
+            {params.cut_dead_air
+              ? 'Keep long gaps that have sound in them (b-roll)'
+              : 'Keep long gaps (b-roll)'}
           </label>
           <div className="sliders">
             <Slider
-              label="B-roll threshold"
+              label="A gap is long from"
               value={params.broll_min_ms}
               min={500}
               max={8000}
@@ -163,6 +223,13 @@ export const SilenceControls = memo(function SilenceControls({
             />
           </div>
         </fieldset>
+      )}
+
+      {onReset && (
+        <div className="reset-row">
+          <button onClick={() => reset('clip')}>Reset this clip's cuts</button>
+          <button onClick={() => reset('all')}>Reset all clips</button>
+        </div>
       )}
     </div>
   )

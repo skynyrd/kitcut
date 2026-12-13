@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import quote
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape as _xml_escape
 
 from . import cuts as cutlib
 from . import ffmpeg_utils
@@ -20,6 +22,18 @@ TRANSITION_FRAMES = 6  # transition length, in sequence frames
 SFX_FILENAME = "Air Swipe 05.wav"  # connected swipe sound, resolved in storage.BASE_DIR
 
 
+_XML_FORBIDDEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+
+def escape(text: str) -> str:
+    """Text made safe for the document, inside an attribute or between tags.
+    Besides & < >, the double quote is written as an entity: a quote in a
+    transcript ("evet" dedi) or in a file name would otherwise end the
+    attribute it sits in and make the whole document unreadable. Control
+    characters that XML does not allow are dropped."""
+    return _xml_escape(_XML_FORBIDDEN.sub("", text), {'"': "&quot;"})
+
+
 def _sfx_source() -> Path | None:
     """The swipe sound file, or None when it isn't present (transitions still emit
     their video Slide; only the SFX is skipped)."""
@@ -27,23 +41,38 @@ def _sfx_source() -> Path | None:
     return p if p.exists() else None
 
 
+# How the cached values were read. 2: frames hidden by an edit list are not
+# counted (`ffmpeg_utils.video_frame_count`); values cached before are read
+# again the next time the original is reachable.
+PROBE_VERSION = 2
+
+
 def _probe_meta(clip: Project, src: Path) -> tuple[str | None, int | None]:
     """Cached (start_timecode, video_frame_count) for the clip's source — these
     never change for a given file, but were ffprobed twice per clip on EVERY
-    export (phase 22.2). Probes only when the [size, mtime] fingerprint is new,
-    and persists onto the Project when it already lives on disk (unit-test
-    Projects stay in-memory)."""
+    export (phase 22.2). Probes only when the [size, mtime, PROBE_VERSION]
+    fingerprint is new, and persists onto the Project when it already lives on
+    disk (unit-test Projects stay in-memory)."""
     try:
         st = src.stat()
-        fp = [int(st.st_size), int(st.st_mtime)]
+        fp = [int(st.st_size), int(st.st_mtime), PROBE_VERSION]
     except OSError:
         fp = None
+    if fp is None and clip.probe_fp is not None:
+        # the original is unreachable (drive unplugged): the values read while
+        # it was connected still describe it — probing now would return None
+        # and shift every clip in the export
+        return clip.start_tc, clip.nb_frames
     if fp is None or clip.probe_fp != fp:
         clip.start_tc = ffmpeg_utils.start_timecode(src)
         clip.nb_frames = ffmpeg_utils.video_frame_count(src)
         clip.probe_fp = fp
         if fp is not None and storage.project_json_path(clip.id).exists():
-            storage.save_project(clip)
+            # stored on the clip as it is on disk now, not on this copy: the
+            # probe took a while, and an edit saved meanwhile must not be undone
+            latest = storage.load_project(clip.id) or clip
+            latest.start_tc, latest.nb_frames, latest.probe_fp = clip.start_tc, clip.nb_frames, fp
+            storage.save_project(latest)
     return clip.start_tc, clip.nb_frames
 
 
@@ -73,8 +102,21 @@ def _tf(frames: int, fd: tuple[int, int]) -> str:
     return f"{frames * fd[0]}/{fd[1]}s"
 
 
+def _nearest(x: Fraction) -> int:
+    """Round half up — exact and shift-invariant (nearest(x + n) == nearest(x) + n),
+    so 'frames to the out point' and 'out frame − in frame' always agree."""
+    return math.floor(x + Fraction(1, 2))
+
+
 def _to_frames(seconds: float, fd: tuple[int, int]) -> int:
-    return max(0, round(seconds * fd[1] / fd[0]))
+    """Nearest frame boundary to `seconds` on the `fd` grid (exact arithmetic —
+    no float drift on long sources)."""
+    return max(0, _nearest(Fraction(seconds) * fd[1] / fd[0]))
+
+
+def _frame_s(fd: tuple[int, int]) -> Fraction:
+    """One frame of the `fd` grid, in seconds (exact)."""
+    return Fraction(fd[0], fd[1])
 
 
 def _seq_audio_rate(hz: int) -> str:
@@ -99,6 +141,47 @@ def _timecode_frames(tc: str, nominal_fps: int) -> tuple[int, bool]:
         total_min = h * 60 + m
         naive -= drop_per_min * (total_min - total_min // 10)
     return naive, drop
+
+
+@dataclass(frozen=True)
+class ClipGrid:
+    """How Final Cut sees one clip's frames.
+
+    fd:       one source frame in seconds, (num, den)
+    t0:       the start timecode as a frame index on that grid (0 without one);
+              Final Cut places the media there, so in points are t0 + frame
+    tcfmt:    "DF" or "NDF"
+    n_frames: the true number of video frames (the asset's duration)
+    """
+
+    fd: tuple[int, int]
+    t0: int
+    tcfmt: str
+    n_frames: int
+
+
+def clip_grid(project: Project, source_path: Path) -> ClipGrid:
+    """The one place that decides a clip's frame grid, used by every export.
+
+    Anchors to the source's start timecode: Final Cut places the media there,
+    so clip in/out points must be timecode-relative, not 0-based. Drop-frame
+    timecode only exists for 29.97/59.94; DJI &c. report a slightly off fps
+    (e.g. 29.939) that would otherwise format as 30 NDF and make Final Cut
+    reject tcFormat="DF", so a DF timecode selects the true 29.97/59.94 grid.
+    The frame count is the video stream's own: the container duration can be
+    longer (audio padding), which over-declares frames and makes Final Cut
+    reject edits that reach past the last real frame ("no respective media")."""
+    fps = project.fps or 25.0
+    fd = _frame_duration(fps)
+    tc, nb_frames = _probe_meta(project, source_path)
+    if tc:
+        t0, drop = _timecode_frames(tc, max(1, round(fps)))
+    else:
+        t0, drop = 0, False
+    if drop:
+        fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
+    n_frames = nb_frames or int((project.duration or 0.0) * fd[1] / fd[0])
+    return ClipGrid(fd=fd, t0=t0, tcfmt="DF" if drop else "NDF", n_frames=n_frames)
 
 
 # Subtitle wrapping: a single Basic Title line runs off-screen past ~60 chars at
@@ -161,8 +244,24 @@ def _subtitle_piece(
     """One subtitle child of an asset-clip — a Basic Title or an iTT caption.
     Over-long text is word-wrapped; titles move up one line per extra line so a
     multi-line block doesn't overflow the bottom of frame."""
-    style_def = _style_def(style_id)
     wrapped, n_lines = _wrap_subtitle(text)
+    return _subtitle_lines(use_title, lang, style_id, off, dur, text, wrapped, n_lines, effect_ref)
+
+
+def _subtitle_lines(
+    use_title: bool,
+    lang: str,
+    style_id: int,
+    off: str,
+    dur: str,
+    text: str,
+    wrapped: str,
+    n_lines: int,
+    effect_ref: str = "r3",
+) -> str:
+    """`_subtitle_piece` for text already broken into `n_lines` lines
+    (`wrapped`, joined by newlines); `text` is the one-line text."""
+    style_def = _style_def(style_id)
     name = escape(text[:40])  # menu label: original (single-line) text
     body = escape(wrapped)  # may contain newlines → multi-line in FCP
     if use_title:
@@ -188,33 +287,27 @@ def _subtitle_piece(
     )
 
 
+def asset_sound(clip: Project, fmt_id: str) -> str:
+    """What a clip's asset says about its sound (with its format, which sits
+    between): the sound stream of the original, or none for an original
+    without one (`audio_rate` was read as None when the clip was added), so
+    that Final Cut is not told of sound that is not there."""
+    if clip.audio_rate is None:
+        return f'hasAudio="0" format="{fmt_id}"'
+    return (f'hasAudio="1" format="{fmt_id}" audioSources="1" audioChannels="2" '
+            f'audioRate="{clip.audio_rate or 48000}"')
+
+
 def build_fcpxml(
     project: Project, source_path: Path, subtitle_mode: str = "title"
 ) -> str:
-    fps = project.fps or 25.0
-    fd = _frame_duration(fps)
     width = project.width or 1920
     height = project.height or 1080
-    duration = project.duration or 0.0
     audio_rate = project.audio_rate or 48000
 
-    # Anchor to the source's start timecode — Final Cut places the media there,
-    # so clip in/out points must be timecode-relative, not 0-based.
-    tc, nb_frames = _probe_meta(project, source_path)
-    if tc:
-        t0, drop = _timecode_frames(tc, max(1, round(fps)))
-    else:
-        t0, drop = 0, False
-    # Drop-frame timecode only exists for 29.97/59.94. DJI &c. report a slightly
-    # off fps (e.g. 29.939) that would otherwise format as 30 NDF and make FCP
-    # reject tcFormat="DF". Trust the timecode and use the true DF frame rate.
-    if drop:
-        fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
-    tcfmt = "DF" if drop else "NDF"
-    # Use the video stream's true frame count — the container duration can be
-    # longer (audio padding), which over-declares frames and makes FCP reject
-    # edits that reach past the last real frame ("no respective media").
-    asset_dur_frames = nb_frames or int(duration * fd[1] / fd[0])
+    # timecode anchor, drop-frame grid and true frame count: see clip_grid
+    grid = clip_grid(project, source_path)
+    fd, t0, tcfmt, asset_dur_frames = grid.fd, grid.t0, grid.tcfmt, grid.n_frames
 
     kept = cutlib.project_kept(project)
     if not kept:
@@ -229,9 +322,14 @@ def build_fcpxml(
     pos = 0  # cumulative timeline position, in frames
     style_id = 0
     for i, (s, e) in enumerate(kept):
+        # In AND out snap to their own nearest frame boundary (rounding the start
+        # and the length separately put the out point up to a frame off). Kept
+        # intervals are disjoint and rounding is monotonic, so consecutive pieces
+        # can abut but never overlap; a piece that rounds to nothing is dropped.
         in_frames = _to_frames(s, fd)
         # clamp so the source range can't run past the asset's media
-        len_frames = min(_to_frames(e - s, fd), asset_dur_frames - in_frames)
+        out_frames = min(_to_frames(e, fd), asset_dur_frames)
+        len_frames = out_frames - in_frames
         if len_frames <= 0:
             continue
         open_tag = (
@@ -240,19 +338,24 @@ def build_fcpxml(
             f'duration="{_tf(len_frames, fd)}" tcFormat="{tcfmt}"'
         )
         # One subtitle piece per kept clip the segment OVERLAPS, so a subtitle
-        # that spans a cut still shows on both sides of the cut.
+        # that spans a cut still shows on both sides of the cut. Each piece snaps
+        # the same way as the clip and never outlives it.
         subs: list[str] = []
         for seg in project.segments:
             ov_s = max(seg.start, s)
             ov_e = min(seg.end, e)
-            if _to_frames(ov_e - ov_s, fd) <= 0:
+            if ov_e <= ov_s:
+                continue
+            sub_in = max(_to_frames(ov_s, fd), in_frames)
+            sub_out = min(_to_frames(ov_e, fd), out_frames)
+            if sub_out <= sub_in:
                 continue
             text = _segment_text(seg)
             if not text:
                 continue
             style_id += 1
-            off = _tf(t0 + _to_frames(ov_s, fd), fd)
-            dur = _tf(_to_frames(ov_e - ov_s, fd), fd)
+            off = _tf(t0 + sub_in, fd)
+            dur = _tf(sub_out - sub_in, fd)
             subs.append(_subtitle_piece(use_title, lang, style_id, off, dur, text))
         if subs:
             clips.append(open_tag + ">\n" + "\n".join(subs) + "\n          </asset-clip>")
@@ -280,9 +383,7 @@ def build_fcpxml(
         f'frameDuration="{fd[0]}/{fd[1]}s" width="{width}" height="{height}" '
         'colorSpace="1-1-1 (Rec. 709)"/>\n'
         f'    <asset id="r2" name="{name}" start="{asset_start}" '
-        f'duration="{asset_dur}" hasVideo="1" hasAudio="1" format="r1" '
-        'audioSources="1" audioChannels="2" '
-        f'audioRate="{audio_rate}">\n'
+        f'duration="{asset_dur}" hasVideo="1" {asset_sound(project, "r1")}>\n'
         f'      <media-rep kind="original-media" src="{src_url}"/>\n'
         "    </asset>\n"
         f"{effect_res}"
@@ -324,16 +425,16 @@ def _render_transition(off_frames: int, seq_fd: tuple[int, int]) -> str:
 
 
 def _render_sfx_child(
-    rec: dict, half: int, seq_fd: tuple[int, int], dur_str: str
+    rec: dict, half: int, seq_fd: tuple[int, int], dur_str: str, lane: int = -1
 ) -> str:
-    """Connected swipe sound on lane -1, nested in the preceding clip and anchored
-    at the transition's first frame (= 3 frames before that clip's out-point)."""
-    fd = rec["fd"]
-    parent_start_s = (rec["t0"] + rec["in_frames"]) * fd[0] / fd[1]
-    off_s = parent_start_s + (rec["len_frames"] - half) * seq_fd[0] / seq_fd[1]
-    off_frames = round(off_s * seq_fd[1] / seq_fd[0])
+    """Connected swipe sound (lane -1 unless that lane is taken), nested in the
+    preceding clip and anchored at the transition's first frame (= 3 frames
+    before that clip's out-point)."""
+    sd = _frame_s(seq_fd)
+    parent_start = (rec["t0"] + rec["in_frames"]) * _frame_s(rec["fd"])  # local time
+    off_frames = _nearest((parent_start + (rec["len_frames"] - half) * sd) / sd)
     return (
-        f'            <asset-clip ref="rSfx" lane="-1" offset="{_tf(off_frames, seq_fd)}" '
+        f'            <asset-clip ref="rSfx" lane="{lane}" offset="{_tf(off_frames, seq_fd)}" '
         f'name="Air Swipe 05" duration="{dur_str}" format="rSfxF" audioRole="dialogue"/>'
     )
 
@@ -348,9 +449,11 @@ def build_reel_fcpxml(
 
     Each clip contributes its own `<format>`+`<asset>` (sources may differ in
     fps/resolution); the spine references them with offsets that accumulate
-    across the whole reel. Timeline times (offset/duration) use the sequence
-    frame grid; source in-points (`start`) and subtitle offsets use each clip's
-    own grid + timecode anchor `t0`. Mixed frame rates are conformed by FCP.
+    across the whole reel. Timeline times (offset/duration, and subtitle offsets
+    inside a clip) use the sequence frame grid; source in-points (`start`) use
+    each clip's own grid + timecode anchor `t0`. Mixed frame rates are conformed
+    by FCP. In points land within half a clip frame of the kept start, out
+    points (start + duration) within half a sequence frame of the kept end.
     """
     if not clips:
         raise ValueError("reel has no videos to export")
@@ -385,26 +488,12 @@ def build_reel_fcpxml(
     clips_meta: list[dict] = []
 
     for idx, (clip, src) in enumerate(clips):
-        fps = clip.fps or 25.0
-        fd = _frame_duration(fps)
-        duration = clip.duration or 0.0
         width = clip.width or 1920
         height = clip.height or 1080
-        audio_rate = clip.audio_rate or 48000
         lang = clip.language or "en"
 
-        tc, nb_frames = _probe_meta(clip, src)
-        if tc:
-            t0, drop = _timecode_frames(tc, max(1, round(fps)))
-        else:
-            t0, drop = 0, False
-        if drop:  # see build_fcpxml: DF formats must use the true 29.97/59.94 rate
-            fd = (1001, 60000) if round(fps) >= 50 else (1001, 30000)
-        tcfmt = "DF" if drop else "NDF"
-        t0_sec = t0 * fd[0] / fd[1]
-        asset_dur_frames = nb_frames or int(
-            duration * fd[1] / fd[0]
-        )  # true video frames; see build_fcpxml
+        grid = clip_grid(clip, src)  # timecode anchor, DF grid, true frame count
+        fd, t0, tcfmt, asset_dur_frames = grid.fd, grid.t0, grid.tcfmt, grid.n_frames
         if idx == 0:
             seq_tcfmt = tcfmt
 
@@ -416,9 +505,7 @@ def build_reel_fcpxml(
             f'frameDuration="{fd[0]}/{fd[1]}s" width="{width}" height="{height}" '
             'colorSpace="1-1-1 (Rec. 709)"/>\n'
             f'    <asset id="{asset_id}" name="{name}" start="{_tf(t0, fd)}" '
-            f'duration="{_tf(asset_dur_frames, fd)}" hasVideo="1" hasAudio="1" '
-            f'format="{fmt_id}" audioSources="1" audioChannels="2" '
-            f'audioRate="{audio_rate}">\n'
+            f'duration="{_tf(asset_dur_frames, fd)}" hasVideo="1" {asset_sound(clip, fmt_id)}>\n'
             f'      <media-rep kind="original-media" src="{src_url}"/>\n'
             "    </asset>\n"
         )
@@ -429,45 +516,50 @@ def build_reel_fcpxml(
         tstarts = [c.start for c in clip.cuts if c.transition]
         prev_e: float | None = None
         intervals: list[dict] = []
-        for s, e in kept:
-            in_frames = _to_frames(s, fd)
+        cd, sd = _frame_s(fd), _frame_s(seq_fd)
+        asset_end = asset_dur_frames * cd  # media end, source seconds after t0
+        ins = [_to_frames(s, fd) for s, _ in kept]
+        for j, (s, e) in enumerate(kept):
+            # In point: nearest frame of the CLIP's grid to s. Length: whole
+            # SEQUENCE frames (it's a timeline duration), the count that puts the
+            # out point nearest to e — within half a seq frame, i.e. half a source
+            # frame when the grids match. (Rounding the length on its own put the
+            # out point up to a frame off.)
+            in_frames = ins[j]
+            in_s = in_frames * cd
+            raw_len = _nearest((Fraction(e) - in_s) / sd)
             # clamp so the source range can't run past the asset's media (rounding
-            # can push the last kept interval ~1 frame over → FCP "no respective media")
-            raw_len = min(_to_frames(e - s, seq_fd), asset_dur_frames - in_frames)
+            # can push the last kept interval ~1 frame over → FCP "no respective
+            # media") nor, when the grids differ, into the next kept piece's range
+            limit = asset_end if j + 1 == len(kept) else min(asset_end, ins[j + 1] * cd)
+            raw_len = min(raw_len, math.floor((limit - in_s) / sd))
             if raw_len <= 0:
                 continue
             trans_before = prev_e is not None and any(
                 abs(prev_e - cs) < 1e-4 for cs in tstarts
             )
             prev_e = e
-            subs: list[str] = []
+            # subtitle spans; rendered in pass 2 against the final (trimmed) edit
+            sub_spans: list[tuple[float, float, str]] = []
             for seg in clip.segments:
                 ov_s = max(seg.start, s)
                 ov_e = min(seg.end, e)
-                if _to_frames(ov_e - ov_s, seq_fd) <= 0:
+                if ov_e <= ov_s:
                     continue
                 text = _segment_text(seg)
-                if not text:
-                    continue
-                style_id += 1
-                # Subtitles are timeline items: align offset/duration to the
-                # SEQUENCE frame grid (anchored at the clip's source time t0_sec),
-                # not the clip's own grid. Otherwise FCP rejects them as "not on an
-                # edit frame boundary" whenever a clip's fps differs from the seq's.
-                off = _tf(_to_frames(t0_sec + ov_s, seq_fd), seq_fd)
-                dur = _tf(_to_frames(ov_e - ov_s, seq_fd), seq_fd)
-                subs.append(_subtitle_piece(use_title, lang, style_id, off, dur, text))
+                if text:
+                    sub_spans.append((ov_s, ov_e, text))
             intervals.append(
                 {
                     "in_frames": in_frames,
                     "raw_len": raw_len,
-                    "subs": subs,
+                    "sub_spans": sub_spans,
                     "trans_before": trans_before,
                 }
             )
         clips_meta.append(
             {"fd": fd, "t0": t0, "tcfmt": tcfmt, "asset_id": asset_id,
-             "name": name, "intervals": intervals}
+             "name": name, "lang": lang, "intervals": intervals}
         )
 
     # Flatten every non-empty interval into one ordered list — each adjacent pair is
@@ -515,17 +607,45 @@ def build_reel_fcpxml(
         jn = jcount.get(i, 0) + 1
         jcount[i] = jn
         tl, tr = trim_left[k], trim_right[k]
-        in_f = iv["in_frames"] + tl
-        length = iv["raw_len"] - tl - tr
+        cd, sd = _frame_s(fd), _frame_s(seq_fd)
+        # Handle trims are `tl`/`tr` SEQUENCE frames of source. The new in point
+        # snaps up to the clip grid and the length down to the seq grid, so each
+        # handle holds at least `half` seq frames of media whatever the two grids
+        # are (exactly in + tl / len − tl − tr when they match, as before).
+        in_s0 = iv["in_frames"] * cd
+        out_s0 = in_s0 + iv["raw_len"] * sd
+        in_f = math.ceil((in_s0 + tl * sd) / cd)
+        length = max(1, math.floor((out_s0 - tr * sd - in_f * cd) / sd))
         open_tag = (
             f'          <asset-clip ref="{asset_id}" name="{name} {jn}" '
             f'offset="{_tf(pos, seq_fd)}" start="{_tf(t0 + in_f, fd)}" '
             f'duration="{_tf(length, seq_fd)}" tcFormat="{tcfmt}"'
         )
+        # Subtitles are timeline items: align offset/duration to the SEQUENCE
+        # frame grid (anchored at the clip's source time t0), not the clip's own
+        # grid. Otherwise FCP rejects them as "not on an edit frame boundary"
+        # whenever a clip's fps differs from the seq's. Start and end snap
+        # separately (like the clip's edit points) and stay inside this clip's
+        # emitted range, so pieces either side of a (transition) edit never overlap.
+        t0_s = t0 * cd
+        lo = math.ceil((t0_s + in_f * cd) / sd)
+        hi = math.floor((t0_s + in_f * cd + length * sd) / sd)
+        subs: list[str] = []
+        for ov_s, ov_e, text in iv["sub_spans"]:
+            a = max(_nearest((t0_s + Fraction(ov_s)) / sd), lo)
+            b = min(_nearest((t0_s + Fraction(ov_e)) / sd), hi)
+            if b <= a:
+                continue
+            style_id += 1
+            subs.append(
+                _subtitle_piece(
+                    use_title, m["lang"], style_id, _tf(a, seq_fd), _tf(b - a, seq_fd), text
+                )
+            )
         records.append(
             {
                 "open_tag": open_tag,
-                "subs": iv["subs"],
+                "subs": subs,
                 "extra": [],
                 "pos": pos,
                 "len_frames": length,

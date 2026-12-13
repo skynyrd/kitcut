@@ -1,0 +1,694 @@
+/* ── Library panel: search, filters, card grid, details, link import, drop folder ── */
+
+.lib-panel {
+  line-height: 1.35;
+  min-height: 0;
+  flex: 0 0 auto; /* closed: just its heading, never squeezed */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* open: when the side panel is too short for everything, the library gives
+   way first (it scrolls), so the clip list above keeps its rows; it still
+   keeps enough room of its own to be usable */
+.lib-panel.lib-open {
+  flex: 0 1000 auto;
+  min-height: min(320px, 40vh);
+}
+
+.lib-panel button {
+  font-family: inherit;
+}
+
+.lib-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* search + filters */
+.lib-search input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 0.85rem;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+}
+
+.lib-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lib-chip {
+  font-size: 0.72rem;
+  line-height: 1.2;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-chip:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.lib-chip[aria-pressed='true'] {
+  background: var(--accent-soft-2);
+  border-color: var(--accent);
+  color: var(--text-h);
+}
+
+.lib-chip-count {
+  margin-left: 4px;
+  opacity: 0.55;
+}
+
+.lib-chip-more {
+  border-style: dashed;
+}
+
+.lib-sortbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lib-sortbar select {
+  font-size: 0.75rem;
+  padding: 2px 4px;
+  border-radius: var(--r-xs);
+}
+
+.lib-link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 0.75rem;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.lib-error {
+  margin: 0;
+  font-size: 0.75rem;
+}
+
+/* the card grid */
+.lib-grid {
+  flex: 0 0 auto;
+  list-style: none;
+  margin: 0;
+  padding: 2px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 6px;
+  max-height: 46vh;
+  overflow-y: auto;
+  border-radius: 8px;
+}
+
+.lib-grid.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
+.lib-empty {
+  grid-column: 1 / -1;
+  font-size: 0.75rem;
+  padding: 6px 4px;
+}
+
+.lib-card {
+  position: relative;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: grab;
+  /* off-screen cards cost nothing until scrolled to */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+  transition: border-color var(--t-fast) var(--ease);
+}
+
+.lib-card:hover {
+  border-color: var(--line-strong);
+}
+
+.lib-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.lib-card-main {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: inherit;
+  text-align: left;
+}
+
+.lib-card-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.lib-thumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.lib-thumb-media {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.lib-thumb-icon {
+  font-size: 1.3rem;
+}
+
+.lib-badge {
+  position: absolute;
+  bottom: 3px;
+  font-size: 0.6rem;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  pointer-events: none;
+}
+
+.lib-dur {
+  right: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lib-kind {
+  left: 3px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.lib-card-name {
+  display: block;
+  font-size: 0.72rem;
+  line-height: 1.25;
+  padding: 3px 5px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-h);
+}
+
+.lib-star {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 0.8rem;
+  line-height: 22px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+.lib-star:hover {
+  background: rgba(0, 0, 0, 0.65);
+}
+
+.lib-star.on {
+  color: var(--gold);
+  opacity: 1;
+}
+
+.lib-card:hover .lib-star,
+.lib-card:focus-within .lib-star,
+.lib-card:hover .lib-card-actions,
+.lib-card:focus-within .lib-card-actions {
+  opacity: 1;
+}
+
+.lib-card-actions {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: flex;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+/* touch screens have no hover: keep the buttons visible */
+@media (hover: none) {
+  .lib-star,
+  .lib-card-actions {
+    opacity: 1;
+  }
+}
+
+.lib-insert,
+.lib-over {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  background: var(--grad-a);
+  color: #fff;
+  border-radius: var(--r-xs);
+  cursor: pointer;
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.lib-over {
+  background: #8e44ad; /* the colour an overlay has on the seek bar */
+}
+
+.lib-insert:hover,
+.lib-over:hover {
+  filter: brightness(1.2);
+}
+
+.lib-insert:hover {
+  background: var(--grad-a);
+}
+
+.lib-over:hover {
+  background: #8e44ad;
+}
+
+/* details of the selected asset */
+.lib-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: 0.78rem;
+}
+
+.lib-inspector-head {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.lib-name-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 3px 5px;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-h);
+}
+
+.lib-name-input:hover,
+.lib-name-input:focus {
+  border-color: var(--line-strong);
+}
+
+.lib-icon-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 1.05rem;
+  line-height: 1;
+  padding: 2px 5px;
+  opacity: 0.6;
+}
+
+.lib-icon-btn:hover {
+  opacity: 1;
+  background: transparent;
+}
+
+.lib-preview video,
+.lib-preview audio,
+.lib-preview img {
+  display: block;
+  width: 100%;
+  max-height: 200px;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #000;
+}
+
+.lib-preview audio {
+  background: transparent;
+}
+
+.lib-trim-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lib-trim {
+  position: relative;
+  height: 22px;
+  margin: 0 7px;
+  border-radius: 4px;
+  background: var(--fill-2);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.lib-trim-kept {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--accent-bg);
+  border-top: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  box-sizing: border-box;
+}
+
+.lib-trim-playhead {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--gold);
+  pointer-events: none;
+}
+
+.lib-trim-handle {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 12px;
+  margin-left: -6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: var(--accent);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.lib-trim-handle:focus-visible {
+  outline: 2px solid var(--text-h);
+  outline-offset: 1px;
+}
+
+.lib-trim-text {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.lib-trim-buttons,
+.lib-inspector-actions,
+.lib-form-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lib-trim-buttons button,
+.lib-inspector-actions button,
+.lib-form-buttons button,
+.lib-folder button {
+  font-size: 0.72rem;
+  padding: 3px 7px;
+  border-radius: var(--r-xs);
+}
+
+.lib-trim-buttons button:disabled,
+.lib-form-buttons button:disabled,
+.lib-folder button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.lib-inspector-actions button.lib-primary,
+.lib-form-buttons button.lib-primary,
+.lib-folder button.lib-primary {
+  border-color: transparent;
+  background: var(--grad);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.lib-inspector-actions button.lib-primary:hover:not(:disabled),
+.lib-form-buttons button.lib-primary:hover:not(:disabled),
+.lib-folder button.lib-primary:hover:not(:disabled) {
+  background: var(--grad);
+  filter: brightness(1.12);
+}
+
+.lib-inspector-actions button.lib-danger {
+  margin-left: auto;
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: transparent;
+}
+
+.lib-inspector-actions button.lib-danger:hover {
+  background: var(--danger-soft);
+}
+
+.lib-facts {
+  margin: 0;
+  opacity: 0.75;
+}
+
+.lib-origin {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* tags */
+.lib-tag-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+}
+
+.lib-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--text-h);
+  font-size: 0.72rem;
+}
+
+.lib-tag-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 3px;
+  line-height: 1;
+  opacity: 0.6;
+}
+
+.lib-tag-remove:hover {
+  opacity: 1;
+}
+
+.lib-tag-input {
+  flex: 1 1 60px;
+  min-width: 60px;
+  font-size: 0.75rem;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 2px;
+  box-shadow: none;
+}
+
+.lib-tag-input:focus {
+  outline: none;
+}
+
+/* adding files */
+.lib-add {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lib-add .library-upload {
+  flex: 1 1 auto;
+}
+
+.lib-link,
+.lib-folder {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  font-size: 0.75rem;
+}
+
+.lib-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.lib-field input {
+  font-size: 0.78rem;
+  padding: 4px 6px;
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
+  min-width: 0;
+}
+
+.lib-field-row {
+  display: flex;
+  gap: 6px;
+}
+
+.lib-rights {
+  margin: 0;
+  font-size: 0.7rem;
+  opacity: 0.8;
+}
+
+.lib-job {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lib-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill-2);
+  overflow: hidden;
+}
+
+.lib-progress span {
+  position: relative;
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--grad);
+  overflow: hidden;
+  transition: width 0.2s;
+}
+
+.lib-job-text {
+  overflow-wrap: anywhere;
+}
+
+/* drop folder */
+.lib-folder-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.lib-folder-head button {
+  white-space: nowrap;
+}
+
+.lib-folder-label {
+  flex: 1 1 auto;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-h);
+}
+
+.lib-folder-path {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  overflow-wrap: anywhere;
+}
+
+.lib-folder-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lib-folder-edit input {
+  font-size: 0.72rem;
+  font-family: var(--mono);
+  padding: 4px 6px;
+  border-radius: var(--r-xs);
+  background: var(--surface-1);
+}
+
+.lib-hint {
+  margin: 0;
+  opacity: 0.7;
+}
+
+.lib-unreadable summary {
+  cursor: pointer;
+}
+
+.lib-unreadable ul {
+  margin: 4px 0 0;
+  padding-left: 14px;
+}
+
+.lib-unreadable-path {
+  font-family: var(--mono);
+  font-size: 0.66rem;
+  overflow-wrap: anywhere;
+}

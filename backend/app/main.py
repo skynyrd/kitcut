@@ -6,10 +6,12 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable, Literal
 
 from fastapi import (
     FastAPI,
@@ -24,14 +26,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from . import autoclean, deadair, llm
 from . import cuts as cutlib
-from . import fcpxml, ffmpeg_utils, peaks, storage, vad
+from . import downloads, fcpxml, ffmpeg_utils, peaks, storage, vad
+from . import ingest, localonly, pipeline, sources, webui
+from . import dropfolder, library, library_api, linkimport, overlays
+from . import plan_api, planning, proofread_api, subtitles_api
+from . import shorts_api
 from .jobs import jobs
 from .models import (
     AssetKind,
     CutParams,
     CutRegion,
-    CutSource,
     LibraryAsset,
     Project,
     ProjectStatus,
@@ -47,11 +53,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(localonly.LocalOnly)  # outermost: other sites' requests end here
+app.include_router(subtitles_api.router)  # /api/reels/{id}/subtitles...
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     jobs.bind_loop()
+    pipeline.recover_interrupted()  # clips a crash left mid-transcription
+    linkimport.clear_leftovers()  # downloads a stopped server left half-done
+    planning.clear_leftovers()  # half-written and no longer used decoded sound
+    planning.clear_export_leftovers()  # what an export or render that was killed left half-written
+
+
+STOP_WAIT_S = 4.0  # how long a stopping server waits for its jobs to end
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    # A render or a processing run would otherwise keep the stopped server
+    # alive until it is through, or (stopped with a plain `kill`) die with it
+    # in the middle of its work: ffmpeg left running, half a file left behind.
+    # Asked to stop, a render is gone within a fraction of a second; a job
+    # that takes longer than the wait is left to its fate.
+    await jobs.wait_ended(jobs.cancel_all(), STOP_WAIT_S)
 
 
 def _ffmpeg_version() -> str | None:
@@ -157,7 +182,9 @@ def _create_clip_from_path(file_path: str, reel_id: str | None = None) -> Projec
 
 # ---- Playback proxies: lightweight 720p copies the browser can scrub smoothly ----
 
-_proxy_sem = asyncio.Semaphore(1)  # serialize encodes so "build N proxies" ≠ N concurrent ffmpegs
+# bound concurrent encodes so "build N proxies" ≠ N concurrent ffmpegs; how many
+# fit depends on the encoder and the machine (see ffmpeg_utils.proxy_concurrency)
+_proxy_sem = asyncio.Semaphore(ffmpeg_utils.proxy_concurrency())
 _proxy_inflight: set[str] = set()  # clips currently building, to de-dup enqueues
 
 
@@ -165,12 +192,15 @@ def _build_proxy_blocking(project_id: str) -> None:
     """Build the proxy under a temp name, then atomically publish it, so the
     `/proxy` endpoint never serves a half-written file."""
     src = storage.find_source(project_id)
-    if src is None:
+    if src is None or not src.exists():  # none, or its drive is unplugged
         return
     final = storage.proxy_path(project_id)
+    if final.exists() and not planning.proxy_is_stale(project_id):
+        return  # it only had to be looked at (see _enqueue_proxy)
     tmp = final.with_name("proxy.building.mp4")
     ffmpeg_utils.build_proxy(src, tmp)
     tmp.replace(final)
+    planning.clip_picture(project_id)  # look at it now, not when the preview first asks
 
 
 async def _schedule_proxy(project_id: str) -> None:
@@ -186,9 +216,15 @@ async def _schedule_proxy(project_id: str) -> None:
 
 
 def _enqueue_proxy(project_id: str) -> None:
-    """Schedule a background proxy build, unless one already exists, is already
-    running, or the clip has no video stream to downscale."""
-    if storage.proxy_path(project_id).exists() or project_id in _proxy_inflight:
+    """Schedule a background proxy build, unless a good one already exists, one
+    is already running, or the clip has no video stream to downscale. A proxy
+    that has not been looked at since the server started is looked at in the
+    same background queue: one from before proxies started at the first video
+    frame is built again when its original calls for it
+    (`planning.proxy_is_stale`)."""
+    if project_id in _proxy_inflight:
+        return
+    if storage.proxy_path(project_id).exists() and planning.proxy_checked(project_id):
         return
     p = storage.load_project(project_id)
     if p is None or p.width is None:  # missing clip or audio-only → nothing to proxy
@@ -229,9 +265,12 @@ def _clip_summary(p: Project) -> dict:
         "fps": p.fps,
         "status": p.status.value,
         "language": p.language,
-        "transcribed": bool(p.segments),
+        "transcribed": cutlib.is_transcribed(p),
+        "has_words": bool(p.segments),
+        "no_sound": p.no_sound,  # silent by nature: kept whole
         "proxy_ready": storage.proxy_path(p.id).exists(),
         "asset_id": p.asset_id,
+        "source_missing": sources.is_missing(p.id),  # original's drive unplugged
     }
 
 
@@ -383,7 +422,7 @@ def get_reel_peaks(reel_id: str, clips: str | None = None) -> dict:
     ]
     if not reel_clips:
         raise HTTPException(status_code=404, detail="reel has no audio")
-    return peaks.reel_peaks([(p, _ensure_audio(p.id)) for p in reel_clips])
+    return peaks.reel_peaks([(p, sources.audio_if_available(p.id)) for p in reel_clips])
 
 
 @app.post("/api/reels/{reel_id}/videos")
@@ -427,6 +466,7 @@ def remove_reel_video(reel_id: str, clip_id: str, delete_media: bool = False) ->
     if clip_id not in reel.clip_ids:
         raise HTTPException(status_code=404, detail="clip not in reel")
     reel.clip_ids = [c for c in reel.clip_ids if c != clip_id]
+    overlays.on_clip_removed(reel, clip_id)  # its overlays go with it
     storage.save_reel(reel)
     if delete_media:
         storage.delete_project(clip_id, keep_uploads=_source_shared(clip_id))
@@ -489,8 +529,9 @@ def update_reel_cut_params(reel_id: str, params: CutParams, apply: str = "all") 
             p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None
         ]
         if clips:
+            apply = sources.skip_missing(lambda c: _apply_cut_params(c, params))
             with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
-                list(pool.map(lambda c: _apply_cut_params(c, params), clips))
+                list(pool.map(apply, clips))
     return _reel_detail(reel)
 
 
@@ -570,6 +611,7 @@ def split_clip(project_id: str, body: SplitRequest) -> dict:
     storage.save_project(twin)
 
     reel.clip_ids.insert(reel.clip_ids.index(project.id) + 1, twin.id)
+    overlays.on_split(reel, project.id, twin.id, body.t)  # overlays from t on: second half
     storage.save_reel(reel)
     return _reel_detail(reel)
 
@@ -605,18 +647,32 @@ def merge_clips(reel_id: str, body: MergeRequest) -> dict:
 
     t = l_hi
     left.cuts = cutlib.merge_split_cuts(left.cuts, right.cuts, t)
+    # hand-edit preservation state, each half owning its side of t (the halves
+    # may have diverged settings; this state is per-span, so it stays exact and
+    # the next recompute moves the whole clip onto the left half's settings)
+    left.restored_spans = cutlib.merge_split_spans(
+        left.restored_spans, right.restored_spans, t
+    )
+    left.cut_cover = cutlib.merge_split_spans(
+        cutlib.cut_cover(left), cutlib.cut_cover(right), t
+    )
+    left.auto_history = cutlib.merge_split_history(left, right, t)
     left.segments = cutlib.merge_split_segments(left.segments, right.segments, t)
     left.src_out = right.src_out
     left.name = re.sub(r" [①②]$", "", left.name)
     storage.save_project(left)
 
     reel.clip_ids.remove(right.id)
+    overlays.on_merge(reel, left.id, right.id)  # the right half's overlays come back
     storage.save_reel(reel)
     storage.delete_project(right.id)  # rmtree only unlinks the twin's symlinks
     return _reel_detail(reel)
 
 
 # ---- Library: named reusable snippets (upload once, drop into any reel) ----
+
+# kinds, search and edits (library.py), the drop folder (dropfolder.py), link
+# imports and the overlays on reels (overlays.py, library_api.py)
 
 
 def _require_asset(asset_id: str) -> LibraryAsset:
@@ -628,43 +684,18 @@ def _require_asset(asset_id: str) -> LibraryAsset:
 
 def _create_library_asset(file: UploadFile) -> LibraryAsset:
     """Copy an upload into the library (a library must survive the original
-    moving — unlike reel uploads, which symlink), probe it, thumb it."""
-    asset_id = "asset_" + uuid.uuid4().hex[:10]
+    moving — unlike reel uploads, which symlink), probe it, thumb it. The
+    kind (video, audio, image, gif) comes from the content, see library.py."""
+    asset_id = library.new_asset_id()
     storage.ensure_asset_dir(asset_id)
     suffix = Path(file.filename or "").suffix or ".mp4"
     dst = storage.asset_source_path(asset_id, suffix)
     with dst.open("wb") as out:
         shutil.copyfileobj(file.file, out)
-
     try:
-        meta = ffmpeg_utils.probe(dst)
-    except ffmpeg_utils.FFmpegError as exc:
-        storage.delete_asset(asset_id)
+        return library.register(asset_id, dst, name=Path(file.filename or asset_id).stem or asset_id)
+    except library.MediaError as exc:  # the asset's folder is already removed
         raise HTTPException(status_code=400, detail=f"could not read media: {exc}")
-
-    kind = AssetKind.video if meta["width"] is not None else AssetKind.audio
-    asset = LibraryAsset(
-        id=asset_id,
-        name=Path(file.filename or asset_id).stem or asset_id,
-        kind=kind,
-        duration=meta["duration"],
-        width=meta["width"],
-        height=meta["height"],
-        fps=meta["fps"],
-        audio_rate=meta.get("audio_rate"),
-        source_filename=dst.name,
-        created_at=time.time(),
-    )
-    storage.save_asset(asset)
-
-    if kind == AssetKind.video:
-        try:
-            ffmpeg_utils.extract_thumb(
-                dst, storage.asset_thumb_path(asset_id), (meta["duration"] or 0.0) * 0.25
-            )
-        except Exception:  # noqa: BLE001 - thumbnail is cosmetic, never fatal
-            pass
-    return asset
 
 
 def _asset_reel_refs(asset_id: str) -> list[str]:
@@ -681,8 +712,20 @@ def _asset_reel_refs(asset_id: str) -> list[str]:
 
 
 @app.get("/api/library")
-def list_library() -> list[LibraryAsset]:
-    return storage.list_library()
+def list_library(
+    q: str | None = None,
+    kind: AssetKind | None = None,
+    tag: str | None = None,
+    favorite: bool | None = None,
+    sort: Literal["recent", "used", "name", "added"] | None = None,
+) -> list[LibraryAsset]:
+    """Every asset, oldest first; or those matching `q` (words in the name or
+    tags; case, Turkish i forms and accents ignored), `kind`, `tag` (several:
+    comma-separated, all must be there) and `favorite`, in `sort` order (see
+    `library.query`). New files in the drop folder are picked up first (at
+    most every few seconds)."""
+    dropfolder.scan_if_due()
+    return library.query(q=q, kind=kind, tag=tag, favorite=favorite, sort=sort)
 
 
 @app.post("/api/library")
@@ -696,21 +739,25 @@ class AssetRename(BaseModel):
 
 @app.put("/api/library/{asset_id}/name")
 def rename_library_asset(asset_id: str, body: AssetRename) -> LibraryAsset:
-    asset = _require_asset(asset_id)
-    asset.name = body.name.strip() or asset.name
-    storage.save_asset(asset)
+    asset = library.update(asset_id, {"name": body.name})  # PUT /api/library/{id} changes more
+    if asset is None:
+        raise HTTPException(status_code=404, detail="asset not found")
     return asset
 
 
 @app.delete("/api/library/{asset_id}")
 def delete_library_asset(asset_id: str) -> dict:
     """Refused while any reel still uses the asset (its clips symlink the
-    library copy) — the error lists those reels so the user can unpick them."""
+    library copy, or an overlay shows it) — the error lists those reels and
+    how they use it, so the user can unpick them."""
     _require_asset(asset_id)
     refs = _asset_reel_refs(asset_id)
-    if refs:
+    over = overlays.reels_using(asset_id)
+    if refs or over:
+        uses = [f"{n} (as a clip{' and over the video' if n in over else ''})" for n in refs]
+        uses += [f"{n} (over the video)" for n in over if n not in refs]
         raise HTTPException(
-            status_code=409, detail=f"asset is in use by: {', '.join(refs)}"
+            status_code=409, detail=f"asset is in use by: {', '.join(uses)}"
         )
     storage.delete_asset(asset_id)
     return {"ok": True}
@@ -743,7 +790,8 @@ class InsertAsset(BaseModel):
 async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     """Insert a video asset into the reel as a normal clip (source symlinks the
     library copy). No transcription: status `transcribed` with zero segments, so
-    the timeline/export flow treats it as ready immediately."""
+    the timeline/export flow treats it as ready immediately. The clip starts
+    as the asset's default trim, and the asset counts one more use."""
     reel = _require_reel(reel_id)
     asset = _require_asset(body.asset_id)
     if asset.kind != AssetKind.video:
@@ -758,6 +806,7 @@ async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     clip.name = asset.name
     clip.asset_id = asset.id
     clip.status = ProjectStatus.transcribed
+    clip.src_in, clip.src_out = asset.trim_in, asset.trim_out
     storage.save_project(clip)
 
     # Eager audio extraction (it's a tiny file): the reel-audio concat stats every
@@ -772,7 +821,11 @@ async def insert_reel_asset(reel_id: str, body: InsertAsset) -> dict:
     reel.clip_ids.insert(idx, clip.id)
     storage.save_reel(reel)
     _enqueue_proxy(clip.id)
+    library.mark_used(asset.id)
     return _reel_detail(reel)
+
+
+app.include_router(library_api.router)  # tags, drop folder, link import, asset edits, overlays
 
 
 @app.get("/api/projects/{project_id}")
@@ -785,10 +838,7 @@ def get_project(project_id: str) -> Project:
 @app.get("/api/projects/{project_id}/video")
 def get_video(project_id: str) -> FileResponse:
     _require_project(project_id)
-    src = storage.find_source(project_id)
-    if src is None:
-        raise HTTPException(status_code=404, detail="source not found")
-    return FileResponse(src)
+    return FileResponse(sources.require(project_id))
 
 
 @app.get("/api/projects/{project_id}/proxy")
@@ -799,10 +849,7 @@ def get_proxy(project_id: str) -> FileResponse:
     proxy = storage.proxy_path(project_id)
     if proxy.exists():
         return FileResponse(proxy)
-    src = storage.find_source(project_id)
-    if src is None:
-        raise HTTPException(status_code=404, detail="source not found")
-    return FileResponse(src)
+    return FileResponse(sources.require(project_id))
 
 
 @app.get("/api/projects/{project_id}/audio")
@@ -815,17 +862,9 @@ def get_audio(project_id: str) -> FileResponse:
 
 
 def _ensure_audio(project_id: str) -> Path:
-    audio = storage.audio_path(project_id)
-    # a split half shares its sibling's audio via symlink; if the sibling's dir
-    # was deleted the link dangles — drop it and re-extract from the source
-    if audio.is_symlink() and not audio.exists():
-        audio.unlink()
-    if not audio.exists():
-        src = storage.find_source(project_id)
-        if src is None:
-            raise HTTPException(status_code=404, detail="source not found")
-        ffmpeg_utils.extract_audio(src, audio)
-    return audio
+    # extracted once even when several requests (and the pipeline) ask at
+    # the same time; a clear 409 when the source's drive is unplugged
+    return sources.ensure_audio(project_id)
 
 
 @app.get("/api/projects/{project_id}/cuts")
@@ -852,25 +891,34 @@ def _speech_regions_cached(
     return regions
 
 
-def _apply_cut_params(project: Project, params: CutParams) -> None:
-    """Set cut params on a clip and recompute its auto-cuts, keeping manual cuts.
+def _apply_cut_params(project: Project, params: CutParams, reset: bool = False) -> None:
+    """Set cut params on a clip and recompute its auto-cuts, keeping every hand
+    edit (resized/moved/added cuts, deleted or shrunk auto cuts) — see
+    `cuts.reconcile_cuts`. `reset=True` drops those edits instead.
 
     VAD speech is the keep-signal; runs only for unseen thresholds (memoized).
+    The clip's sound measurements tell quiet long gaps (dead air) from b-roll
+    and keep the trimming of the clip's ends off speech the detector missed.
+    A clip that is silent by nature (`Project.no_sound`) has neither: it gets
+    no automatic cuts.
     """
-    project.cut_params = params
     audio = _ensure_audio(project.id)
+    if project.no_sound is None and not project.segments and not project.asset_id:
+        project.no_sound = sources.no_sound(project, audio)  # not processed yet, or words never found
 
-    if not project.speech_regions or project.speech_threshold != params.vad_threshold:
+    if project.no_sound is not None:
+        project.speech_regions, project.speech_threshold = [], params.vad_threshold
+    elif not project.speech_regions or project.speech_threshold != params.vad_threshold:
         project.speech_regions = _speech_regions_cached(
             project, audio, params.vad_threshold
         )
         project.speech_threshold = params.vad_threshold
 
-    gaps = cutlib.recompute_auto(project, project.speech_regions)
-    auto_cuts = cutlib.build_auto_cuts(gaps, params)
-    manual = [c for c in project.cuts if c.source == CutSource.manual]
-    project.silences = gaps
-    project.cuts = auto_cuts + manual
+    wants_meter = (params.cut_dead_air or params.trim_edges) and not project.asset_id and not project.no_sound
+    meter = deadair.meter_for(audio) if wants_meter else None
+    gaps = cutlib.recompute_auto(project, project.speech_regions, params, meter)
+    # reconcile against the OLD silences/cut_params before they're replaced
+    cutlib.reconcile_cuts(project, gaps, params, reset=reset)
     storage.save_project(project)
 
 
@@ -881,8 +929,33 @@ def update_cut_params(project_id: str, params: CutParams) -> dict:
     return cutlib.cuts_payload(project)
 
 
+@app.post("/api/projects/{project_id}/cuts/reset")
+def reset_cuts(project_id: str) -> dict:
+    """Back to purely automatic cuts for this clip under its current settings:
+    user cuts and restored (un-cut) regions are dropped. Removed words are
+    transcript edits, not cuts — they stay."""
+    project = _require_project(project_id)
+    _apply_cut_params(project, project.cut_params, reset=True)
+    return cutlib.cuts_payload(project)
+
+
+@app.post("/api/reels/{reel_id}/cuts/reset")
+def reset_reel_cuts(reel_id: str) -> dict:
+    """`reset_cuts` for every clip of the reel, each under its own settings."""
+    reel = _require_reel(reel_id)
+    clips = [p for cid in reel.clip_ids if (p := storage.load_project(cid)) is not None]
+    if clips:
+        reset = sources.skip_missing(lambda c: _apply_cut_params(c, c.cut_params, reset=True))
+        with ThreadPoolExecutor(max_workers=min(4, len(clips))) as pool:
+            list(pool.map(reset, clips))
+    return _reel_detail(reel)
+
+
 @app.put("/api/projects/{project_id}/cuts")
 def replace_cuts(project_id: str, regions: list[CutRegion]) -> dict:
+    """Store the full cut list as sent (edits and undo both re-send it whole).
+    Nothing is classified here: the next settings recompute tells untouched
+    automatic cuts from hand edits by comparing against its stored state."""
     project = _require_project(project_id)
     project.cuts = regions
     storage.save_project(project)
@@ -899,11 +972,12 @@ def export_fcpxml(project_id: str) -> Response:
     src = storage.find_source(project_id)
     if src is None:
         raise HTTPException(status_code=404, detail="source not found")
+    sources.check_exportable(project, src)
     xml = fcpxml.build_fcpxml(project, src)
     return Response(
         content=xml,
         media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{_safe_name(project.name)}.fcpxml"'},
+        headers=downloads.attachment(f"{_safe_name(project.name)}.fcpxml"),
     )
 
 
@@ -918,6 +992,7 @@ def export_reel_fcpxml(reel_id: str, transitions: bool = True) -> Response:
         src = storage.find_source(cid)
         if src is None:
             raise HTTPException(status_code=404, detail=f"source missing for clip {cid}")
+        sources.check_exportable(p, src)
         clips.append((p, src))
     if not clips:
         raise HTTPException(status_code=400, detail="reel has no videos to export")
@@ -925,7 +1000,7 @@ def export_reel_fcpxml(reel_id: str, transitions: bool = True) -> Response:
     return Response(
         content=xml,
         media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{_safe_name(reel.name)}.fcpxml"'},
+        headers=downloads.attachment(f"{_safe_name(reel.name)}.fcpxml"),
     )
 
 
@@ -980,70 +1055,205 @@ def edit_word_text(project_id: str, body: WordTextEdit) -> dict:
     return {"ok": True, "segment_id": seg.id, "text": seg.text}
 
 
+# ---- Auto clean-up: repeated takes, false starts, fillers (see autoclean.py) ----
+
+_autoclean_jobs: dict[str, str] = {}  # reel_id -> latest analysis job id
+
+
+class AutocleanStart(BaseModel):
+    use_llm: bool = True  # False: only the filler/repeat lexicon, no Claude call
+    auto_apply: bool = False  # apply "all" (unflagged, ≥ min_confidence) right after
+    min_confidence: float = autoclean.DEFAULT_MIN_CONFIDENCE
+
+
+class AutocleanSelection(BaseModel):
+    ids: list[str] | Literal["all"]
+    min_confidence: float = autoclean.DEFAULT_MIN_CONFIDENCE  # used with "all"
+
+
+@app.post("/api/reels/{reel_id}/autoclean")
+async def start_autoclean(reel_id: str, body: AutocleanStart | None = None) -> dict:
+    """Analyse the reel in a background job and store suggestions. Clips are
+    not changed unless `auto_apply` is set (then the job applies every
+    unflagged suggestion ≥ min_confidence, like apply "all"). A second
+    request while one runs returns the running job."""
+    _require_reel(reel_id)
+    running = jobs.get(_autoclean_jobs.get(reel_id, ""))
+    if running is not None and running.state.value in ("pending", "running"):
+        return {"job_id": running.id, "already_running": True}
+    opts = body or AutocleanStart()
+    job = jobs.create("autoclean")
+    _autoclean_jobs[reel_id] = job.id
+    work = autoclean.make_work(
+        reel_id,
+        use_llm=opts.use_llm,
+        auto_apply=opts.auto_apply,
+        min_confidence=opts.min_confidence,
+    )
+    asyncio.create_task(jobs.run(job, work))
+    return {"job_id": job.id}
+
+
+@app.get("/api/reels/{reel_id}/autoclean")
+def get_autoclean(reel_id: str, refresh: bool = False) -> dict:
+    """Stored suggestions (None before the first analysis; `result.counts`
+    has per-status counts), Claude's status and the latest analysis job."""
+    _require_reel(reel_id)
+    job = jobs.get(_autoclean_jobs.get(reel_id, ""))
+    return {
+        "result": autoclean.load_result(reel_id),
+        "llm": llm.status(refresh=refresh),
+        "job": job.snapshot() if job is not None else None,
+    }
+
+
+@app.post("/api/reels/{reel_id}/autoclean/apply")
+def apply_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Mark the chosen suggestions' words removed (added to each clip's removed
+    set; nothing is un-removed) and return the updated reel detail."""
+    reel = _require_reel(reel_id)
+    try:
+        outcome = autoclean.apply_suggestions(reel_id, body.ids, body.min_confidence)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {**_reel_detail(reel), "autoclean": outcome}
+
+
+@app.post("/api/reels/{reel_id}/autoclean/revert")
+def revert_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Undo applied suggestions ("all": every applied one): restore the words
+    each one removed (unless another applied suggestion still removes them)
+    and set them back to "suggested". Returns the updated reel detail."""
+    reel = _require_reel(reel_id)
+    try:
+        outcome = autoclean.revert_suggestions(reel_id, body.ids)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {**_reel_detail(reel), "autoclean": outcome}
+
+
+@app.post("/api/reels/{reel_id}/autoclean/reject")
+def reject_autoclean(reel_id: str, body: AutocleanSelection) -> dict:
+    """Mark suggestions rejected ("all": every one still suggested)."""
+    _require_reel(reel_id)
+    try:
+        outcome = autoclean.reject_suggestions(reel_id, body.ids)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="no autoclean result for this reel")
+    return {"result": autoclean.load_result(reel_id), "autoclean": outcome}
+
+
+app.include_router(proofread_api.router)  # proofreading + glossary
+
+
 class TranscribeRequest(BaseModel):
     model_size: str = DEFAULT_MODEL
     language: str | None = None  # None = auto-detect (tr/en)
 
 
-def _transcribe_work(project_id: str, model_size: str, language: str | None):
-    def work(progress, is_cancelled):
+# One speech-recognition run at a time, whoever asks (the per-clip transcribe
+# job or a reel's processing pipeline): the model is large, and two runs side
+# by side only slow each other down.
+_ASR_LOCK = threading.Lock()
+
+
+def transcribe_clip(
+    project_id: str,
+    model_size: str,
+    language: str | None,
+    progress: Callable[[float, str], None],
+    is_cancelled: Callable[[], bool],
+    initial_prompt: str | None = None,
+) -> dict:
+    """Transcribe one clip and detect its speech, saving both on the clip.
+
+    Shared by the per-clip transcribe job (`_transcribe_work`) and the reel
+    pipeline (`pipeline.py`). On failure the clip is left with status `error`
+    and the message, and the exception propagates. `initial_prompt` goes to
+    the recogniser (see `transcribe.transcribe`)."""
+
+    def check() -> None:
         if is_cancelled():
             raise RuntimeError("transcription cancelled")
 
-        project = _require_project(project_id)
-        project.status = ProjectStatus.extracting
-        project.error = None
-        storage.save_project(project)
-        try:
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
+    check()
+    project = _require_project(project_id)
+    project.status = ProjectStatus.extracting
+    project.error = None
+    storage.save_project(project)
+    try:
+        check()
+        progress(0.02, "extracting audio")
+        # reuses a fresh extraction (the pipeline extracts the next clips while
+        # this one is transcribing); audio depends only on the source
+        audio = sources.ensure_audio(project_id, fresh=True)
+        check()
 
-            progress(0.02, "extracting audio")
-            src = storage.find_source(project_id)
-            if src is None:
-                raise FileNotFoundError("source video missing")
-            # reuse a fresh extraction (the prepare-audio prefetch ran while the
-            # previous clip was transcribing); audio depends only on the source
-            audio = storage.audio_path(project_id)
-            if not _audio_fresh(audio, src):
-                ffmpeg_utils.extract_audio(src, audio)
-
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
-
-            project.status = ProjectStatus.transcribing
+        project.no_sound = sources.no_sound(project, audio)
+        if project.no_sound is not None:
+            # silent by nature: nothing for the recogniser (which would only
+            # make words up in the silence) and no speech to detect
+            if not storage.project_json_path(project_id).exists():
+                return {"removed": True}
+            project.segments, project.language = [], None
+            project.aligned, project.align_error = False, None
+            project.speech_regions = []
+            project.speech_threshold = project.cut_params.vad_threshold
+            project.status = ProjectStatus.transcribed
+            project.transcribed_at = time.time()
             storage.save_project(project)
+            return {"language": None, "segments": 0, "no_sound": project.no_sound}
 
+        project.status = ProjectStatus.transcribing
+        storage.save_project(project)
+
+        if not _ASR_LOCK.acquire(blocking=False):
+            progress(0.03, "waiting for another transcription to finish")
+            _ASR_LOCK.acquire()
+        try:
+            check()
             result = transcribe(
-                storage.audio_path(project_id),
+                audio,
                 model_size=model_size,
                 language=language,
                 progress=progress,
+                initial_prompt=initial_prompt,
             )
+        finally:
+            _ASR_LOCK.release()
+        check()
 
-            if is_cancelled():
-                raise RuntimeError("transcription cancelled")
-
-            project.segments = result["segments"]
-            project.language = result["language"]
-            project.aligned = result.get("aligned", False)
-            project.align_error = result.get("align_error")
-            progress(0.98, "detecting speech (VAD)")
-            project.speech_regions = _speech_regions_cached(
-                project, storage.audio_path(project_id), project.cut_params.vad_threshold
-            )
-            project.speech_threshold = project.cut_params.vad_threshold
-            project.status = ProjectStatus.transcribed
-            storage.save_project(project)
-            return {
-                "language": result["language"],
-                "segments": len(result["segments"]),
-            }
-        except Exception as exc:
+        if not storage.project_json_path(project_id).exists():
+            # the clip was deleted while the recogniser ran: saving now would
+            # bring back an orphan copy of it
+            return {"removed": True}
+        project.segments = result["segments"]
+        project.language = result["language"]
+        project.aligned = result.get("aligned", False)
+        project.align_error = result.get("align_error")
+        progress(0.98, "detecting speech (VAD)")
+        project.speech_regions = _speech_regions_cached(
+            project, audio, project.cut_params.vad_threshold
+        )
+        project.speech_threshold = project.cut_params.vad_threshold
+        project.status = ProjectStatus.transcribed
+        project.transcribed_at = time.time()
+        storage.save_project(project)
+        return {
+            "language": result["language"],
+            "segments": len(result["segments"]),
+        }
+    except Exception as exc:
+        if storage.project_json_path(project_id).exists():
             project.status = ProjectStatus.error
             project.error = str(exc)
             storage.save_project(project)
-            raise
+        raise
+
+
+def _transcribe_work(project_id: str, model_size: str, language: str | None):
+    def work(progress, is_cancelled):
+        return transcribe_clip(project_id, model_size, language, progress, is_cancelled)
 
     return work
 
@@ -1058,12 +1268,7 @@ async def start_transcribe(project_id: str, req: TranscribeRequest) -> dict:
     return {"job_id": job.id}
 
 
-def _audio_fresh(audio: Path, src: Path) -> bool:
-    """The extracted WAV exists and is newer than the source it came from."""
-    try:
-        return audio.exists() and audio.stat().st_mtime >= src.stat().st_mtime
-    except OSError:
-        return False
+_audio_fresh = sources.audio_fresh  # (moved; kept for callers of the old name)
 
 
 _prepare_inflight: set[str] = set()
@@ -1086,7 +1291,7 @@ async def prepare_audio(project_id: str) -> dict:
 
     async def run() -> None:
         try:
-            await asyncio.to_thread(ffmpeg_utils.extract_audio, src, audio)
+            await asyncio.to_thread(sources.ensure_audio, project_id, True)
         except Exception as exc:  # noqa: BLE001 - prefetch is best-effort
             print(f"prepare-audio failed for {project_id}: {exc}")
         finally:
@@ -1123,6 +1328,7 @@ def reset_transcription(project_id: str) -> Project:
     project.status = ProjectStatus.created
     project.segments = []
     project.language = None
+    project.transcribed_at = None
     storage.save_project(project)
     return project
 
@@ -1144,18 +1350,32 @@ async def ws_job(ws: WebSocket, job_id: str) -> None:
         await ws.close()
         return
 
-    await ws.send_json(job.snapshot())
-    if job.state.value in ("done", "error"):
-        await ws.close()
-        return
-
+    # every socket has its own subscription (two tabs, or a tab that
+    # reconnects, all get the events); taken before the first snapshot so
+    # nothing falls between the two
+    events = job.subscribe()
     try:
+        await ws.send_json(job.snapshot())
+        if job.state.value in ("done", "error"):
+            return
         while True:
-            event = await job.queue.get()
+            event = await events.get()
             await ws.send_json(event)
             if event.get("state") in ("done", "error"):
                 break
-    except WebSocketDisconnect:
-        return
+    except (WebSocketDisconnect, RuntimeError):
+        return  # the client went away
     finally:
-        await ws.close()
+        job.unsubscribe(events)
+        try:
+            await ws.close()
+        except RuntimeError:
+            pass  # already closed by the client
+
+
+# ---- folder ingest, reel processing pipeline, and the built web UI ----
+app.include_router(ingest.router)
+app.include_router(pipeline.router)
+app.include_router(plan_api.router)  # the edit plan, its sound, exports
+app.include_router(shorts_api.router)  # short vertical clips of the best moments
+webui.install(app)  # serves frontend/dist when built (one-server mode)

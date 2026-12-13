@@ -1,23 +1,101 @@
-:root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --shadow:
-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+/* kitcut's look: the colours, corners, shadows and timings every screen uses,
+   and the plain controls (buttons, fields, sliders, scroll bars) under them.
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --mono: ui-monospace, Consolas, monospace;
+   :root holds the dark scheme; :root[data-scheme='light'] gives the same names
+   their light colours. Which one it is (the system's, or the one fixed with
+   the header's button) is decided in theme.ts and, before the first paint, in
+   index.html. */
+
+:root {
+  color-scheme: dark;
+
+  /* surfaces, from the page up to what floats over it */
+  --bg: #090b10;
+  --surface-1: #10131b; /* panels */
+  --surface-2: #161a24; /* fields, rows and cards inside a panel */
+  --surface-3: #1e2331; /* the same, under the pointer */
+  --pop-bg: #181c27; /* menus, dialogs */
+  --pop-hover: #232938;
+
+  /* lines and see-through fills that sit on any surface */
+  --line: rgba(255, 255, 255, 0.08);
+  --line-strong: rgba(255, 255, 255, 0.17);
+  --fill-1: rgba(255, 255, 255, 0.04);
+  --fill-2: rgba(255, 255, 255, 0.08);
+
+  /* text: running text, and what has to stand out (headings, values) */
+  --text: #a3acbe;
+  --text-h: #eef1f7;
+
+  /* the accent: violet into blue. --accent is for lines, marks and text;
+     --grad is the filled look of the main buttons (white text reads on it) */
+  --accent: #9a8bff;
+  --accent-hover: #b2a6ff;
+  --accent-soft: rgba(154, 139, 255, 0.14);
+  --accent-soft-2: rgba(154, 139, 255, 0.26);
+  --accent-line: rgba(154, 139, 255, 0.5);
+  --grad-a: #6d4ff6;
+  --grad-b: #2b72de;
+  --grad: linear-gradient(135deg, var(--grad-a), var(--grad-b));
+  --on-accent: #fff;
+
+  /* what a colour says */
+  --ok: #4ade80;
+  --warn: #fb9a4b;
+  --warn-soft: rgba(251, 154, 75, 0.2);
+  --danger: #ff7a70;
+  --danger-soft: rgba(255, 122, 112, 0.14);
+  --danger-line: rgba(255, 122, 112, 0.55);
+  --danger-fill: #cf3f38; /* a filled red button: white text reads on it in both schemes */
+  --info: #6cb0ff;
+  --gold: #ffc233; /* clip joins, the same as on the timeline */
+  --playhead: #ff3b6b;
+  --on-video: #7fb0ff; /* marks drawn over a picture: they have to show on anything */
+
+  /* the transcript's own marks: the word being said, a pause that is kept */
+  --mark: rgba(241, 196, 15, 0.38);
+  --pause: #f1c40f;
+  --pause-soft: rgba(241, 196, 15, 0.14);
+  --pause-line: rgba(241, 196, 15, 0.5);
+
+  /* the timeline is drawn for a dark strip, whatever the scheme */
+  --tl-bg: #0c1018;
+
+  /* the soft wash of the accent behind the top of the page */
+  --wash-a: rgba(109, 79, 246, 0.2);
+  --wash-b: rgba(43, 114, 222, 0.16);
+
+  /* names the older rules use */
+  --border: var(--line);
+  --accent-bg: var(--accent-soft);
+  --accent-border: var(--accent-line);
+  --code-bg: var(--fill-2);
+
+  --r-xs: 5px;
+  --r-sm: 7px;
+  --r-md: 10px;
+  --r-lg: 14px;
+
+  --shadow-1:
+    0 1px 2px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.035);
+  --shadow-pop:
+    0 18px 40px -12px rgba(0, 0, 0, 0.75),
+    0 3px 8px rgba(0, 0, 0, 0.45);
+  --shadow: var(--shadow-pop);
+  --glow: 0 6px 18px -6px rgba(109, 79, 246, 0.7);
+
+  /* motion: short, and only on what the compositor moves for free */
+  --t-fast: 110ms;
+  --t: 190ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  --sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  --heading: var(--sans);
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 
   font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
-  color-scheme: light dark;
+  letter-spacing: 0.01em;
   color: var(--text);
   background: var(--bg);
   font-synthesis: none;
@@ -30,24 +108,48 @@
   }
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
-  }
+/* the light scheme: the same names, its own colours */
+:root[data-scheme='light'] {
+  color-scheme: light;
 
-  #social .button-icon {
-    filter: invert(1) brightness(2);
-  }
+  --bg: #f2f3f8;
+  --surface-1: #ffffff;
+  --surface-2: #f4f5fa;
+  --surface-3: #e9ebf3;
+  --pop-bg: #ffffff;
+  --pop-hover: #eef0f7;
+  --line: rgba(17, 24, 39, 0.1);
+  --line-strong: rgba(17, 24, 39, 0.2);
+  --fill-1: rgba(17, 24, 39, 0.04);
+  --fill-2: rgba(17, 24, 39, 0.08);
+  --text: #566075;
+  --text-h: #0d1320;
+  --accent: #5b47ea;
+  --accent-hover: #4a37d6;
+  --accent-soft: rgba(91, 71, 234, 0.09);
+  --accent-soft-2: rgba(91, 71, 234, 0.18);
+  --accent-line: rgba(91, 71, 234, 0.45);
+  --ok: #17803d;
+  --warn: #c2500c;
+  --warn-soft: rgba(194, 80, 12, 0.14);
+  --danger: #c0392b;
+  --danger-soft: rgba(192, 57, 43, 0.1);
+  --danger-line: rgba(192, 57, 43, 0.55);
+  --info: #2563d9;
+  --mark: rgba(241, 196, 15, 0.5);
+  --pause: #8a6400;
+  --pause-soft: rgba(214, 158, 0, 0.14);
+  --pause-line: rgba(170, 125, 0, 0.5);
+  --tl-bg: #151c2b;
+  --wash-a: rgba(109, 79, 246, 0.1);
+  --wash-b: rgba(43, 114, 222, 0.09);
+  --shadow-1:
+    0 1px 2px rgba(17, 24, 39, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --shadow-pop:
+    0 18px 40px -12px rgba(17, 24, 39, 0.28),
+    0 3px 8px rgba(17, 24, 39, 0.1);
+  --glow: 0 6px 18px -6px rgba(91, 71, 234, 0.55);
 }
 
 #root {
@@ -64,10 +166,27 @@ body {
   margin: 0;
 }
 
+/* a soft wash of the accent behind the top of the page. One fixed layer, drawn
+   once: scrolling never repaints it. */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(1100px 520px at 8% -12%, var(--wash-a), transparent 62%),
+    radial-gradient(900px 480px at 96% -8%, var(--wash-b), transparent 60%);
+}
+
+::selection {
+  background: var(--accent-soft-2);
+}
+
 h1,
 h2 {
   font-family: var(--heading);
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-h);
 }
 
@@ -93,11 +212,15 @@ p {
   margin: 0;
 }
 
+a {
+  color: var(--info);
+}
+
 code,
 .counter {
   font-family: var(--mono);
   display: inline-flex;
-  border-radius: 4px;
+  border-radius: var(--r-xs);
   color: var(--text-h);
 }
 
@@ -106,4 +229,156 @@ code {
   line-height: 135%;
   padding: 4px 8px;
   background: var(--code-bg);
+}
+
+kbd {
+  font-family: var(--mono);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
+  border-radius: var(--r-xs);
+  background: var(--fill-1);
+  color: var(--text-h);
+}
+
+summary {
+  cursor: pointer;
+}
+
+/* ── plain controls ──
+   :where() carries no weight: any rule of a screen that names the control wins. */
+
+:where(button, input, select, textarea) {
+  font-family: inherit;
+  letter-spacing: inherit;
+}
+
+:where(button) {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-h);
+  cursor: pointer;
+  transition:
+    background-color var(--t-fast) var(--ease),
+    border-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease),
+    opacity var(--t-fast) var(--ease),
+    transform var(--t-fast) var(--ease);
+}
+
+:where(button):hover:not(:disabled) {
+  background: var(--surface-3);
+}
+
+:where(button):disabled {
+  cursor: default;
+}
+
+:where(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']), select, textarea) {
+  padding: 3px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-h);
+  transition:
+    border-color var(--t-fast) var(--ease),
+    box-shadow var(--t-fast) var(--ease);
+}
+
+:where(input, select, textarea)::placeholder {
+  color: var(--text);
+  opacity: 0.7;
+}
+
+:where(input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color']), select, textarea):focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft-2);
+}
+
+/* a drop-down draws its own arrow, so it looks the same on every system */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%238a93a6' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 11px;
+  cursor: pointer;
+}
+
+/* the system's own sliders and ticks, in the accent. (A browser draws a light
+   track under a dark accent and a dark one under a light accent, so the accent
+   of each scheme gives the track that belongs to it.) */
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'],
+progress {
+  accent-color: var(--accent);
+}
+
+input[type='range'] {
+  cursor: pointer;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  cursor: pointer;
+}
+
+:where(button, a, summary, [tabindex], input[type='checkbox'], input[type='radio'], input[type='range']):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* slim scroll bars in the page's own colours */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+/* ── motion shared by the screens ── */
+
+/* a screen coming in after a switch: no end state, so nothing is left
+   transformed once it has played (a transform would capture fixed menus) */
+@keyframes kc-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* a menu or dialog opening */
+@keyframes kc-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+}
+
+@keyframes kc-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* the light that runs along a bar that is at work */
+@keyframes kc-sheen {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

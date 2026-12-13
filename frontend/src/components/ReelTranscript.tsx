@@ -1,5 +1,7 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { CutRegion, ReelTranscript as ReelTranscriptData, TranscriptClip } from '../api'
+import type { EditHistory } from '../editHistory'
+import { NO_SOUND_LABEL, noSoundHint } from '../processing'
 import { silenceRows, type SilenceRow } from './transcriptSilences'
 
 function fmt(seconds: number): string {
@@ -28,9 +30,11 @@ interface Props {
   activeId: string | null
   currentTime: number
   onSeekClip: (clipId: string, localTime: number) => void
-  onApplyEdit: (clipId: string, removed: [number, number][], cuts: CutRegion[]) => void
+  onApplyEdit: (clipId: string, removed: [number, number][], cuts: CutRegion[]) => void | Promise<void>
   onSetHiddenWords: (clipId: string, hidden: [number, number][]) => void
   onEditWord: (clipId: string, segId: number, idx: number, text: string) => void
+  /** the editor-wide undo history (shared with the timeline; ⌘Z lives in App) */
+  history: EditHistory
 }
 
 function removedPairsOf(clip: TranscriptClip): [number, number][] {
@@ -79,7 +83,8 @@ function buildTokens(clip: TranscriptClip): Token[] {
 /** Reel-wide, document-style transcript: clips stacked with separators, one row
  *  per subtitle, prominent silence dividers between rows / at head-tail / clip
  *  boundaries. Drag across words AND silences to select → Cut (⌫) the whole span;
- *  ⌘Z/⇧⌘Z undo. Double-click a word to edit; right-click for more. */
+ *  ⌘Z/⇧⌘Z undo (one history with the timeline). Double-click a word to edit;
+ *  right-click for more. */
 export const ReelTranscript = memo(function ReelTranscript({
   data,
   activeId,
@@ -88,6 +93,7 @@ export const ReelTranscript = memo(function ReelTranscript({
   onApplyEdit,
   onSetHiddenWords,
   onEditWord,
+  history,
 }: Props) {
   const activeWordRef = useRef<HTMLSpanElement | null>(null)
   const [sel, setSel] = useState<Selection | null>(null)
@@ -96,8 +102,6 @@ export const ReelTranscript = memo(function ReelTranscript({
   const [menu, setMenu] = useState<Menu | null>(null)
   const selectingRef = useRef(false)
   const anchorRef = useRef(0)
-  const undoRef = useRef<Snapshot[]>([])
-  const redoRef = useRef<Snapshot[]>([])
 
   // word under the playhead (active clip only) → autoscroll
   let activeKey: string | null = null
@@ -138,16 +142,27 @@ export const ReelTranscript = memo(function ReelTranscript({
     cuts: clip.cuts.map((c) => ({ ...c })),
   })
 
-  function applyEdit(clipId: string, removed: [number, number][], cuts: CutRegion[], record = true) {
-    if (record) {
-      const clip = clipById(clipId)
-      if (clip) {
-        undoRef.current.push(snapshotOf(clip))
-        if (undoRef.current.length > 50) undoRef.current.shift()
-        redoRef.current = []
-      }
+  /** Apply a clip's full removed-word + cut lists and record the step in the
+   *  shared history (both directions captured now, so undo/redo always target
+   *  this clip, whichever clip is active later). */
+  function applyEdit(clipId: string, removed: [number, number][], cuts: CutRegion[]) {
+    const clip = clipById(clipId)
+    const before = clip ? snapshotOf(clip) : null
+    const after: Snapshot = {
+      clipId,
+      removed: removed.map(([s, i]) => [s, i] as [number, number]),
+      cuts: cuts.map((c) => ({ ...c })),
     }
-    onApplyEdit(clipId, removed, cuts)
+    const applied = onApplyEdit(clipId, removed, cuts)
+    if (!before) return
+    history.record(
+      {
+        label: `transcript edit ${clipId}`,
+        undo: () => onApplyEdit(before.clipId, before.removed, before.cuts),
+        redo: () => onApplyEdit(after.clipId, after.removed, after.cuts),
+      },
+      applied,
+    )
   }
 
   // start/extend selection over tokens (works for words and silences)
@@ -177,8 +192,10 @@ export const ReelTranscript = memo(function ReelTranscript({
     const allWordsRemoved = words.every((t) => removedSet.has(pkey(t.segId, t.idx)))
     const allSilCut = sils.every((t) => t.cut)
     const restore = allWordsRemoved && allSilCut
-    for (const t of words)
-      restore ? removedSet.delete(pkey(t.segId, t.idx)) : removedSet.add(pkey(t.segId, t.idx))
+    for (const t of words) {
+      if (restore) removedSet.delete(pkey(t.segId, t.idx))
+      else removedSet.add(pkey(t.segId, t.idx))
+    }
     let cuts = clip.cuts
     for (const t of sils) {
       cuts = restore
@@ -209,24 +226,11 @@ export const ReelTranscript = memo(function ReelTranscript({
     )
     const existing = new Set(hiddenPairsOf(clip).map(([s, i]) => pkey(s, i)))
     const allHidden = toks.every((t) => existing.has(pkey(t.segId, t.idx)))
-    for (const t of toks)
-      allHidden ? existing.delete(pkey(t.segId, t.idx)) : existing.add(pkey(t.segId, t.idx))
+    for (const t of toks) {
+      if (allHidden) existing.delete(pkey(t.segId, t.idx))
+      else existing.add(pkey(t.segId, t.idx))
+    }
     onSetHiddenWords(clip.id, [...existing].map((k) => k.split(':').map(Number) as [number, number]))
-  }
-
-  function undo() {
-    const e = undoRef.current.pop()
-    if (!e) return
-    const clip = clipById(e.clipId)
-    if (clip) redoRef.current.push(snapshotOf(clip))
-    applyEdit(e.clipId, e.removed, e.cuts, false)
-  }
-  function redo() {
-    const e = redoRef.current.pop()
-    if (!e) return
-    const clip = clipById(e.clipId)
-    if (clip) undoRef.current.push(snapshotOf(clip))
-    applyEdit(e.clipId, e.removed, e.cuts, false)
   }
 
   function startEdit(clipId: string, segId: number, idx: number, text: string) {
@@ -241,16 +245,11 @@ export const ReelTranscript = memo(function ReelTranscript({
     setEditing(null)
   }
 
-  // keyboard: ⌫ cut · Esc clear · ⌘Z/⇧⌘Z undo
+  // keyboard: ⌫ cut · Esc clear (⌘Z/⇧⌘Z: App's single history handler)
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       const ae = document.activeElement as HTMLElement | null
       if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return
-      if ((ev.metaKey || ev.ctrlKey) && (ev.key === 'z' || ev.key === 'Z')) {
-        ev.preventDefault()
-        ev.shiftKey ? redo() : undo()
-        return
-      }
       if (ev.key === 'Escape') {
         setSel(null)
         setMenu(null)
@@ -394,24 +393,31 @@ export const ReelTranscript = memo(function ReelTranscript({
 
   return (
     <div className="rt">
-      <p className="hint">
-        Drag across words or silences to select · ⌫ cuts the selection · click to seek · ⌘Z undo
-      </p>
-      {sel && (
-        <div className="rt-selbar">
-          <span>
-            {selCount} item{selCount === 1 ? '' : 's'} selected
-          </span>
-          <button onClick={cutSelection}>{selRestore ? 'Restore' : 'Cut'}</button>
-          <button onClick={() => setSel(null)}>Clear</button>
-        </div>
-      )}
+      {/* The selection bar covers the hint's slot instead of being inserted above
+          the text: it appears on mousedown, and pushing the words down under the
+          pointer turned a plain click into a range selection. */}
+      <div className={'rt-selslot' + (sel ? ' active' : '')}>
+        <p className="hint">
+          Drag across words or silences to select · ⌫ cuts the selection · click to seek · ⌘Z undo
+        </p>
+        {sel && (
+          <div className="rt-selbar">
+            <span>
+              {selCount} item{selCount === 1 ? '' : 's'} selected
+            </span>
+            <button onClick={cutSelection}>{selRestore ? 'Restore' : 'Cut'}</button>
+            <button onClick={() => setSel(null)}>Clear</button>
+          </div>
+        )}
+      </div>
       {data.clips.map((clip, ci) => {
         const tokens = tokensFor(clip)
         const wordPos = new Map<string, number>()
         const silPos = new Map<number, number>()
-        for (const t of tokens)
-          t.kind === 'word' ? wordPos.set(pkey(t.segId, t.idx), t.pos) : silPos.set(t.start, t.pos)
+        for (const t of tokens) {
+          if (t.kind === 'word') wordPos.set(pkey(t.segId, t.idx), t.pos)
+          else silPos.set(t.start, t.pos)
+        }
         const sils = silenceRows(clip)
         // a split half renders only the segments that own words in its window
         const segsInWindow = clip.segments.filter((seg) =>
@@ -441,8 +447,19 @@ export const ReelTranscript = memo(function ReelTranscript({
                 {fmt(clip.offset)}
               </button>
             </div>
-            {clip.transcribed ? (
-              items.map((it, i) => <Fragment key={i}>{it.node}</Fragment>)
+            {clip.no_sound ? (
+              <p className="muted rt-row" title={noSoundHint(clip.no_sound)}>
+                {NO_SOUND_LABEL}
+              </p>
+            ) : clip.transcribed ? (
+              <>
+                {clip.segments.length === 0 && (
+                  <p className="muted rt-row">{clip.asset_id ? 'from the library' : 'no words in this clip'}</p>
+                )}
+                {items.map((it, i) => (
+                  <Fragment key={i}>{it.node}</Fragment>
+                ))}
+              </>
             ) : (
               <p className="muted rt-row">not transcribed yet</p>
             )}
